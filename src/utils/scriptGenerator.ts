@@ -1,0 +1,5563 @@
+import {
+  AppConfig,
+  DELL_G15_5511_HARDWARE,
+  FAILSAFE_CPU_TEMP_C,
+  FAILSAFE_GPU_TEMP_C,
+  getWmiHexForPreset,
+  GModeKeyBinding,
+  OverlayHotkey,
+} from '../types';
+import { parseHotkey } from './hotkeyParser';
+import { buildZipArchive } from './zipBuilder';
+
+export const PACKAGE_FOLDER_NAME = 'ThermSwitch-DellG15-5511';
+export const PACKAGE_ZIP_FILENAME = 'ThermSwitch-DellG15-5511-Win11.zip';
+
+export interface GeneratedArtifact {
+  id: 'install-bat' | 'csharp' | 'apps-json' | 'uninstall-bat' | 'powershell';
+  filename: string;
+  label: string;
+  summary: string;
+  content: string;
+}
+
+function escapeCSharpString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function escapePowerShellString(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+function getWin32OverlayHotkey(hotkey: OverlayHotkey): {
+  modifiersConst: string;
+  vkCode: string;
+  display: string;
+} {
+  const parsed = parseHotkey(hotkey, { requireModifier: true }) ?? parseHotkey('Alt+G', { requireModifier: true })!;
+  return {
+    modifiersConst: `0x${parsed.win32Modifiers.toString(16).toUpperCase().padStart(4, '0')}u`,
+    vkCode: `0x${parsed.win32Vk.toString(16).toUpperCase().padStart(2, '0')}u`,
+    display: parsed.display,
+  };
+}
+
+function getWin32GModeHotkey(binding: GModeKeyBinding): {
+  useAcpiOnly: boolean;
+  modifiersConst: string;
+  vkCode: string;
+  display: string;
+} {
+  if (binding === 'Dell-GKey') {
+    return { useAcpiOnly: true, modifiersConst: '0x0000u', vkCode: '0x78u', display: 'Dell-GKey' };
+  }
+  const parsed = parseHotkey(binding, { requireModifier: false }) ?? parseHotkey('F9', { requireModifier: false })!;
+  return {
+    useAcpiOnly: false,
+    modifiersConst: `0x${parsed.win32Modifiers.toString(16).toUpperCase().padStart(4, '0')}u`,
+    vkCode: `0x${parsed.win32Vk.toString(16).toUpperCase().padStart(2, '0')}u`,
+    display: parsed.display,
+  };
+}
+
+export function generateAppsJsonConfig(config: AppConfig): string {
+  const payload = {
+    hardware: DELL_G15_5511_HARDWARE.model,
+    os: DELL_G15_5511_HARDWARE.os,
+    settings: {
+      idlePreset: config.settings.idlePreset,
+      autoRevertOnExit: config.settings.autoRevertOnExit,
+      defaultAppPreset: config.settings.defaultAppPreset,
+      launchGraceDelaySeconds: config.settings.launchGraceDelaySeconds,
+      exitCooldownSeconds: config.settings.exitCooldownSeconds,
+      instantAcPowerReaction: config.settings.instantAcPowerReaction,
+      batteryFallbackPreset: config.settings.batteryFallbackPreset,
+      resyncOnWake: config.settings.resyncOnWake,
+      syncWindowsPowerMode: config.settings.syncWindowsPowerMode,
+      autoDetectBiosTable: config.settings.autoDetectBiosTable,
+      biosFailSafeGuard: config.settings.biosFailSafeGuard,
+      overlayHotkey: config.settings.overlayHotkey,
+      overlayCorner: config.settings.overlayCorner,
+      overlayAutoTuckSeconds: config.settings.overlayAutoTuckSeconds,
+      showGModeOsdToast: config.settings.showGModeOsdToast,
+      enableGModeKey: config.settings.enableGModeKey,
+      gModeKeyBinding: config.settings.gModeKeyBinding,
+      lockConfigToProgramData: config.settings.lockConfigToProgramData,
+      configIntegrityBackup: config.settings.configIntegrityBackup,
+      verifyInstallPathOnStartup: config.settings.verifyInstallPathOnStartup,
+    },
+    apps: config.rules.map((rule) => ({
+      name: rule.name,
+      executable: rule.executable,
+      ...(rule.matchPath ? { matchPath: rule.matchPath } : {}),
+      ...(rule.requireExactPath ? { requireExactPath: true } : {}),
+      ...(rule.expectedPublisher ? { expectedPublisher: rule.expectedPublisher } : {}),
+      targetPreset: rule.targetPreset,
+      exitPreset: rule.exitPreset,
+      enabled: rule.enabled,
+    })),
+  };
+
+  return JSON.stringify(payload, null, 2) + '\n';
+}
+
+export function generatePackageReadme(config: AppConfig): string {
+  const overlayDisplay = getWin32OverlayHotkey(config.settings.overlayHotkey).display;
+  const gModeDisplay =
+    config.settings.gModeKeyBinding === 'Dell-GKey'
+      ? 'Dell G-Key (ACPI)'
+      : `${config.settings.gModeKeyBinding} (Direct press + Dell ACPI G-Key)`;
+
+  return `ThermSwitch for ${DELL_G15_5511_HARDWARE.model} (Windows 11)
+============================================================
+Hardware: ${DELL_G15_5511_HARDWARE.cpu} | ${DELL_G15_5511_HARDWARE.ram} | ${DELL_G15_5511_HARDWARE.gpu}
+
+Quick Install:
+1. Extract this entire folder (${PACKAGE_FOLDER_NAME}) to any location.
+2. Double-click Install-ThermSwitchG15.bat and click Yes on the UAC prompt.
+3. ThermSwitch compiles natively into C:\\Program Files\\ThermSwitch and opens automatically.
+
+Default Hotkeys (live editable inside Settings):
+- Overlay Toggle: ${overlayDisplay}
+- G-Mode Toggle:  ${gModeDisplay}
+- Quick Profiles (while overlay expanded): Alt+1 Quiet, Alt+2 Balanced, Alt+3 Perf, Alt+4 G-Mode
+
+Uninstall:
+- Use Windows 11 Settings -> Apps -> Installed Apps -> ThermSwitch,
+  or run C:\\Program Files\\ThermSwitch\\Uninstall-ThermSwitchG15.bat.
+`;
+}
+
+export function generatePackageZipBytes(config: AppConfig): Uint8Array {
+  const artifacts = generateAllArtifacts(config);
+  const entries = [
+    ...artifacts.map((artifact) => ({
+      path: `${PACKAGE_FOLDER_NAME}/${artifact.filename}`,
+      content: artifact.content,
+      crlf: true,
+    })),
+    {
+      path: `${PACKAGE_FOLDER_NAME}/README.txt`,
+      content: generatePackageReadme(config),
+      crlf: true,
+    },
+  ];
+  return buildZipArchive(entries);
+}
+
+export function generateCSharpTrayApp(config: AppConfig): string {
+  const { settings, rules } = config;
+  const activeRules = rules.filter((r) => r.enabled);
+
+  const quietHex = getWmiHexForPreset('quiet', settings.wmiTable);
+  const balancedHex = getWmiHexForPreset('balanced', settings.wmiTable);
+  const perfHex = getWmiHexForPreset('performance', settings.wmiTable);
+  const gModeHex = getWmiHexForPreset('g_mode', settings.wmiTable);
+  const overlayHk = getWin32OverlayHotkey(settings.overlayHotkey);
+  const gModeHk = getWin32GModeHotkey(settings.gModeKeyBinding);
+  const configDirDisplay = settings.lockConfigToProgramData
+    ? '%ProgramData%\\ThermSwitch\\apps.json'
+    : '%LOCALAPPDATA%\\ThermSwitch\\apps.json';
+
+  const ruleEntries =
+    activeRules.length > 0
+      ? activeRules
+          .map(
+            (r) =>
+              `            new AppRuleConfig("${escapeCSharpString(r.name)}", "${escapeCSharpString(r.executable.toLowerCase())}", "${escapeCSharpString((r.matchPath ?? '').toLowerCase())}", ${r.requireExactPath ? 'true' : 'false'}, "${escapeCSharpString(r.expectedPublisher ?? '')}", "${r.targetPreset}", "${r.exitPreset}"),`
+          )
+          .join('\n')
+      : '            // new AppRuleConfig("Blender", "blender.exe", "", false, "", "performance", "quiet")';
+
+  const watcherSetup =
+    settings.detectionMode === 'wmi-events'
+      ? `            try
+            {
+                _startWatcher = new ManagementEventWatcher(new WqlEventQuery("SELECT * FROM Win32_ProcessStartTrace"));
+                _startWatcher.EventArrived += (s, e) => BeginInvokeSafe(() => EvaluateProcesses(true));
+                _startWatcher.Start();
+
+                _stopWatcher = new ManagementEventWatcher(new WqlEventQuery("SELECT * FROM Win32_ProcessStopTrace"));
+                _stopWatcher.EventArrived += (s, e) => BeginInvokeSafe(() => EvaluateProcesses(true));
+                _stopWatcher.Start();
+            }
+            catch
+            {
+                _pollTimer.Interval = ${Math.max(3, settings.pollIntervalSeconds) * 1000};
+                _pollTimer.Start();
+            }`
+      : `            _pollTimer.Interval = ${Math.max(2, settings.pollIntervalSeconds) * 1000};
+            _pollTimer.Start();`;
+
+  return `// ThermSwitchG15.cs - Hardened Installed Standalone Windows 11 App for ${DELL_G15_5511_HARDWARE.model}
+// Hardware: ${DELL_G15_5511_HARDWARE.cpu} | ${DELL_G15_5511_HARDWARE.ram} | ${DELL_G15_5511_HARDWARE.gpu}
+// Install Dir: %ProgramFiles%\\ThermSwitch\\ThermSwitchG15.exe | Config: ${configDirDisplay}
+// Hotkeys: Live Overlay + Live G-Mode Picker (RegisterHotKey MOD_NOREPEAT + WH_KEYBOARD_LL + F17/ACPI G-Key).
+// BIOS G-Mode: Calls Dell G15 5511 SetGMode(1/0) + Thermal_Control(0xAB) with read-only Health Check in Settings.
+// UI: WS_EX_COMPOSITED + WM_SETREDRAW zero-tear tab switching, DPI-aware fullscreen scaling, Browse .exe + Publisher Lock.
+// Security: Startup install-path self-check, SHA-256 + apps.json.bak tamper recovery, Authenticode publisher verification.
+// Safety: Never writes BIOS/NVRAM settings, never locks fan RPM, zero overclocking, zero RGB, zero OEM files, zero telemetry.
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Management;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace ThermSwitchG15
+{
+    static class Win11Theme
+    {
+        private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
+        private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWA_CAPTION_COLOR = 35;
+        private const int DWMWCP_ROUND = 2;
+        private const int DWMWCP_ROUNDSMALL = 3;
+
+        private const int WM_SETREDRAW = 0x000B;
+        private const uint RDW_INVALIDATE = 0x0001u;
+        private const uint RDW_ERASE = 0x0004u;
+        private const uint RDW_ALLCHILDREN = 0x0080u;
+        private const uint RDW_UPDATENOW = 0x0100u;
+        private const uint RDW_FRAME = 0x0400u;
+
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOSIZE = 0x0001u;
+        private const uint SWP_NOMOVE = 0x0002u;
+        private const uint SWP_NOACTIVATE = 0x0010u;
+        private const uint SWP_SHOWWINDOW = 0x0040u;
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateRoundRectRgn(int left, int top, int right, int bottom, int widthEllipse, int heightEllipse);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        private static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr minSize, IntPtr maxSize);
+
+        public static void SetRedraw(IntPtr hwnd, bool enabled)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                SendMessage(hwnd, WM_SETREDRAW, enabled ? new IntPtr(1) : IntPtr.Zero, IntPtr.Zero);
+                if (enabled)
+                {
+                    RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                }
+            }
+            catch { }
+        }
+
+        public static readonly Color BgCanvas = Color.FromArgb(11, 15, 23);
+        public static readonly Color BgSidebar = Color.FromArgb(14, 19, 30);
+        public static readonly Color BgCard = Color.FromArgb(18, 24, 38);
+        public static readonly Color BgInput = Color.FromArgb(13, 18, 29);
+        public static readonly Color BgButton = Color.FromArgb(22, 30, 46);
+        public static readonly Color BgButtonHover = Color.FromArgb(30, 41, 59);
+        public static readonly Color BorderSubtle = Color.FromArgb(31, 41, 55);
+        public static readonly Color BorderStrong = Color.FromArgb(51, 65, 85);
+        public static readonly Color TextPrimary = Color.FromArgb(248, 250, 252);
+        public static readonly Color TextSecondary = Color.FromArgb(148, 163, 184);
+        public static readonly Color TextMuted = Color.FromArgb(100, 116, 139);
+        public static readonly Color AccentBlue = Color.FromArgb(37, 99, 235);
+        public static readonly Color AccentBlueSoft = Color.FromArgb(96, 165, 250);
+        public static readonly Color AccentAmber = Color.FromArgb(245, 158, 11);
+        public static readonly Color AccentGreen = Color.FromArgb(34, 197, 94);
+        public static readonly Color AccentRed = Color.FromArgb(220, 38, 38);
+
+        public static void EnableDpiAwareness()
+        {
+            try { SetProcessDPIAware(); } catch { }
+        }
+
+        public static void ApplyDarkTitleBar(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int dark = 1;
+                if (DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int)) != 0)
+                {
+                    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref dark, sizeof(int));
+                }
+                int captionColorBgr = 0x001E130E;
+                DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref captionColorBgr, sizeof(int));
+            }
+            catch { }
+        }
+
+        public static void ApplyRoundedCorners(IntPtr hwnd, bool smallRadius)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int pref = smallRadius ? DWMWCP_ROUNDSMALL : DWMWCP_ROUND;
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+            }
+            catch { }
+        }
+
+        public static void ApplyDarkControlTheme(Control ctrl)
+        {
+            if (ctrl == null) return;
+            if (ctrl.IsHandleCreated)
+            {
+                try { SetWindowTheme(ctrl.Handle, "DarkMode_Explorer", null); } catch { }
+            }
+            else
+            {
+                ctrl.HandleCreated += (s, e) =>
+                {
+                    try { SetWindowTheme(ctrl.Handle, "DarkMode_Explorer", null); } catch { }
+                };
+            }
+        }
+
+        public static void BringTopMostNoActivate(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); } catch { }
+        }
+
+        public static void ApplyPillRegion(Form form, int ellipse)
+        {
+            if (form == null || !form.IsHandleCreated) return;
+            try
+            {
+                IntPtr rgn = CreateRoundRectRgn(0, 0, form.Width + 1, form.Height + 1, ellipse, ellipse);
+                if (rgn != IntPtr.Zero) SetWindowRgn(form.Handle, rgn, true);
+            }
+            catch { }
+        }
+
+        public static void ClearWindowRegion(Form form)
+        {
+            if (form == null || !form.IsHandleCreated) return;
+            try { SetWindowRgn(form.Handle, IntPtr.Zero, true); } catch { }
+        }
+
+        public static void TrimMemory()
+        {
+            try { SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1)); } catch { }
+        }
+
+        public static Color GetPresetAccent(string preset)
+        {
+            if (preset == "g_mode") return AccentAmber;
+            if (preset == "performance") return AccentBlueSoft;
+            if (preset == "quiet") return AccentGreen;
+            return AccentBlue;
+        }
+
+        public static GraphicsPath CreateRoundedPath(float x, float y, float w, float h, float r)
+        {
+            float d = r * 2f;
+            var path = new GraphicsPath();
+            path.AddArc(x, y, d, d, 180, 90);
+            path.AddArc(x + w - d, y, d, d, 270, 90);
+            path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            path.AddArc(x, y + h - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        public static void DrawBrandMark(Graphics g, float x, float y, float size, Color accent)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = size / 32f;
+            using (var bgPath = CreateRoundedPath(x + 1.5f * s, y + 1.5f * s, 29f * s, 29f * s, 7.5f * s))
+            using (var bgBrush = new SolidBrush(Color.FromArgb(17, 24, 39)))
+            using (var rimPen = new Pen(accent, Math.Max(1.2f, 1.6f * s)))
+            {
+                g.FillPath(bgBrush, bgPath);
+                g.DrawPath(rimPen, bgPath);
+            }
+
+            using (var blade1 = new SolidBrush(accent))
+            using (var blade2 = new SolidBrush(Color.FromArgb(147, 197, 253)))
+            using (var core = new SolidBrush(TextPrimary))
+            {
+                g.FillRectangle(blade1, x + 9.5f * s, y + 9.5f * s, 13f * s, 3.3f * s);
+                g.FillRectangle(blade1, x + 9.5f * s, y + 9.5f * s, 3.3f * s, 13f * s);
+                g.FillRectangle(blade2, x + 15.5f * s, y + 19.2f * s, 7f * s, 3.3f * s);
+                g.FillRectangle(blade2, x + 19.2f * s, y + 15.5f * s, 3.3f * s, 7f * s);
+                g.FillEllipse(core, x + 13.8f * s, y + 13.8f * s, 4.8f * s, 4.8f * s);
+            }
+        }
+
+        public static Icon CreateBrandIcon(int size, Color accent)
+        {
+            using (var bmp = new Bitmap(size, size))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                DrawBrandMark(g, 0, 0, size, accent);
+                IntPtr hIcon = bmp.GetHicon();
+                try
+                {
+                    using (var temp = Icon.FromHandle(hIcon))
+                    {
+                        return (Icon)temp.Clone();
+                    }
+                }
+                finally
+                {
+                    DestroyIcon(hIcon);
+                }
+            }
+        }
+    }
+
+    sealed class BufferedPanel : Panel
+    {
+        public bool DrawCardBorder { get; set; }
+
+        public BufferedPanel()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            UpdateStyles();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (DrawCardBorder)
+            {
+                using (var pen = new Pen(Win11Theme.BorderSubtle, 1))
+                {
+                    e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+                }
+            }
+        }
+    }
+
+    sealed class BufferedTableLayoutPanel : TableLayoutPanel
+    {
+        public BufferedTableLayoutPanel()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            UpdateStyles();
+        }
+    }
+
+    sealed class BufferedListView : ListView
+    {
+        private float[] _columnWeights;
+
+        public BufferedListView()
+        {
+            DoubleBuffered = true;
+            View = View.Details;
+            FullRowSelect = true;
+            HideSelection = false;
+            OwnerDraw = true;
+            BorderStyle = BorderStyle.FixedSingle;
+            BackColor = Win11Theme.BgInput;
+            ForeColor = Win11Theme.TextPrimary;
+            Font = new Font("Segoe UI", 8.75f, FontStyle.Regular);
+            Win11Theme.ApplyDarkControlTheme(this);
+        }
+
+        public void SetColumnWeights(params float[] weights)
+        {
+            _columnWeights = weights;
+            FitColumnsToWidth();
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            FitColumnsToWidth();
+        }
+
+        public void FitColumnsToWidth()
+        {
+            if (_columnWeights == null || Columns.Count == 0 || ClientSize.Width <= 40) return;
+            int avail = Math.Max(120, ClientSize.Width - 6);
+            int used = 0;
+            for (int i = 0; i < Columns.Count && i < _columnWeights.Length; i++)
+            {
+                int w = (i == Columns.Count - 1)
+                    ? Math.Max(60, avail - used)
+                    : Math.Max(60, (int)Math.Round(avail * _columnWeights[i]));
+                Columns[i].Width = w;
+                used += w;
+            }
+        }
+    }
+
+    sealed class DarkMenuColorTable : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground { get { return Win11Theme.BgCard; } }
+        public override Color ImageMarginGradientBegin { get { return Win11Theme.BgCard; } }
+        public override Color ImageMarginGradientMiddle { get { return Win11Theme.BgCard; } }
+        public override Color ImageMarginGradientEnd { get { return Win11Theme.BgCard; } }
+        public override Color MenuBorder { get { return Win11Theme.BorderStrong; } }
+        public override Color MenuItemBorder { get { return Win11Theme.BorderStrong; } }
+        public override Color MenuItemSelected { get { return Win11Theme.BgButtonHover; } }
+        public override Color MenuItemSelectedGradientBegin { get { return Win11Theme.BgButtonHover; } }
+        public override Color MenuItemSelectedGradientEnd { get { return Win11Theme.BgButtonHover; } }
+        public override Color SeparatorDark { get { return Win11Theme.BorderSubtle; } }
+        public override Color SeparatorLight { get { return Win11Theme.BorderSubtle; } }
+    }
+
+    sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public DarkMenuRenderer() : base(new DarkMenuColorTable()) { RoundedEdges = false; }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? Win11Theme.TextPrimary : Win11Theme.TextMuted;
+            base.OnRenderItemText(e);
+        }
+    }
+
+    struct HotkeySpec
+    {
+        public string Display;
+        public uint Modifiers; // 1=Alt, 2=Ctrl, 4=Shift
+        public uint Vk;
+        public bool IsAcpiOnly;
+        public bool Valid;
+    }
+
+    static class HotkeyCodec
+    {
+        public const uint MOD_ALT = 0x0001u;
+        public const uint MOD_CONTROL = 0x0002u;
+        public const uint MOD_SHIFT = 0x0004u;
+        public const uint MOD_NOREPEAT = 0x4000u;
+
+        public static HotkeySpec Parse(string raw, bool requireModifier)
+        {
+            var empty = new HotkeySpec { Valid = false };
+            if (string.IsNullOrEmpty(raw)) return empty;
+            string trimmed = raw.Trim();
+            if (string.Equals(trimmed, "Dell-GKey", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HotkeySpec { Display = "Dell-GKey", Modifiers = 0u, Vk = 0x78u, IsAcpiOnly = true, Valid = true };
+            }
+
+            string[] parts = trimmed.Split('+');
+            bool ctrl = false;
+            bool alt = false;
+            bool shift = false;
+            string mainKey = null;
+            uint vk = 0u;
+
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string p = parts[i].Trim();
+                if (string.IsNullOrEmpty(p)) continue;
+                string upper = p.ToUpperInvariant();
+                if (upper == "CTRL" || upper == "CONTROL") ctrl = true;
+                else if (upper == "ALT") alt = true;
+                else if (upper == "SHIFT") shift = true;
+                else
+                {
+                    if (mainKey != null) return empty;
+                    uint parsedVk = NameToVk(upper);
+                    if (parsedVk == 0u) return empty;
+                    mainKey = upper;
+                    vk = parsedVk;
+                }
+            }
+
+            if (mainKey == null) return empty;
+            bool isFn = (vk >= 0x70u && vk <= 0x7Bu);
+            if (requireModifier && !ctrl && !alt && !isFn) return empty;
+            if (!ctrl && !alt && shift && !isFn) return empty;
+
+            uint mods = 0u;
+            var tokens = new List<string>();
+            if (ctrl) { mods |= MOD_CONTROL; tokens.Add("Ctrl"); }
+            if (alt) { mods |= MOD_ALT; tokens.Add("Alt"); }
+            if (shift) { mods |= MOD_SHIFT; tokens.Add("Shift"); }
+            tokens.Add(mainKey);
+
+            return new HotkeySpec
+            {
+                Display = string.Join("+", tokens.ToArray()),
+                Modifiers = mods,
+                Vk = vk,
+                IsAcpiOnly = false,
+                Valid = true
+            };
+        }
+
+        public static string FromWinFormsKeyEvent(KeyEventArgs e, bool requireModifier)
+        {
+            Keys code = e.KeyCode;
+            if (code == Keys.ControlKey || code == Keys.Menu || code == Keys.ShiftKey ||
+                code == Keys.LControlKey || code == Keys.RControlKey ||
+                code == Keys.LMenu || code == Keys.RMenu ||
+                code == Keys.LShiftKey || code == Keys.RShiftKey ||
+                code == Keys.LWin || code == Keys.RWin)
+            {
+                return null;
+            }
+
+            string keyName = VkToName((uint)code);
+            if (string.IsNullOrEmpty(keyName)) return null;
+
+            var tokens = new List<string>();
+            if (e.Control) tokens.Add("Ctrl");
+            if (e.Alt) tokens.Add("Alt");
+            if (e.Shift) tokens.Add("Shift");
+            tokens.Add(keyName);
+
+            HotkeySpec parsed = Parse(string.Join("+", tokens.ToArray()), requireModifier);
+            return parsed.Valid ? parsed.Display : null;
+        }
+
+        public static uint NameToVk(string upper)
+        {
+            if (upper.Length == 1)
+            {
+                char ch = upper[0];
+                if (ch >= 'A' && ch <= 'Z') return (uint)ch;
+                if (ch >= '0' && ch <= '9') return (uint)ch;
+            }
+            if (upper.Length >= 2 && upper[0] == 'F')
+            {
+                int fn;
+                if (int.TryParse(upper.Substring(1), out fn) && fn >= 1 && fn <= 24)
+                {
+                    return (uint)(0x6F + fn);
+                }
+            }
+            return 0u;
+        }
+
+        public static string VkToName(uint vk)
+        {
+            if (vk >= 0x41u && vk <= 0x5Au) return ((char)vk).ToString();
+            if (vk >= 0x30u && vk <= 0x39u) return ((char)vk).ToString();
+            if (vk >= 0x70u && vk <= 0x87u) return "F" + (vk - 0x6Fu);
+            return "";
+        }
+
+        public static string FormatVkCombo(uint vk, uint mods)
+        {
+            string name = VkToName(vk);
+            if (string.IsNullOrEmpty(name)) name = "VK_0x" + vk.ToString("X2");
+            var parts = new List<string>();
+            if ((mods & MOD_CONTROL) != 0u) parts.Add("Ctrl");
+            if ((mods & MOD_ALT) != 0u) parts.Add("Alt");
+            if ((mods & MOD_SHIFT) != 0u) parts.Add("Shift");
+            parts.Add(name);
+            return string.Join("+", parts.ToArray());
+        }
+    }
+
+    static class Program
+    {
+        private const uint LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800u;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetDefaultDllDirectories(uint directoryFlags);
+
+        [STAThread]
+        static void Main(string[] args)
+        {
+            try { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32); } catch { }
+            Win11Theme.EnableDpiAwareness();
+
+            bool startInTray = false;
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    if (string.Equals(args[i], "--tray", StringComparison.OrdinalIgnoreCase))
+                    {
+                        startInTray = true;
+                        break;
+                    }
+                }
+            }
+
+            bool createdNew;
+            using (var singleInstance = new Mutex(true, @"Global\\ThermSwitchG15_SingleInstance", out createdNew))
+            {
+                if (!createdNew)
+                {
+                    if (!startInTray)
+                    {
+                        try
+                        {
+                            using (var showEvt = EventWaitHandle.OpenExisting(@"Local\\ThermSwitchG15_ShowMain"))
+                            {
+                                showEvt.Set();
+                            }
+                        }
+                        catch { }
+                    }
+                    return;
+                }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new StandaloneTrayApp(startInTray));
+                GC.KeepAlive(singleInstance);
+            }
+        }
+    }
+
+    sealed class AppSettingsDto
+    {
+        public string IdlePreset;
+        public bool AutoRevertOnExit;
+        public int LaunchGraceDelaySeconds;
+        public int ExitCooldownSeconds;
+        public bool InstantAcPowerReaction;
+        public string BatteryFallbackPreset;
+        public bool ResyncOnWake;
+        public bool SyncWindowsPowerMode;
+        public bool AutoDetectBiosTable;
+        public bool BiosFailSafeGuard;
+        public string OverlayHotkey;
+        public string OverlayCorner;
+        public int OverlayAutoTuckSeconds;
+        public bool ShowGModeOsdToast;
+        public bool EnableGModeKey;
+        public string GModeKeyBinding;
+        public bool ConfigIntegrityBackup;
+        public bool VerifyInstallPathOnStartup;
+    }
+
+    sealed class AppRuleConfig
+    {
+        public readonly string DisplayName;
+        public readonly string Executable;
+        public readonly string MatchPath;
+        public readonly bool RequireExactPath;
+        public readonly string ExpectedPublisher;
+        public readonly string LaunchPreset;
+        public readonly string ExitPreset;
+
+        public AppRuleConfig(string displayName, string executable, string matchPath, bool requireExactPath, string expectedPublisher, string launchPreset, string exitPreset)
+        {
+            DisplayName = displayName;
+            Executable = executable;
+            MatchPath = matchPath ?? "";
+            RequireExactPath = requireExactPath && !string.IsNullOrEmpty(MatchPath);
+            ExpectedPublisher = expectedPublisher ?? "";
+            LaunchPreset = launchPreset;
+            ExitPreset = exitPreset;
+        }
+    }
+
+    static class SecuritySelfCheck
+    {
+        private static readonly Dictionary<string, string> PublisherCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public static bool VerifyInstallLocation(out string detail)
+        {
+            try
+            {
+                string exePath = Path.GetFullPath(Application.ExecutablePath);
+                string trustedDir = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ThermSwitch"));
+                string trustedPrefix = trustedDir.EndsWith("\\\\") ? trustedDir : trustedDir + "\\\\";
+                if (exePath.StartsWith(trustedPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    detail = "Install Path OK (Program Files\\\\ThermSwitch)";
+                    return true;
+                }
+                detail = "Warning: Running outside ACL-locked Program Files\\\\ThermSwitch";
+                return false;
+            }
+            catch
+            {
+                detail = "Install path check unavailable";
+                return false;
+            }
+        }
+
+        public static string ComputeSha256Hex(string content)
+        {
+            using (var sha = SHA256.Create())
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(content ?? "");
+                byte[] hash = sha.ComputeHash(bytes);
+                var sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        public static string ReadPublisherName(string fullExePath)
+        {
+            if (string.IsNullOrEmpty(fullExePath)) return "";
+            try
+            {
+                if (!File.Exists(fullExePath)) return "";
+                DateTime mtime = File.GetLastWriteTimeUtc(fullExePath);
+                string cacheKey = fullExePath.ToLowerInvariant() + "|" + mtime.Ticks;
+                string cached;
+                lock (PublisherCache)
+                {
+                    if (PublisherCache.TryGetValue(cacheKey, out cached)) return cached;
+                }
+
+                string pub = "";
+                try
+                {
+                    X509Certificate cert = X509Certificate.CreateFromSignedFile(fullExePath);
+                    try
+                    {
+                        pub = ExtractCommonName(cert.Subject);
+                    }
+                    finally
+                    {
+                        cert.Reset();
+                    }
+                }
+                catch { pub = ""; }
+
+                lock (PublisherCache)
+                {
+                    if (PublisherCache.Count > 512) PublisherCache.Clear();
+                    PublisherCache[cacheKey] = pub;
+                }
+                return pub;
+            }
+            catch { return ""; }
+        }
+
+        public static bool MatchesExpectedPublisher(string fullExePath, string expectedPublisher)
+        {
+            if (string.IsNullOrEmpty(expectedPublisher)) return true;
+            string actual = ReadPublisherName(fullExePath);
+            if (string.IsNullOrEmpty(actual)) return false;
+            return actual.IndexOf(expectedPublisher, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static string ExtractCommonName(string subject)
+        {
+            if (string.IsNullOrEmpty(subject)) return "";
+            int idx = subject.IndexOf("CN=", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return subject.Trim();
+            string rest = subject.Substring(idx + 3).Trim();
+            if (rest.Length > 0 && rest[0] == '"')
+            {
+                int endQuote = rest.IndexOf('"', 1);
+                if (endQuote > 1) return rest.Substring(1, endQuote - 1).Trim();
+            }
+            int comma = rest.IndexOf(',');
+            return (comma > 0 ? rest.Substring(0, comma) : rest).Trim();
+        }
+    }
+
+    struct ThermalSensors
+    {
+        public int CpuTempC;
+        public int GpuTempC;
+        public int CpuFanRpm;
+        public int VideoFanRpm;
+    }
+
+    static class WindowsPowerOverlay
+    {
+        private static readonly Guid BestPowerEfficiency = new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a");
+        private static readonly Guid BalancedOverlay = Guid.Empty;
+        private static readonly Guid BestPerformance = new Guid("ded574b5-45a0-4f42-8737-46345c09c238");
+
+        [DllImport("powrprof.dll", EntryPoint = "PowerSetActiveOverlayScheme")]
+        private static extern uint PowerSetActiveOverlayScheme(Guid overlaySchemeGuid);
+
+        public static void Sync(string preset)
+        {
+            try
+            {
+                Guid target = BalancedOverlay;
+                if (preset == "quiet") target = BestPowerEfficiency;
+                else if (preset == "performance" || preset == "g_mode") target = BestPerformance;
+                PowerSetActiveOverlayScheme(target);
+            }
+            catch { }
+        }
+    }
+
+    static class DellBiosAcpi
+    {
+        // Direct Dell G15 5511 motherboard BIOS ACPI WMI bridge (zero OEM app files required).
+        // Strict 4-method allowlist only: Thermal_Control, Thermal_Information, SetGMode, GetGMode.
+        // Never overrides BIOS NVRAM, TCC, or EC thermal safety tables.
+        private const string BiosWmiNamespace = @"root\\wmi";
+        private const string BiosWmiClass = "AWCCWmiMethodFunction";
+        private static readonly HashSet<string> AllowedMethods = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "Thermal_Control",
+            "Thermal_Information",
+            "SetGMode",
+            "GetGMode"
+        };
+
+        public static string LastWriteError = "";
+
+        private static bool InvokeAllowlistedUint(ManagementObject obj, string methodName, uint arg2, out uint result)
+        {
+            result = 0xFFFFFFFFu;
+            if (!AllowedMethods.Contains(methodName)) return false;
+            try
+            {
+                using (var inParams = obj.GetMethodParameters(methodName))
+                {
+                    if (inParams != null)
+                    {
+                        bool assigned = false;
+                        foreach (PropertyData pd in inParams.Properties)
+                        {
+                            if (string.Equals(pd.Name, "arg2", StringComparison.OrdinalIgnoreCase))
+                            {
+                                inParams[pd.Name] = arg2;
+                                assigned = true;
+                                break;
+                            }
+                        }
+                        if (!assigned)
+                        {
+                            foreach (PropertyData pd in inParams.Properties)
+                            {
+                                inParams[pd.Name] = arg2;
+                                break;
+                            }
+                        }
+                    }
+                    using (var outParams = obj.InvokeMethod(methodName, inParams, null))
+                    {
+                        if (outParams != null)
+                        {
+                            foreach (PropertyData pd in outParams.Properties)
+                            {
+                                if (string.Equals(pd.Name, "argr", StringComparison.OrdinalIgnoreCase) && pd.Value != null)
+                                {
+                                    result = Convert.ToUInt32(pd.Value);
+                                    return result != 0xFFFFFFFFu;
+                                }
+                            }
+                            foreach (PropertyData pd in outParams.Properties)
+                            {
+                                if (pd.Value != null)
+                                {
+                                    result = Convert.ToUInt32(pd.Value);
+                                    return result != 0xFFFFFFFFu;
+                                }
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LastWriteError = methodName + ": " + ex.Message;
+                return false;
+            }
+        }
+
+        public static bool SetGMode(bool enabled)
+        {
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(BiosWmiNamespace, "SELECT * FROM " + BiosWmiClass))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        try
+                        {
+                            uint res;
+                            return InvokeAllowlistedUint(obj, "SetGMode", enabled ? 1u : 0u, out res);
+                        }
+                        finally
+                        {
+                            obj.Dispose();
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LastWriteError = "SetGMode: " + ex.Message;
+            }
+            return false;
+        }
+
+        public static int GetGMode()
+        {
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(BiosWmiNamespace, "SELECT * FROM " + BiosWmiClass))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        try
+                        {
+                            uint res;
+                            if (InvokeAllowlistedUint(obj, "GetGMode", 0u, out res))
+                            {
+                                return (res == 1u) ? 1 : 0;
+                            }
+                        }
+                        finally
+                        {
+                            obj.Dispose();
+                        }
+                    }
+                }
+            }
+            catch { }
+            return -1;
+        }
+
+        public static bool SetThermalProfile(uint modeCode)
+        {
+            try
+            {
+                uint arg2 = ((modeCode & 0xFFu) << 8) | 1u;
+                using (var searcher = new ManagementObjectSearcher(BiosWmiNamespace, "SELECT * FROM " + BiosWmiClass))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        try
+                        {
+                            uint res;
+                            return InvokeAllowlistedUint(obj, "Thermal_Control", arg2, out res);
+                        }
+                        finally
+                        {
+                            obj.Dispose();
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LastWriteError = "Thermal_Control: " + ex.Message;
+            }
+            return false;
+        }
+
+        public static bool ApplyProfile(string preset, uint modeCode, bool leavingGMode)
+        {
+            LastWriteError = "";
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (attempt > 0) Thread.Sleep(60);
+                if (preset == "g_mode")
+                {
+                    // Dell G15 5511 firmware requires BOTH Thermal_Control(0xAB) and SetGMode(1) with EC settle gap
+                    bool tOk = SetThermalProfile(modeCode);
+                    Thread.Sleep(40);
+                    bool gOk = SetGMode(true);
+                    if (gOk || tOk) return true;
+                }
+                else
+                {
+                    if (leavingGMode || GetGMode() == 1)
+                    {
+                        SetGMode(false);
+                        Thread.Sleep(40);
+                    }
+                    if (SetThermalProfile(modeCode)) return true;
+                }
+            }
+            return false;
+        }
+
+        public static ThermalSensors ReadSensors()
+        {
+            var data = new ThermalSensors();
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(BiosWmiNamespace, "SELECT * FROM " + BiosWmiClass))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        data.CpuTempC = QueryThermalInfo(obj, 0x01u, 0x04u);
+                        data.GpuTempC = QueryThermalInfo(obj, 0x06u, 0x04u);
+                        data.CpuFanRpm = QueryThermalInfo(obj, 0x32u, 0x05u);
+                        data.VideoFanRpm = QueryThermalInfo(obj, 0x33u, 0x05u);
+                        break;
+                    }
+                }
+            }
+            catch { }
+            return data;
+        }
+
+        public static string RunHealthCheck(uint balancedCode, bool installPathVerified, bool configRecovered)
+        {
+            bool wmiFound = false;
+            int gModeState = -1;
+            var sensors = new ThermalSensors();
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(BiosWmiNamespace, "SELECT * FROM " + BiosWmiClass))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        wmiFound = true;
+                        uint gRes;
+                        if (InvokeAllowlistedUint(obj, "GetGMode", 0u, out gRes)) gModeState = (gRes == 1u) ? 1 : 0;
+                        sensors.CpuTempC = QueryThermalInfo(obj, 0x01u, 0x04u);
+                        sensors.GpuTempC = QueryThermalInfo(obj, 0x06u, 0x04u);
+                        sensors.CpuFanRpm = QueryThermalInfo(obj, 0x32u, 0x05u);
+                        sensors.VideoFanRpm = QueryThermalInfo(obj, 0x33u, 0x05u);
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            string tableName = (balancedCode == 0xA0u) ? "USTT (0xA0-0xAB)" : "Legacy (0x96-0xAB)";
+            string gText = gModeState == 1 ? "ON" : (gModeState == 0 ? "OFF" : "Thermal_Control only");
+            string pathText = installPathVerified ? "Path: OK" : "Path: Non-ProgramFiles";
+            string cfgText = configRecovered ? "Config: Restored from .bak" : "Config: SHA-256 OK";
+
+            if (!wmiFound)
+            {
+                return "WMI Missing: Run as Administrator on Dell G15 5511 (" + pathText + " | " + cfgText + ")";
+            }
+            return "BIOS OK | " + tableName + " | G-Mode: " + gText +
+                   " | CPU " + sensors.CpuTempC + "C/" + sensors.CpuFanRpm + "RPM" +
+                   " | GPU " + sensors.GpuTempC + "C/" + sensors.VideoFanRpm + "RPM | " +
+                   pathText + " | " + cfgText;
+        }
+
+        private static int QueryThermalInfo(ManagementObject obj, uint entityId, uint opCode)
+        {
+            uint arg2 = ((entityId & 0xFFu) << 8) | (opCode & 0xFFu);
+            uint res;
+            if (InvokeAllowlistedUint(obj, "Thermal_Information", arg2, out res))
+            {
+                int val = (int)res;
+                return val >= 0 && val < 65000 ? val : 0;
+            }
+            return 0;
+        }
+    }
+
+    sealed class DarkGameOverlay : Form
+    {
+        private const int WS_EX_TOPMOST = 0x00000008;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const int ExpandedWidth = 420;
+        private const int ExpandedHeight = 190;
+        // Samsung Edge Panel style slim tucked handle (zero text/values)
+        private const int TuckedWidth = 9;
+        private const int TuckedHeight = 76;
+
+        private readonly BufferedPanel _expandedPanel;
+        private readonly BufferedPanel _tuckedPanel;
+        private readonly Label _titleLabel;
+        private readonly Label _cpuValue;
+        private readonly Label _gpuValue;
+        private readonly Label _cpuFanValue;
+        private readonly Label _videoFanValue;
+        private readonly Button _pinButton;
+        private readonly Dictionary<string, Button> _profileButtons = new Dictionary<string, Button>();
+        private readonly System.Windows.Forms.Timer _autoTuckTimer;
+        private string _hotkeyLabel;
+        private string _corner;
+        private int _autoTuckSeconds;
+        private string _activePreset = "balanced";
+        private bool _isPinned = false;
+        private bool _isTucked = false;
+
+        // Focus-free overlay: never steals focus or minimizes fullscreen games when opened or clicked
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+                return cp;
+            }
+        }
+
+        public DarkGameOverlay(Action<string> onSelectProfile, string hotkeyLabel, string corner, int autoTuckSeconds)
+        {
+            _hotkeyLabel = hotkeyLabel;
+            _corner = corner;
+            _autoTuckSeconds = autoTuckSeconds;
+
+            AutoScaleMode = AutoScaleMode.None;
+            DoubleBuffered = true;
+            FormBorderStyle = FormBorderStyle.None;
+            TopMost = true;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Win11Theme.BgSidebar;
+            ForeColor = Win11Theme.TextPrimary;
+            Size = new Size(ExpandedWidth, ExpandedHeight);
+            Opacity = 0.96;
+
+            _autoTuckTimer = new System.Windows.Forms.Timer();
+            _autoTuckTimer.Tick += (s, e) =>
+            {
+                _autoTuckTimer.Stop();
+                if (!_isPinned && Visible) TuckToEdge();
+            };
+
+            // Expanded overlay layout
+            _expandedPanel = new BufferedPanel { Dock = DockStyle.Fill, BackColor = Win11Theme.BgSidebar };
+            _expandedPanel.Paint += (s, e) =>
+            {
+                Win11Theme.DrawBrandMark(e.Graphics, 14, 11, 18, Win11Theme.GetPresetAccent(_activePreset));
+                using (var div = new Pen(Win11Theme.BorderSubtle, 1))
+                {
+                    e.Graphics.DrawLine(div, 14, 40, ExpandedWidth - 14, 40);
+                    e.Graphics.DrawLine(div, 14, 118, ExpandedWidth - 14, 118);
+                    e.Graphics.DrawLine(div, 102, 50, 102, 106);
+                    e.Graphics.DrawLine(div, 210, 50, 210, 106);
+                    e.Graphics.DrawLine(div, 304, 50, 304, 106);
+                }
+                using (var border = new Pen(Win11Theme.BorderStrong, 1))
+                {
+                    e.Graphics.DrawRectangle(border, 0, 0, ExpandedWidth - 1, ExpandedHeight - 1);
+                }
+            };
+
+            _titleLabel = new Label
+            {
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
+                ForeColor = Win11Theme.TextSecondary,
+                Location = new Point(38, 12),
+                AutoSize = true
+            };
+            _expandedPanel.Controls.Add(_titleLabel);
+
+            _pinButton = new Button
+            {
+                Text = "Pin",
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
+                Size = new Size(60, 24),
+                Location = new Point(314, 8),
+                BackColor = Win11Theme.BgButton,
+                ForeColor = Win11Theme.TextSecondary,
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _pinButton.FlatAppearance.BorderColor = Win11Theme.BorderStrong;
+            _pinButton.FlatAppearance.BorderSize = 1;
+            _pinButton.FlatAppearance.MouseOverBackColor = Win11Theme.BgButtonHover;
+            _pinButton.Click += (s, e) => TogglePin();
+            _expandedPanel.Controls.Add(_pinButton);
+
+            var closeButton = new Button
+            {
+                Text = "X",
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
+                Size = new Size(28, 24),
+                Location = new Point(380, 8),
+                BackColor = Win11Theme.BgButton,
+                ForeColor = Win11Theme.TextSecondary,
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            closeButton.FlatAppearance.BorderColor = Win11Theme.BorderStrong;
+            closeButton.FlatAppearance.BorderSize = 1;
+            closeButton.FlatAppearance.MouseOverBackColor = Win11Theme.BgButtonHover;
+            closeButton.Click += (s, e) => HideOverlay();
+            _expandedPanel.Controls.Add(closeButton);
+
+            _cpuValue = AddMetricCell(_expandedPanel, "CPU", 16, 52);
+            _cpuFanValue = AddMetricCell(_expandedPanel, "CPU Fan", 112, 52);
+            _gpuValue = AddMetricCell(_expandedPanel, "GPU", 220, 52);
+            _videoFanValue = AddMetricCell(_expandedPanel, "Video Fan", 314, 52);
+
+            string[] ids = { "quiet", "balanced", "performance", "g_mode" };
+            string[] labels = { "Quiet", "Balanced", "Perf", "G-Mode" };
+            for (int i = 0; i < ids.Length; i++)
+            {
+                string id = ids[i];
+                var btn = new Button
+                {
+                    Text = labels[i],
+                    FlatStyle = FlatStyle.Flat,
+                    Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                    Size = new Size(92, 34),
+                    Location = new Point(14 + (i * 99), 136),
+                    BackColor = Win11Theme.BgButton,
+                    ForeColor = Win11Theme.TextPrimary,
+                    Cursor = Cursors.Hand,
+                    TabStop = false
+                };
+                btn.FlatAppearance.BorderColor = Win11Theme.BorderStrong;
+                btn.FlatAppearance.BorderSize = 1;
+                btn.FlatAppearance.MouseOverBackColor = Win11Theme.BgButtonHover;
+                btn.Click += (s, e) =>
+                {
+                    ResetAutoTuckTimer();
+                    onSelectProfile(id);
+                };
+                _profileButtons[id] = btn;
+                _expandedPanel.Controls.Add(btn);
+            }
+
+            // Ultra-slim Samsung Edge Panel style tucked edge handle (zero text/values)
+            _tuckedPanel = new BufferedPanel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.FromArgb(20, 28, 44),
+                Visible = false,
+                Cursor = Cursors.Hand
+            };
+            _tuckedPanel.Paint += (s, e) =>
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                bool isLeft = (_corner == "top-left" || _corner == "bottom-left");
+                Color lineColor = (_activePreset == "g_mode")
+                    ? Win11Theme.AccentAmber
+                    : Win11Theme.AccentBlueSoft;
+                using (var bg = new SolidBrush(Color.FromArgb(17, 24, 39)))
+                {
+                    e.Graphics.FillRectangle(bg, 0, 0, TuckedWidth, TuckedHeight);
+                }
+                int barX = isLeft ? 2 : 3;
+                using (var path = Win11Theme.CreateRoundedPath(barX, 8, 4, TuckedHeight - 16, 2))
+                using (var brush = new SolidBrush(lineColor))
+                {
+                    e.Graphics.FillPath(brush, path);
+                }
+            };
+            _tuckedPanel.Click += (s, e) => ExpandFromEdge();
+            _tuckedPanel.MouseEnter += (s, e) => ExpandFromEdge();
+
+            Controls.Add(_expandedPanel);
+            Controls.Add(_tuckedPanel);
+
+            ConfigurePlacement(corner, autoTuckSeconds);
+        }
+
+        public bool IsPinned { get { return _isPinned; } }
+        public bool IsTucked { get { return _isTucked; } }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Win11Theme.ApplyRoundedCorners(Handle, false);
+        }
+
+        public void SetHotkeyLabel(string hotkeyLabel)
+        {
+            if (!string.IsNullOrEmpty(hotkeyLabel))
+            {
+                _hotkeyLabel = hotkeyLabel;
+                UpdateHeaderState();
+            }
+        }
+
+        public void ShowExpanded()
+        {
+            _isTucked = false;
+            _tuckedPanel.Visible = false;
+            _expandedPanel.Visible = true;
+            Opacity = 0.96;
+            Size = new Size(ExpandedWidth, ExpandedHeight);
+            Win11Theme.ClearWindowRegion(this);
+            Win11Theme.ApplyRoundedCorners(Handle, false);
+            PositionWindow();
+            if (!Visible) Show();
+            Win11Theme.BringTopMostNoActivate(Handle);
+            _expandedPanel.Invalidate();
+            ResetAutoTuckTimer();
+        }
+
+        public void ExpandFromEdge()
+        {
+            if (!_isTucked && Visible) return;
+            ShowExpanded();
+        }
+
+        public void TuckToEdge()
+        {
+            if (_isPinned) return;
+            _autoTuckTimer.Stop();
+            _isTucked = true;
+            _expandedPanel.Visible = false;
+            _tuckedPanel.Visible = true;
+            Opacity = 0.80;
+            Size = new Size(TuckedWidth, TuckedHeight);
+            Win11Theme.ApplyPillRegion(this, 8);
+            PositionWindow();
+            Win11Theme.BringTopMostNoActivate(Handle);
+            _tuckedPanel.Invalidate();
+        }
+
+        public void HideOverlay()
+        {
+            _autoTuckTimer.Stop();
+            _isTucked = false;
+            Hide();
+        }
+
+        public void TogglePin()
+        {
+            _isPinned = !_isPinned;
+            UpdateHeaderState();
+            if (_isPinned)
+            {
+                _autoTuckTimer.Stop();
+                if (_isTucked) ShowExpanded();
+            }
+            else if (Visible)
+            {
+                ResetAutoTuckTimer();
+            }
+        }
+
+        public void ConfigurePlacement(string corner, int autoTuckSeconds)
+        {
+            _corner = string.IsNullOrEmpty(corner) ? "top-right" : corner;
+            _autoTuckSeconds = Math.Max(0, autoTuckSeconds);
+            UpdateHeaderState();
+            PositionWindow();
+            if (Visible && !_isTucked && !_isPinned) ResetAutoTuckTimer();
+        }
+
+        private void UpdateHeaderState()
+        {
+            _pinButton.Text = _isPinned ? "Pinned" : "Pin";
+            _pinButton.BackColor = _isPinned ? Win11Theme.AccentBlue : Win11Theme.BgButton;
+            _pinButton.ForeColor = _isPinned ? Color.White : Win11Theme.TextSecondary;
+
+            string status = _isPinned
+                ? " \\u00B7 Pinned"
+                : (_autoTuckSeconds > 0 ? " \\u00B7 " + _hotkeyLabel + " \\u00B7 Tucks " + _autoTuckSeconds + "s" : " \\u00B7 " + _hotkeyLabel);
+            _titleLabel.Text = "ThermSwitch" + status;
+        }
+
+        private void PositionWindow()
+        {
+            Screen activeScreen = Screen.FromPoint(Cursor.Position);
+            Rectangle area = _isTucked ? activeScreen.Bounds : activeScreen.WorkingArea;
+            bool isLeft = (_corner == "top-left" || _corner == "bottom-left");
+            bool isBottom = (_corner == "bottom-left" || _corner == "bottom-right");
+            int marginX = _isTucked ? 0 : 20;
+            int marginY = _isTucked ? 120 : 20;
+
+            int x = isLeft ? area.Left + marginX : area.Right - Width - marginX;
+            int y = isBottom ? area.Bottom - Height - marginY : area.Top + marginY;
+            Location = new Point(x, y);
+        }
+
+        private void ResetAutoTuckTimer()
+        {
+            _autoTuckTimer.Stop();
+            if (!_isPinned && _autoTuckSeconds > 0)
+            {
+                _autoTuckTimer.Interval = _autoTuckSeconds * 1000;
+                _autoTuckTimer.Start();
+            }
+        }
+
+        private Label AddMetricCell(Control parent, string caption, int x, int y)
+        {
+            var cap = new Label
+            {
+                Text = caption,
+                Font = new Font("Segoe UI", 8f, FontStyle.Regular),
+                ForeColor = Win11Theme.TextSecondary,
+                Location = new Point(x, y),
+                AutoSize = true
+            };
+            var val = new Label
+            {
+                Text = "--",
+                Font = new Font("Consolas", 11.5f, FontStyle.Bold),
+                ForeColor = Win11Theme.TextPrimary,
+                Location = new Point(x, y + 20),
+                AutoSize = true
+            };
+            parent.Controls.Add(cap);
+            parent.Controls.Add(val);
+            return val;
+        }
+
+        public void UpdateView(string activePreset, ThermalSensors sensors)
+        {
+            _activePreset = activePreset;
+            string cpuText = sensors.CpuTempC > 0 ? sensors.CpuTempC + "\\u00B0C" : "--\\u00B0C";
+            string gpuText = sensors.GpuTempC > 0 ? sensors.GpuTempC + "\\u00B0C" : "--\\u00B0C";
+            _cpuValue.Text = cpuText;
+            _gpuValue.Text = gpuText;
+            _cpuFanValue.Text = sensors.CpuFanRpm > 0 ? sensors.CpuFanRpm.ToString("N0") + " RPM" : "0 RPM";
+            _videoFanValue.Text = sensors.VideoFanRpm > 0 ? sensors.VideoFanRpm.ToString("N0") + " RPM" : "0 RPM";
+
+            foreach (var kv in _profileButtons)
+            {
+                bool active = kv.Key == activePreset;
+                Color activeColor = kv.Key == "g_mode" ? Color.FromArgb(180, 83, 9) : Win11Theme.AccentBlue;
+                kv.Value.BackColor = active ? activeColor : Win11Theme.BgButton;
+                kv.Value.ForeColor = active ? Color.White : Win11Theme.TextSecondary;
+                kv.Value.FlatAppearance.BorderColor = active ? activeColor : Win11Theme.BorderStrong;
+            }
+            if (_isTucked) _tuckedPanel.Invalidate();
+            else _expandedPanel.Invalidate();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _autoTuckTimer != null)
+            {
+                _autoTuckTimer.Stop();
+                _autoTuckTimer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    sealed class OsdToastForm : Form
+    {
+        private const int WS_EX_TOPMOST = 0x00000008;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+
+        private readonly Label _titleLabel;
+        private readonly Label _detailLabel;
+        private readonly System.Windows.Forms.Timer _hideTimer;
+        private string _corner;
+        private bool _isGMode;
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+                return cp;
+            }
+        }
+
+        public OsdToastForm(string corner)
+        {
+            _corner = string.IsNullOrEmpty(corner) ? "top-right" : corner;
+            AutoScaleMode = AutoScaleMode.None;
+            DoubleBuffered = true;
+            FormBorderStyle = FormBorderStyle.None;
+            TopMost = true;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Win11Theme.BgSidebar;
+            ForeColor = Win11Theme.TextPrimary;
+            Size = new Size(252, 62);
+            Opacity = 0.96;
+
+            _titleLabel = new Label
+            {
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                ForeColor = Win11Theme.TextPrimary,
+                Location = new Point(46, 11),
+                AutoSize = true
+            };
+            _detailLabel = new Label
+            {
+                Font = new Font("Consolas", 8f, FontStyle.Regular),
+                ForeColor = Win11Theme.TextSecondary,
+                Location = new Point(46, 34),
+                AutoSize = true
+            };
+            Controls.Add(_titleLabel);
+            Controls.Add(_detailLabel);
+
+            _hideTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+            _hideTimer.Tick += (s, e) => { _hideTimer.Stop(); Hide(); };
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Win11Theme.ApplyRoundedCorners(Handle, true);
+        }
+
+        public void SetCorner(string corner)
+        {
+            _corner = string.IsNullOrEmpty(corner) ? "top-right" : corner;
+        }
+
+        public void ShowToast(string title, string detail, bool isGMode)
+        {
+            _isGMode = isGMode;
+            _titleLabel.Text = title;
+            _titleLabel.ForeColor = isGMode ? Color.FromArgb(253, 230, 138) : Win11Theme.TextPrimary;
+            _detailLabel.Text = detail;
+
+            Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
+            bool isLeft = (_corner == "top-left" || _corner == "bottom-left");
+            bool isBottom = (_corner == "bottom-left" || _corner == "bottom-right");
+            int x = isLeft ? area.Left + 20 : area.Right - Width - 20;
+            int y = isBottom ? area.Bottom - Height - 20 : area.Top + 20;
+            Location = new Point(x, y);
+
+            _hideTimer.Stop();
+            if (!Visible) Show();
+            Win11Theme.BringTopMostNoActivate(Handle);
+            Invalidate();
+            _hideTimer.Start();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Win11Theme.DrawBrandMark(e.Graphics, 13, 18, 24, _isGMode ? Win11Theme.AccentAmber : Win11Theme.AccentBlue);
+            Color borderColor = _isGMode ? Win11Theme.AccentAmber : Win11Theme.BorderStrong;
+            using (var pen = new Pen(borderColor, 1))
+            {
+                e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _hideTimer != null)
+            {
+                _hideTimer.Stop();
+                _hideTimer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    sealed class MainDashboardForm : Form
+    {
+        private const int WS_EX_COMPOSITED = 0x02000000;
+
+        private readonly StandaloneTrayApp _app;
+        private readonly Button _navOverview;
+        private readonly Button _navRules;
+        private readonly Button _navSettings;
+        private readonly Label _headerTitle;
+        private readonly BufferedPanel _contentHost;
+        private readonly BufferedPanel _overviewPage;
+        private readonly BufferedPanel _rulesPage;
+        private readonly BufferedPanel _settingsPage;
+
+        // Overview live controls
+        private readonly Label _profileValue;
+        private readonly Label _profileSub;
+        private readonly Label _cpuValue;
+        private readonly Label _cpuFanSub;
+        private readonly Label _gpuValue;
+        private readonly Label _gpuFanSub;
+        private readonly Label _powerValue;
+        private readonly Label _powerSub;
+        private readonly Label _statusLine;
+        private readonly Button _pauseBtn;
+        private readonly Dictionary<string, Button> _profileButtons = new Dictionary<string, Button>();
+        private readonly BufferedListView _overviewRulesList;
+
+        // App Rules controls (with Exact Path + Publisher Anti-Spoofing)
+        private readonly ComboBox _appsPickerCombo;
+        private readonly List<AppRuleConfig> _pickerSnapshot = new List<AppRuleConfig>();
+        private readonly TextBox _ruleNameBox;
+        private readonly TextBox _ruleExeBox;
+        private readonly TextBox _ruleFolderBox;
+        private readonly CheckBox _ruleExactPathCheck;
+        private readonly TextBox _rulePublisherBox;
+        private readonly ComboBox _ruleLaunchCombo;
+        private readonly ComboBox _ruleExitCombo;
+        private readonly Label _ruleErrorLabel;
+        private readonly BufferedListView _rulesList;
+
+        // Settings controls (Live Overlay + Live G-Mode Picker + Key Detector + BIOS Health Check)
+        private readonly TextBox _overlayHotkeyBox;
+        private readonly Button _recordHotkeyBtn;
+        private readonly ComboBox _cmbOverlayPreset;
+        private readonly CheckBox _chkEnableGModeKey;
+        private readonly TextBox _gModeHotkeyBox;
+        private readonly Button _recordGModeBtn;
+        private readonly ComboBox _cmbGModePreset;
+        private readonly Label _gModeDetectorLabel;
+        private readonly Label _hotkeyStatusLabel;
+        private readonly CheckBox _chkAutoRevert;
+        private readonly ComboBox _cmbIdlePreset;
+        private readonly NumericUpDown _numLaunchGrace;
+        private readonly NumericUpDown _numExitCooldown;
+        private readonly CheckBox _chkInstantAc;
+        private readonly ComboBox _cmbBatteryFallback;
+        private readonly CheckBox _chkResyncWake;
+        private readonly CheckBox _chkSyncWinPower;
+        private readonly CheckBox _chkFailSafe;
+        private readonly CheckBox _chkAutoDetectBios;
+        private readonly CheckBox _chkConfigBackup;
+        private readonly CheckBox _chkVerifyInstallPath;
+        private readonly Label _healthCheckResultLabel;
+        private readonly ComboBox _cmbOverlayCorner;
+        private readonly NumericUpDown _numOverlayTuck;
+        private readonly CheckBox _chkOsdToast;
+        private readonly Label _settingsSavedLabel;
+        private readonly Icon _windowIcon;
+
+        private bool _recordingOverlayHotkey = false;
+        private bool _recordingGModeHotkey = false;
+        private string _pendingOverlayHotkey = "${overlayHk.display}";
+        private string _pendingGModeHotkey = "${escapeCSharpString(gModeHk.display)}";
+        private bool _allowExit = false;
+
+        // Win32 composited double-buffering across the entire form eliminates tab-switch tearing
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_COMPOSITED;
+                return cp;
+            }
+        }
+
+        public MainDashboardForm(StandaloneTrayApp app)
+        {
+            _app = app;
+            SuspendLayout();
+
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            DoubleBuffered = true;
+            KeyPreview = true;
+            Text = "ThermSwitch - Dell G15 5511";
+            StartPosition = FormStartPosition.CenterScreen;
+            Size = new Size(1040, 700);
+            MinimumSize = new Size(920, 620);
+            BackColor = Win11Theme.BgCanvas;
+            ForeColor = Win11Theme.TextPrimary;
+            Font = new Font("Segoe UI", 9f, FontStyle.Regular);
+            _windowIcon = Win11Theme.CreateBrandIcon(48, Win11Theme.AccentBlue);
+            Icon = _windowIcon;
+
+            // Root 2-column layout (fixed sidebar + responsive main column)
+            var rootGrid = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                Margin = new Padding(0),
+                Padding = new Padding(0),
+                BackColor = Win11Theme.BgCanvas
+            };
+            rootGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 212f));
+            rootGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            rootGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            // ==================== LEFT SIDEBAR ====================
+            var sidebar = new BufferedPanel
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0),
+                BackColor = Win11Theme.BgSidebar
+            };
+            sidebar.Paint += (s, e) =>
+            {
+                Win11Theme.DrawBrandMark(e.Graphics, 18, 16, 26, Win11Theme.AccentBlue);
+                using (var pen = new Pen(Win11Theme.BorderSubtle, 1))
+                {
+                    e.Graphics.DrawLine(pen, sidebar.Width - 1, 0, sidebar.Width - 1, sidebar.Height);
+                    e.Graphics.DrawLine(pen, 0, 58, sidebar.Width - 1, 58);
+                }
+            };
+
+            var brandTitle = new Label
+            {
+                Text = "ThermSwitch",
+                Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
+                ForeColor = Win11Theme.TextPrimary,
+                Location = new Point(52, 18),
+                AutoSize = true
+            };
+            sidebar.Controls.Add(brandTitle);
+
+            var navStack = new BufferedTableLayoutPanel
+            {
+                Location = new Point(12, 72),
+                Size = new Size(188, 132),
+                ColumnCount = 1,
+                RowCount = 3,
+                BackColor = Win11Theme.BgSidebar
+            };
+            navStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            navStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 42f));
+            navStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 42f));
+            navStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 42f));
+
+            _navOverview = CreateNavButton("Overview", (s, e) => SwitchPage("overview"));
+            _navRules = CreateNavButton("App Rules", (s, e) => SwitchPage("rules"));
+            _navSettings = CreateNavButton("Settings", (s, e) => SwitchPage("settings"));
+            navStack.Controls.Add(_navOverview, 0, 0);
+            navStack.Controls.Add(_navRules, 0, 1);
+            navStack.Controls.Add(_navSettings, 0, 2);
+            sidebar.Controls.Add(navStack);
+
+            var sideFooter = new Label
+            {
+                Text = "Dell G15 5511\\nWindows 11 \\u00B7 Zero telemetry",
+                Font = new Font("Segoe UI", 8f, FontStyle.Regular),
+                ForeColor = Win11Theme.TextMuted,
+                Dock = DockStyle.Bottom,
+                Height = 58,
+                Padding = new Padding(18, 12, 10, 8)
+            };
+            sidebar.Controls.Add(sideFooter);
+            rootGrid.Controls.Add(sidebar, 0, 0);
+
+            // ==================== RIGHT WORKSPACE SHELL ====================
+            var rightShell = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                Margin = new Padding(0),
+                Padding = new Padding(0),
+                BackColor = Win11Theme.BgCanvas
+            };
+            rightShell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            rightShell.RowStyles.Add(new RowStyle(SizeType.Absolute, 58f));
+            rightShell.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            // Responsive Top Header Bar (never clips or misaligns in fullscreen or high DPI)
+            var headerPanel = new BufferedPanel
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0),
+                Padding = new Padding(22, 10, 22, 10),
+                BackColor = Win11Theme.BgSidebar
+            };
+            headerPanel.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(Win11Theme.BorderSubtle, 1))
+                {
+                    e.Graphics.DrawLine(pen, 0, headerPanel.Height - 1, headerPanel.Width, headerPanel.Height - 1);
+                }
+            };
+            var headerGrid = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 3,
+                RowCount = 1,
+                BackColor = Win11Theme.BgSidebar
+            };
+            headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            headerGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            _headerTitle = new Label
+            {
+                Text = "Overview",
+                Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
+                ForeColor = Win11Theme.TextPrimary,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            headerGrid.Controls.Add(_headerTitle, 0, 0);
+
+            var headerOverlayBtn = CreateFlowButton("Toggle Overlay", 132, 32, false);
+            headerOverlayBtn.Margin = new Padding(0, 2, 10, 2);
+            headerOverlayBtn.Click += (s, e) => _app.TriggerOverlayFromUi();
+            headerGrid.Controls.Add(headerOverlayBtn, 1, 0);
+
+            var headerTrayBtn = CreateFlowButton("Minimize to Tray", 136, 32, true);
+            headerTrayBtn.Margin = new Padding(0, 2, 0, 2);
+            headerTrayBtn.Click += (s, e) => HideToTray();
+            headerGrid.Controls.Add(headerTrayBtn, 2, 0);
+
+            headerPanel.Controls.Add(headerGrid);
+            rightShell.Controls.Add(headerPanel, 0, 0);
+
+            _contentHost = new BufferedPanel
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0),
+                Padding = new Padding(22, 18, 22, 18),
+                BackColor = Win11Theme.BgCanvas
+            };
+
+            // ==================== PAGE 1: OVERVIEW (FULLSCREEN RESPONSIVE) ====================
+            _overviewPage = new BufferedPanel { Dock = DockStyle.Fill, BackColor = Win11Theme.BgCanvas };
+            var overviewGrid = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                BackColor = Win11Theme.BgCanvas
+            };
+            overviewGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            overviewGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 114f));
+            overviewGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 162f));
+            overviewGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            var statsStrip = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 0, 0, 12),
+                ColumnCount = 4,
+                RowCount = 1,
+                BackColor = Win11Theme.BgCanvas
+            };
+            for (int c = 0; c < 4; c++) statsStrip.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
+            statsStrip.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            statsStrip.Controls.Add(CreateStatCard("Active Profile", false, out _profileValue, out _profileSub), 0, 0);
+            statsStrip.Controls.Add(CreateStatCard("CPU \\u00B7 i5-11260H", false, out _cpuValue, out _cpuFanSub), 1, 0);
+            statsStrip.Controls.Add(CreateStatCard("GPU \\u00B7 RTX 3050", false, out _gpuValue, out _gpuFanSub), 2, 0);
+            statsStrip.Controls.Add(CreateStatCard("Power & Watcher", true, out _powerValue, out _powerSub), 3, 0);
+            overviewGrid.Controls.Add(statsStrip, 0, 0);
+
+            var switcherCard = CreateCardContainer(new Padding(0, 0, 0, 12), new Padding(16, 14, 16, 14));
+            var switcherLayout = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                BackColor = Win11Theme.BgCard
+            };
+            switcherLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            switcherLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28f));
+            switcherLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48f));
+            switcherLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            switcherLayout.Controls.Add(CreateDockedTitle("Thermal Profile & Quick Controls"), 0, 0);
+
+            var profileBtnRow = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 5,
+                RowCount = 1,
+                Margin = new Padding(0, 4, 0, 4),
+                BackColor = Win11Theme.BgCard
+            };
+            for (int i = 0; i < 5; i++) profileBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20f));
+            profileBtnRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            string[] pIds = { "quiet", "balanced", "performance", "g_mode" };
+            string[] pNames = { "Quiet", "Balanced", "Performance", "G-Mode" };
+            for (int i = 0; i < pIds.Length; i++)
+            {
+                string capturedId = pIds[i];
+                var btn = CreateFillButton(pNames[i], false);
+                btn.Margin = new Padding(0, 0, 10, 0);
+                btn.Click += (s, e) => _app.SelectPresetFromUi(capturedId);
+                _profileButtons[capturedId] = btn;
+                profileBtnRow.Controls.Add(btn, i, 0);
+            }
+
+            _pauseBtn = CreateFillButton("Pause Auto-Switch", false);
+            _pauseBtn.Margin = new Padding(0);
+            _pauseBtn.Click += (s, e) => _app.TogglePauseFromUi();
+            profileBtnRow.Controls.Add(_pauseBtn, 4, 0);
+            switcherLayout.Controls.Add(profileBtnRow, 0, 1);
+
+            _statusLine = new Label
+            {
+                Text = "Ready. BIOS Fail-Safe active (95\\u00B0C CPU / 85\\u00B0C GPU).",
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
+                ForeColor = Win11Theme.TextSecondary,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            };
+            switcherLayout.Controls.Add(_statusLine, 0, 2);
+            switcherCard.Controls.Add(switcherLayout);
+            overviewGrid.Controls.Add(switcherCard, 0, 1);
+
+            var watchedCard = CreateCardContainer(new Padding(0), new Padding(16, 14, 16, 14));
+            var watchedLayout = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Win11Theme.BgCard
+            };
+            watchedLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            watchedLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38f));
+            watchedLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            var watchedHeader = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Win11Theme.BgCard
+            };
+            watchedHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            watchedHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            watchedHeader.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            watchedHeader.Controls.Add(CreateDockedTitle("Watched Apps & Games"), 0, 0);
+            var manageBtn = CreateFlowButton("Manage Rules", 122, 30, false);
+            manageBtn.Click += (s, e) => SwitchPage("rules");
+            watchedHeader.Controls.Add(manageBtn, 1, 0);
+            watchedLayout.Controls.Add(watchedHeader, 0, 0);
+
+            _overviewRulesList = CreateStyledListView();
+            _overviewRulesList.Columns.Add("App / Game", 190);
+            _overviewRulesList.Columns.Add("Executable", 170);
+            _overviewRulesList.Columns.Add("Launch Profile", 130);
+            _overviewRulesList.Columns.Add("On Exit", 140);
+            _overviewRulesList.SetColumnWeights(0.32f, 0.30f, 0.19f, 0.19f);
+            watchedLayout.Controls.Add(_overviewRulesList, 0, 1);
+            watchedCard.Controls.Add(watchedLayout);
+            overviewGrid.Controls.Add(watchedCard, 0, 2);
+            _overviewPage.Controls.Add(overviewGrid);
+
+            // ==================== PAGE 2: APP RULES (BROWSE .EXE + EXACT PATH + PUBLISHER ANTI-SPOOFING) ====================
+            _rulesPage = new BufferedPanel { Dock = DockStyle.Fill, BackColor = Win11Theme.BgCanvas, Visible = false };
+            var rulesGrid = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Win11Theme.BgCanvas
+            };
+            rulesGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            rulesGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 250f));
+            rulesGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            var addCard = CreateCardContainer(new Padding(0, 0, 0, 12), new Padding(16, 12, 16, 12));
+            var addLayout = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 6,
+                BackColor = Win11Theme.BgCard
+            };
+            addLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            addLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26f));
+            addLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36f));
+            addLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54f));
+            addLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34f));
+            addLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34f));
+            addLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            addLayout.Controls.Add(CreateDockedTitle("Add Any App or Game (Running, Installed, or Browse .exe)"), 0, 0);
+
+            // Row 1: Running & Installed Picker + Refresh + Browse .exe
+            var pickerRow = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 4,
+                RowCount = 1,
+                BackColor = Win11Theme.BgCard
+            };
+            pickerRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            pickerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            pickerRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            pickerRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            pickerRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            pickerRow.Controls.Add(CreateInlineLabel("Quick Pick:"), 0, 0);
+
+            _appsPickerCombo = CreateDockedCombo();
+            _appsPickerCombo.Margin = new Padding(8, 4, 8, 2);
+            _appsPickerCombo.SelectedIndexChanged += (s, e) =>
+            {
+                int idx = _appsPickerCombo.SelectedIndex - 1;
+                if (idx >= 0 && idx < _pickerSnapshot.Count)
+                {
+                    var picked = _pickerSnapshot[idx];
+                    _ruleNameBox.Text = picked.DisplayName;
+                    _ruleExeBox.Text = picked.Executable;
+                    _ruleFolderBox.Text = picked.MatchPath;
+                    _ruleExactPathCheck.Checked = !string.IsNullOrEmpty(picked.MatchPath);
+                    _rulePublisherBox.Text = picked.ExpectedPublisher;
+                    _ruleErrorLabel.Text = "";
+                }
+            };
+            pickerRow.Controls.Add(_appsPickerCombo, 1, 0);
+
+            var refreshAppsBtn = CreateFlowButton("Refresh List", 98, 28, false);
+            refreshAppsBtn.Margin = new Padding(0, 2, 8, 2);
+            refreshAppsBtn.Click += (s, e) => RefreshAvailableAppsDropdown();
+            pickerRow.Controls.Add(refreshAppsBtn, 2, 0);
+
+            var browseExeBtn = CreateFlowButton("Browse .exe...", 116, 28, true);
+            browseExeBtn.Margin = new Padding(0, 2, 0, 2);
+            browseExeBtn.Click += (s, e) => BrowseForExecutable();
+            pickerRow.Controls.Add(browseExeBtn, 3, 0);
+            addLayout.Controls.Add(pickerRow, 0, 1);
+
+            // Row 2: 5-column proportional form inputs
+            var fieldsRow = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 5,
+                RowCount = 2,
+                BackColor = Win11Theme.BgCard
+            };
+            fieldsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 23f));
+            fieldsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 23f));
+            fieldsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 18f));
+            fieldsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 19f));
+            fieldsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 17f));
+            fieldsRow.RowStyles.Add(new RowStyle(SizeType.Absolute, 20f));
+            fieldsRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            fieldsRow.Controls.Add(CreateSmallCaption("App Name"), 0, 0);
+            fieldsRow.Controls.Add(CreateSmallCaption("Executable (.exe)"), 1, 0);
+            fieldsRow.Controls.Add(CreateSmallCaption("On Launch"), 2, 0);
+            fieldsRow.Controls.Add(CreateSmallCaption("On Exit"), 3, 0);
+            fieldsRow.Controls.Add(CreateSmallCaption(""), 4, 0);
+
+            _ruleNameBox = CreateDockedTextBox();
+            _ruleNameBox.Margin = new Padding(0, 2, 8, 2);
+            fieldsRow.Controls.Add(_ruleNameBox, 0, 1);
+
+            _ruleExeBox = CreateDockedTextBox();
+            _ruleExeBox.Margin = new Padding(0, 2, 8, 2);
+            fieldsRow.Controls.Add(_ruleExeBox, 1, 1);
+
+            _ruleLaunchCombo = CreateDockedCombo();
+            _ruleLaunchCombo.Margin = new Padding(0, 2, 8, 2);
+            _ruleLaunchCombo.Items.AddRange(new object[] { "Quiet", "Balanced", "Performance", "G-Mode" });
+            _ruleLaunchCombo.SelectedIndex = 2;
+            fieldsRow.Controls.Add(_ruleLaunchCombo, 2, 1);
+
+            _ruleExitCombo = CreateDockedCombo();
+            _ruleExitCombo.Margin = new Padding(0, 2, 8, 2);
+            _ruleExitCombo.Items.AddRange(new object[] { "Default Idle", "Balanced", "Quiet", "Keep Current" });
+            _ruleExitCombo.SelectedIndex = 0;
+            fieldsRow.Controls.Add(_ruleExitCombo, 3, 1);
+
+            var addRuleBtn = CreateFillButton("Add Rule", true);
+            addRuleBtn.Margin = new Padding(0, 1, 0, 2);
+            addRuleBtn.Click += (s, e) => SubmitNewRule();
+            fieldsRow.Controls.Add(addRuleBtn, 4, 1);
+            addLayout.Controls.Add(fieldsRow, 0, 2);
+
+            // Row 3: Folder / Exact Path Lock (Anti-Spoofing)
+            var folderRow = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 4,
+                RowCount = 1,
+                BackColor = Win11Theme.BgCard
+            };
+            folderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            folderRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            folderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            folderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            folderRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            folderRow.Controls.Add(CreateInlineLabel("Install Path:"), 0, 0);
+
+            _ruleFolderBox = CreateDockedTextBox();
+            _ruleFolderBox.Margin = new Padding(8, 4, 8, 2);
+            folderRow.Controls.Add(_ruleFolderBox, 1, 0);
+
+            _ruleExactPathCheck = CreateDockedCheck("Exact path lock");
+            _ruleExactPathCheck.Margin = new Padding(4, 6, 8, 0);
+            folderRow.Controls.Add(_ruleExactPathCheck, 2, 0);
+
+            var clearFolderBtn = CreateFlowButton("Clear", 64, 26, false);
+            clearFolderBtn.Margin = new Padding(0, 2, 0, 2);
+            clearFolderBtn.Click += (s, e) => { _ruleFolderBox.Text = ""; _ruleExactPathCheck.Checked = false; _rulePublisherBox.Text = ""; };
+            folderRow.Controls.Add(clearFolderBtn, 3, 0);
+            addLayout.Controls.Add(folderRow, 0, 3);
+
+            // Row 4: Authenticode Publisher Lock (Auto-detected on Browse .exe)
+            var pubRow = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Win11Theme.BgCard
+            };
+            pubRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            pubRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            pubRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            pubRow.Controls.Add(CreateInlineLabel("Publisher Lock (Authenticode CN):"), 0, 0);
+
+            _rulePublisherBox = CreateDockedTextBox();
+            _rulePublisherBox.Margin = new Padding(8, 4, 0, 2);
+            pubRow.Controls.Add(_rulePublisherBox, 1, 0);
+            addLayout.Controls.Add(pubRow, 0, 4);
+
+            _ruleErrorLabel = new Label
+            {
+                Text = "",
+                Font = new Font("Segoe UI", 8.25f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(248, 113, 113),
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            addLayout.Controls.Add(_ruleErrorLabel, 0, 5);
+            addCard.Controls.Add(addLayout);
+            rulesGrid.Controls.Add(addCard, 0, 0);
+
+            var listCard = CreateCardContainer(new Padding(0), new Padding(16, 14, 16, 14));
+            var listLayout = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Win11Theme.BgCard
+            };
+            listLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            listLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38f));
+            listLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            var listHeader = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Win11Theme.BgCard
+            };
+            listHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            listHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            listHeader.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            listHeader.Controls.Add(CreateDockedTitle("Configured Rules (SHA-256 Protected apps.json)"), 0, 0);
+
+            var deleteRuleBtn = CreateFlowButton("Remove Selected", 136, 30, false);
+            deleteRuleBtn.Click += (s, e) => DeleteSelectedRule();
+            listHeader.Controls.Add(deleteRuleBtn, 1, 0);
+            listLayout.Controls.Add(listHeader, 0, 0);
+
+            _rulesList = CreateStyledListView();
+            _rulesList.Columns.Add("App Name", 140);
+            _rulesList.Columns.Add("Executable", 140);
+            _rulesList.Columns.Add("Launch", 90);
+            _rulesList.Columns.Add("On Exit", 90);
+            _rulesList.Columns.Add("Path / Publisher Lock", 220);
+            _rulesList.SetColumnWeights(0.20f, 0.20f, 0.13f, 0.13f, 0.34f);
+            listLayout.Controls.Add(_rulesList, 0, 1);
+            listCard.Controls.Add(listLayout);
+            rulesGrid.Controls.Add(listCard, 0, 1);
+            _rulesPage.Controls.Add(rulesGrid);
+
+            // ==================== PAGE 3: SETTINGS (LIVE PICKERS + HEALTH CHECK + SECURITY) ====================
+            _settingsPage = new BufferedPanel { Dock = DockStyle.Fill, BackColor = Win11Theme.BgCanvas, Visible = false, AutoScroll = true };
+            Win11Theme.ApplyDarkControlTheme(_settingsPage);
+
+            var settingsStack = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 5,
+                Padding = new Padding(0, 0, 6, 12),
+                BackColor = Win11Theme.BgCanvas
+            };
+            settingsStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+
+            // Card 1: Live Overlay & Live G-Mode Hotkey Pickers + Hardware Key Detector
+            var hotkeyCard = CreateAutoCard();
+            var hkGrid = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 4,
+                BackColor = Win11Theme.BgCard
+            };
+            hkGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            hkGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            var hkTitle = CreateDockedTitle("Live Hotkey Pickers & Hardware Key Detector (Applies Immediately)");
+            hkGrid.Controls.Add(hkTitle, 0, 0);
+            hkGrid.SetColumnSpan(hkTitle, 2);
+
+            // Left column: Overlay Hotkey live recorder + preset dropdown
+            var overlayHkPanel = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 3,
+                RowCount = 2,
+                Margin = new Padding(0, 8, 14, 4),
+                BackColor = Win11Theme.BgCard
+            };
+            overlayHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            overlayHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104f));
+            overlayHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 114f));
+
+            var ovCap = CreateSmallCaption("In-Game Overlay Hotkey:");
+            overlayHkPanel.Controls.Add(ovCap, 0, 0);
+            overlayHkPanel.SetColumnSpan(ovCap, 3);
+
+            _overlayHotkeyBox = CreateDockedTextBox();
+            _overlayHotkeyBox.ReadOnly = true;
+            _overlayHotkeyBox.Font = new Font("Consolas", 9.5f, FontStyle.Bold);
+            _overlayHotkeyBox.Margin = new Padding(0, 3, 6, 2);
+            overlayHkPanel.Controls.Add(_overlayHotkeyBox, 0, 1);
+
+            _recordHotkeyBtn = CreateFlowButton("Record Key", 96, 28, true);
+            _recordHotkeyBtn.Margin = new Padding(0, 1, 6, 2);
+            _recordHotkeyBtn.Click += (s, e) => ToggleOverlayHotkeyRecording();
+            overlayHkPanel.Controls.Add(_recordHotkeyBtn, 1, 1);
+
+            _cmbOverlayPreset = CreateDockedCombo();
+            _cmbOverlayPreset.Width = 104;
+            _cmbOverlayPreset.Margin = new Padding(0, 3, 0, 2);
+            _cmbOverlayPreset.Items.AddRange(new object[] { "Presets...", "Alt+G", "Ctrl+Shift+G", "Alt+F10", "Alt+O" });
+            _cmbOverlayPreset.SelectedIndex = 0;
+            _cmbOverlayPreset.SelectedIndexChanged += (s, e) =>
+            {
+                if (_cmbOverlayPreset.SelectedIndex > 0)
+                {
+                    SetRecordedOverlayHotkey(_cmbOverlayPreset.SelectedItem.ToString());
+                    _cmbOverlayPreset.SelectedIndex = 0;
+                }
+            };
+            overlayHkPanel.Controls.Add(_cmbOverlayPreset, 2, 1);
+            hkGrid.Controls.Add(overlayHkPanel, 0, 1);
+
+            // Right column: Live G-Mode Hotkey Picker + Hardware Key Detector
+            var gModeHkPanel = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 3,
+                RowCount = 3,
+                Margin = new Padding(14, 8, 0, 4),
+                BackColor = Win11Theme.BgCard
+            };
+            gModeHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            gModeHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104f));
+            gModeHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 114f));
+
+            _chkEnableGModeKey = CreateDockedCheck("Enable G-Mode Trigger (SetGMode + F17/ACPI)");
+            gModeHkPanel.Controls.Add(_chkEnableGModeKey, 0, 0);
+            gModeHkPanel.SetColumnSpan(_chkEnableGModeKey, 3);
+
+            _gModeHotkeyBox = CreateDockedTextBox();
+            _gModeHotkeyBox.ReadOnly = true;
+            _gModeHotkeyBox.Font = new Font("Consolas", 9.5f, FontStyle.Bold);
+            _gModeHotkeyBox.Margin = new Padding(0, 3, 6, 2);
+            gModeHkPanel.Controls.Add(_gModeHotkeyBox, 0, 1);
+
+            _recordGModeBtn = CreateFlowButton("Record G-Key", 96, 28, true);
+            _recordGModeBtn.Margin = new Padding(0, 1, 6, 2);
+            _recordGModeBtn.Click += (s, e) => ToggleGModeHotkeyRecording();
+            gModeHkPanel.Controls.Add(_recordGModeBtn, 1, 1);
+
+            _cmbGModePreset = CreateDockedCombo();
+            _cmbGModePreset.Width = 104;
+            _cmbGModePreset.Margin = new Padding(0, 3, 0, 2);
+            _cmbGModePreset.Items.AddRange(new object[] { "Presets...", "F9", "Alt+F9", "Ctrl+F9", "Dell-GKey" });
+            _cmbGModePreset.SelectedIndex = 0;
+            _cmbGModePreset.SelectedIndexChanged += (s, e) =>
+            {
+                if (_cmbGModePreset.SelectedIndex > 0)
+                {
+                    SetRecordedGModeHotkey(_cmbGModePreset.SelectedItem.ToString(), "Preset selected");
+                    _cmbGModePreset.SelectedIndex = 0;
+                }
+            };
+            gModeHkPanel.Controls.Add(_cmbGModePreset, 2, 1);
+
+            _gModeDetectorLabel = new Label
+            {
+                Text = "Key Detector: Click Record G-Key and press F9 or your Dell G-Key to inspect signal.",
+                Font = new Font("Consolas", 8f, FontStyle.Regular),
+                ForeColor = Win11Theme.AccentAmber,
+                AutoSize = true,
+                Margin = new Padding(0, 4, 0, 0)
+            };
+            gModeHkPanel.Controls.Add(_gModeDetectorLabel, 0, 2);
+            gModeHkPanel.SetColumnSpan(_gModeDetectorLabel, 3);
+            hkGrid.Controls.Add(gModeHkPanel, 1, 1);
+
+            _hotkeyStatusLabel = new Label
+            {
+                Text = "",
+                Font = new Font("Consolas", 8.25f, FontStyle.Regular),
+                ForeColor = Win11Theme.AccentBlueSoft,
+                AutoSize = true,
+                Margin = new Padding(0, 6, 0, 2)
+            };
+            hkGrid.Controls.Add(_hotkeyStatusLabel, 0, 2);
+            hkGrid.SetColumnSpan(_hotkeyStatusLabel, 2);
+
+            hotkeyCard.Controls.Add(hkGrid);
+            settingsStack.Controls.Add(hotkeyCard, 0, 0);
+
+            // Card 2: Auto-Switch & Exit Timing
+            var autoCard = CreateAutoCard();
+            var autoGrid = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 3,
+                RowCount = 3,
+                BackColor = Win11Theme.BgCard
+            };
+            autoGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38f));
+            autoGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 31f));
+            autoGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 31f));
+
+            var autoTitle = CreateDockedTitle("Auto-Switch & Exit Timing");
+            autoGrid.Controls.Add(autoTitle, 0, 0);
+            autoGrid.SetColumnSpan(autoTitle, 3);
+
+            _chkAutoRevert = CreateDockedCheck("Auto-revert profile when watched apps exit");
+            _chkAutoRevert.Margin = new Padding(0, 8, 0, 8);
+            autoGrid.Controls.Add(_chkAutoRevert, 0, 1);
+            autoGrid.SetColumnSpan(_chkAutoRevert, 3);
+
+            _cmbIdlePreset = CreateDockedCombo();
+            _cmbIdlePreset.Items.AddRange(new object[] { "Quiet", "Balanced" });
+            autoGrid.Controls.Add(WrapLabeledField("Default Idle / Exit Profile", _cmbIdlePreset), 0, 2);
+
+            _numLaunchGrace = CreateDockedNumber(0, 30);
+            autoGrid.Controls.Add(WrapLabeledField("Launch Grace Delay (seconds)", _numLaunchGrace), 1, 2);
+
+            _numExitCooldown = CreateDockedNumber(0, 60);
+            autoGrid.Controls.Add(WrapLabeledField("Exit Cooldown Delay (seconds)", _numExitCooldown), 2, 2);
+
+            autoCard.Controls.Add(autoGrid);
+            settingsStack.Controls.Add(autoCard, 0, 1);
+
+            // Card 3: Power, BIOS Health Check & Security Hardening
+            var powerCard = CreateAutoCard();
+            var powerGrid = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 6,
+                BackColor = Win11Theme.BgCard
+            };
+            powerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58f));
+            powerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42f));
+
+            var powerTitle = CreateDockedTitle("Power, BIOS Health Check & Security Hardening");
+            powerGrid.Controls.Add(powerTitle, 0, 0);
+            powerGrid.SetColumnSpan(powerTitle, 2);
+
+            _chkInstantAc = CreateDockedCheck("Drop Performance / G-Mode immediately on AC unplug");
+            _chkInstantAc.Margin = new Padding(0, 8, 10, 4);
+            powerGrid.Controls.Add(_chkInstantAc, 0, 1);
+
+            _cmbBatteryFallback = CreateDockedCombo();
+            _cmbBatteryFallback.Items.AddRange(new object[] { "Quiet", "Balanced" });
+            powerGrid.Controls.Add(WrapLabeledField("Battery Fallback Profile", _cmbBatteryFallback), 1, 1);
+
+            _chkResyncWake = CreateDockedCheck("Re-apply thermal profile automatically after Sleep / Wake");
+            _chkResyncWake.Margin = new Padding(0, 4, 10, 4);
+            powerGrid.Controls.Add(_chkResyncWake, 0, 2);
+
+            _chkAutoDetectBios = CreateDockedCheck("Auto-detect Dell G15 5511 BIOS codes");
+            _chkAutoDetectBios.Margin = new Padding(0, 4, 0, 4);
+            powerGrid.Controls.Add(_chkAutoDetectBios, 1, 2);
+
+            _chkSyncWinPower = CreateDockedCheck("Sync Windows 11 Power Mode (Efficiency / Balanced / Best)");
+            _chkSyncWinPower.Margin = new Padding(0, 4, 10, 4);
+            powerGrid.Controls.Add(_chkSyncWinPower, 0, 3);
+
+            _chkFailSafe = CreateDockedCheck("BIOS Fail-Safe (block Quiet above 95C / 85C)");
+            _chkFailSafe.Margin = new Padding(0, 4, 0, 4);
+            powerGrid.Controls.Add(_chkFailSafe, 1, 3);
+
+            _chkConfigBackup = CreateDockedCheck("Config integrity backup (apps.json.bak) & SHA-256 tamper recovery");
+            _chkConfigBackup.Margin = new Padding(0, 4, 10, 4);
+            powerGrid.Controls.Add(_chkConfigBackup, 0, 4);
+
+            _chkVerifyInstallPath = CreateDockedCheck("Install-path self-check (Program Files\\\\ThermSwitch)");
+            _chkVerifyInstallPath.Margin = new Padding(0, 4, 0, 4);
+            powerGrid.Controls.Add(_chkVerifyInstallPath, 1, 4);
+
+            var healthRow = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 1,
+                Margin = new Padding(0, 8, 0, 2),
+                BackColor = Win11Theme.BgCard
+            };
+            healthRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            healthRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+
+            var healthBtn = CreateFlowButton("Run BIOS / G-Mode Health Check", 216, 30, false);
+            healthBtn.Margin = new Padding(0, 0, 12, 0);
+            healthBtn.Click += (s, e) =>
+            {
+                string summary = _app.RunBiosHealthCheckFromUi();
+                _healthCheckResultLabel.ForeColor = summary.StartsWith("BIOS OK") ? Win11Theme.AccentGreen : Win11Theme.AccentAmber;
+                _healthCheckResultLabel.Text = summary;
+            };
+            healthRow.Controls.Add(healthBtn, 0, 0);
+
+            _healthCheckResultLabel = new Label
+            {
+                Text = "Read-only check: verifies Dell WMI SetGMode/GetGMode, fan RPM, active table & install integrity.",
+                Font = new Font("Consolas", 8f, FontStyle.Regular),
+                ForeColor = Win11Theme.TextSecondary,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            healthRow.Controls.Add(_healthCheckResultLabel, 1, 0);
+            powerGrid.Controls.Add(healthRow, 0, 5);
+            powerGrid.SetColumnSpan(healthRow, 2);
+
+            powerCard.Controls.Add(powerGrid);
+            settingsStack.Controls.Add(powerCard, 0, 2);
+
+            // Card 4: In-Game Overlay & Edge Handle
+            var overlayCard = CreateAutoCard();
+            var ovGrid = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 3,
+                BackColor = Win11Theme.BgCard
+            };
+            ovGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            ovGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+
+            var ovTitle = CreateDockedTitle("In-Game Overlay & Slim Edge Handle");
+            ovGrid.Controls.Add(ovTitle, 0, 0);
+            ovGrid.SetColumnSpan(ovTitle, 2);
+
+            _cmbOverlayCorner = CreateDockedCombo();
+            _cmbOverlayCorner.Items.AddRange(new object[] { "Top Right", "Top Left", "Bottom Right", "Bottom Left" });
+            ovGrid.Controls.Add(WrapLabeledField("Overlay Screen Corner", _cmbOverlayCorner), 0, 1);
+
+            _numOverlayTuck = CreateDockedNumber(0, 30);
+            ovGrid.Controls.Add(WrapLabeledField("Auto-Tuck to Slim Edge Handle (s, 0=stay open)", _numOverlayTuck), 1, 1);
+
+            _chkOsdToast = CreateDockedCheck("Show 1.5s focus-free G-Mode OSD toast when overlay is hidden");
+            _chkOsdToast.Margin = new Padding(0, 8, 0, 2);
+            ovGrid.Controls.Add(_chkOsdToast, 0, 2);
+            ovGrid.SetColumnSpan(_chkOsdToast, 2);
+
+            overlayCard.Controls.Add(ovGrid);
+            settingsStack.Controls.Add(overlayCard, 0, 3);
+
+            // Save Bar
+            var saveBar = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                Margin = new Padding(0, 6, 0, 0),
+                BackColor = Win11Theme.BgCanvas
+            };
+            var saveSettingsBtn = CreateFlowButton("Save & Apply Settings", 174, 36, true);
+            saveSettingsBtn.Click += (s, e) => SaveSettingsToApp();
+            saveBar.Controls.Add(saveSettingsBtn);
+
+            _settingsSavedLabel = new Label
+            {
+                Text = "",
+                Font = new Font("Segoe UI", 8.75f, FontStyle.Regular),
+                ForeColor = Win11Theme.AccentGreen,
+                AutoSize = true,
+                Margin = new Padding(14, 9, 0, 0)
+            };
+            saveBar.Controls.Add(_settingsSavedLabel);
+            settingsStack.Controls.Add(saveBar, 0, 4);
+
+            _settingsPage.Controls.Add(settingsStack);
+
+            _contentHost.Controls.Add(_overviewPage);
+            _contentHost.Controls.Add(_rulesPage);
+            _contentHost.Controls.Add(_settingsPage);
+            rightShell.Controls.Add(_contentHost, 0, 1);
+            rootGrid.Controls.Add(rightShell, 1, 0);
+            Controls.Add(rootGrid);
+
+            ResumeLayout(true);
+            SwitchPage("overview");
+            SyncFromApp();
+        }
+
+        public bool IsRecordingGModeHotkey { get { return _recordingGModeHotkey; } }
+
+        public void OnHardwareKeyDetectedFromHook(uint vk, uint mods, string sourceNote)
+        {
+            if (!_recordingGModeHotkey) return;
+            string combo = HotkeyCodec.FormatVkCombo(vk, mods);
+            string vkHex = "0x" + vk.ToString("X2");
+            if (vk == 0x80u || sourceNote == "ACPI")
+            {
+                SetRecordedGModeHotkey("Dell-GKey", "Detected Dell Hardware G-Key (" + (sourceNote == "ACPI" ? "AWCCWmiEvent" : "F17 / VK 0x80") + ")");
+                StopAllHotkeyRecording();
+                return;
+            }
+            HotkeySpec parsed = HotkeyCodec.Parse(combo, false);
+            if (parsed.Valid)
+            {
+                SetRecordedGModeHotkey(parsed.Display, "Detected " + parsed.Display + " (VK " + vkHex + ")");
+                StopAllHotkeyRecording();
+            }
+            else
+            {
+                _gModeDetectorLabel.ForeColor = Win11Theme.AccentAmber;
+                _gModeDetectorLabel.Text = "Detected " + combo + " (VK " + vkHex + ") - press F1-F24, Dell G-Key, or Alt/Ctrl+Key.";
+            }
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (_recordingOverlayHotkey || _recordingGModeHotkey)
+            {
+                Keys keyCode = keyData & Keys.KeyCode;
+                if (keyCode == Keys.Escape)
+                {
+                    StopAllHotkeyRecording();
+                    return true;
+                }
+                if (keyCode == Keys.ControlKey || keyCode == Keys.Menu || keyCode == Keys.ShiftKey)
+                {
+                    return true;
+                }
+                var ke = new KeyEventArgs(keyData);
+                if (_recordingOverlayHotkey)
+                {
+                    string captured = HotkeyCodec.FromWinFormsKeyEvent(ke, true);
+                    if (!string.IsNullOrEmpty(captured))
+                    {
+                        SetRecordedOverlayHotkey(captured);
+                        StopAllHotkeyRecording();
+                    }
+                    else
+                    {
+                        _hotkeyStatusLabel.ForeColor = Win11Theme.AccentAmber;
+                        _hotkeyStatusLabel.Text = "Use Alt, Ctrl, or F1-F24 (e.g. Alt+G, Ctrl+Shift+G, Alt+O).";
+                    }
+                }
+                else
+                {
+                    uint vk = (uint)keyCode;
+                    string capturedG = HotkeyCodec.FromWinFormsKeyEvent(ke, false);
+                    if (!string.IsNullOrEmpty(capturedG))
+                    {
+                        SetRecordedGModeHotkey(capturedG, "Detected " + capturedG + " (VK 0x" + vk.ToString("X2") + ")");
+                        StopAllHotkeyRecording();
+                    }
+                    else
+                    {
+                        _gModeDetectorLabel.ForeColor = Win11Theme.AccentAmber;
+                        _gModeDetectorLabel.Text = "Detected VK 0x" + vk.ToString("X2") + " - use F1-F24, Dell G-Key, or Alt/Ctrl+Key.";
+                    }
+                }
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void ToggleOverlayHotkeyRecording()
+        {
+            if (_recordingOverlayHotkey)
+            {
+                StopAllHotkeyRecording();
+                return;
+            }
+            StopAllHotkeyRecording();
+            _recordingOverlayHotkey = true;
+            _app.SetHotkeyRecordingPaused(true);
+            _overlayHotkeyBox.Text = "Press key combo... (Esc)";
+            _overlayHotkeyBox.ForeColor = Win11Theme.AccentBlueSoft;
+            _recordHotkeyBtn.Text = "Cancel";
+            _recordHotkeyBtn.BackColor = Win11Theme.AccentRed;
+            _recordHotkeyBtn.FlatAppearance.BorderColor = Win11Theme.AccentRed;
+            _hotkeyStatusLabel.ForeColor = Win11Theme.AccentBlueSoft;
+            _hotkeyStatusLabel.Text = "Listening for new overlay hotkey...";
+            Focus();
+        }
+
+        private void ToggleGModeHotkeyRecording()
+        {
+            if (_recordingGModeHotkey)
+            {
+                StopAllHotkeyRecording();
+                return;
+            }
+            StopAllHotkeyRecording();
+            _recordingGModeHotkey = true;
+            _app.SetHotkeyRecordingPaused(true);
+            _gModeHotkeyBox.Text = "Press F9 / G-Key... (Esc)";
+            _gModeHotkeyBox.ForeColor = Win11Theme.AccentAmber;
+            _recordGModeBtn.Text = "Cancel";
+            _recordGModeBtn.BackColor = Win11Theme.AccentRed;
+            _recordGModeBtn.FlatAppearance.BorderColor = Win11Theme.AccentRed;
+            _gModeDetectorLabel.ForeColor = Win11Theme.AccentAmber;
+            _gModeDetectorLabel.Text = "Listening... press F9, your Dell G-Key, or any shortcut.";
+            Focus();
+        }
+
+        private void StopAllHotkeyRecording()
+        {
+            _recordingOverlayHotkey = false;
+            _recordingGModeHotkey = false;
+            _app.SetHotkeyRecordingPaused(false);
+            _overlayHotkeyBox.Text = _pendingOverlayHotkey;
+            _overlayHotkeyBox.ForeColor = Win11Theme.TextPrimary;
+            _recordHotkeyBtn.Text = "Record Key";
+            _recordHotkeyBtn.BackColor = Win11Theme.AccentBlue;
+            _recordHotkeyBtn.FlatAppearance.BorderColor = Win11Theme.AccentBlue;
+            _gModeHotkeyBox.Text = _pendingGModeHotkey;
+            _gModeHotkeyBox.ForeColor = Win11Theme.TextPrimary;
+            _recordGModeBtn.Text = "Record G-Key";
+            _recordGModeBtn.BackColor = Win11Theme.AccentBlue;
+            _recordGModeBtn.FlatAppearance.BorderColor = Win11Theme.AccentBlue;
+        }
+
+        private void SetRecordedOverlayHotkey(string hotkey)
+        {
+            HotkeySpec parsed = HotkeyCodec.Parse(hotkey, true);
+            if (!parsed.Valid) return;
+            _pendingOverlayHotkey = parsed.Display;
+            _overlayHotkeyBox.Text = _pendingOverlayHotkey;
+            _hotkeyStatusLabel.ForeColor = Win11Theme.AccentGreen;
+            _hotkeyStatusLabel.Text = "Selected " + _pendingOverlayHotkey + " - click Save & Apply Settings to activate live.";
+        }
+
+        private void SetRecordedGModeHotkey(string hotkey, string detectorNote)
+        {
+            HotkeySpec parsed = HotkeyCodec.Parse(hotkey, false);
+            if (!parsed.Valid) return;
+            _pendingGModeHotkey = parsed.Display;
+            _gModeHotkeyBox.Text = _pendingGModeHotkey;
+            _gModeDetectorLabel.ForeColor = Win11Theme.AccentGreen;
+            _gModeDetectorLabel.Text = detectorNote + " -> click Save & Apply Settings.";
+        }
+
+        private void BrowseForExecutable()
+        {
+            try
+            {
+                using (var dlg = new OpenFileDialog())
+                {
+                    dlg.Title = "Select App or Game Executable (.exe)";
+                    dlg.Filter = "Windows Applications (*.exe)|*.exe|All Files (*.*)|*.*";
+                    dlg.CheckFileExists = true;
+                    dlg.DereferenceLinks = true;
+                    dlg.RestoreDirectory = true;
+                    if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.FileName))
+                    {
+                        string fullPath = dlg.FileName;
+                        string exe = Path.GetFileName(fullPath);
+                        string dir = Path.GetDirectoryName(fullPath) ?? "";
+                        string friendly = Path.GetFileNameWithoutExtension(fullPath);
+                        string publisher = SecuritySelfCheck.ReadPublisherName(fullPath);
+                        try
+                        {
+                            var info = FileVersionInfo.GetVersionInfo(fullPath);
+                            if (!string.IsNullOrEmpty(info.ProductName) && info.ProductName.Trim().Length > 1)
+                            {
+                                friendly = info.ProductName.Trim();
+                            }
+                            else if (!string.IsNullOrEmpty(info.FileDescription) && info.FileDescription.Trim().Length > 1)
+                            {
+                                friendly = info.FileDescription.Trim();
+                            }
+                        }
+                        catch { }
+
+                        if (friendly.Length > 48) friendly = friendly.Substring(0, 48).Trim();
+                        _ruleNameBox.Text = friendly;
+                        _ruleExeBox.Text = exe;
+                        _ruleFolderBox.Text = dir;
+                        _ruleExactPathCheck.Checked = !string.IsNullOrEmpty(dir);
+                        _rulePublisherBox.Text = publisher;
+                        _ruleErrorLabel.Text = "";
+                    }
+                }
+            }
+            catch
+            {
+                _ruleErrorLabel.Text = "Could not open file picker. Type the .exe name directly.";
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _windowIcon != null) _windowIcon.Dispose();
+            base.Dispose(disposing);
+        }
+
+        public void AllowFinalClose()
+        {
+            _allowExit = true;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Win11Theme.ApplyDarkTitleBar(Handle);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_recordingOverlayHotkey || _recordingGModeHotkey) StopAllHotkeyRecording();
+            if (!_allowExit && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                HideToTray();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        private void HideToTray()
+        {
+            if (_recordingOverlayHotkey || _recordingGModeHotkey) StopAllHotkeyRecording();
+            Hide();
+            _app.OnMainWindowHidden();
+            Win11Theme.TrimMemory();
+        }
+
+        // Atomic zero-tear tab transition using WM_SETREDRAW + WS_EX_COMPOSITED
+        private void SwitchPage(string page)
+        {
+            if (_recordingOverlayHotkey || _recordingGModeHotkey) StopAllHotkeyRecording();
+
+            bool handleReady = IsHandleCreated;
+            if (handleReady) Win11Theme.SetRedraw(Handle, false);
+            SuspendLayout();
+            _contentHost.SuspendLayout();
+            try
+            {
+                _overviewPage.Visible = (page == "overview");
+                _rulesPage.Visible = (page == "rules");
+                _settingsPage.Visible = (page == "settings");
+
+                _headerTitle.Text = page == "rules" ? "App Rules" : (page == "settings" ? "Settings" : "Overview");
+                StyleNavButton(_navOverview, page == "overview");
+                StyleNavButton(_navRules, page == "rules");
+                StyleNavButton(_navSettings, page == "settings");
+
+                if (page == "overview") _overviewRulesList.FitColumnsToWidth();
+                if (page == "rules") { RefreshAvailableAppsDropdown(); _rulesList.FitColumnsToWidth(); }
+                if (page == "settings") LoadSettingsIntoControls();
+            }
+            finally
+            {
+                _contentHost.ResumeLayout(true);
+                ResumeLayout(true);
+                if (handleReady) Win11Theme.SetRedraw(Handle, true);
+            }
+        }
+
+        private Button CreateNavButton(string text, EventHandler onClick)
+        {
+            var btn = new Button
+            {
+                Text = "  " + text,
+                TextAlign = ContentAlignment.MiddleLeft,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 2, 0, 2),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            btn.FlatAppearance.BorderSize = 0;
+            btn.Click += onClick;
+            return btn;
+        }
+
+        private void StyleNavButton(Button btn, bool active)
+        {
+            btn.BackColor = active ? Color.FromArgb(29, 78, 216) : Win11Theme.BgSidebar;
+            btn.ForeColor = active ? Color.White : Win11Theme.TextSecondary;
+            btn.FlatAppearance.MouseOverBackColor = active ? Color.FromArgb(29, 78, 216) : Win11Theme.BgButton;
+        }
+
+        private BufferedPanel CreateCardContainer(Padding margin, Padding padding)
+        {
+            return new BufferedPanel
+            {
+                Dock = DockStyle.Fill,
+                Margin = margin,
+                Padding = padding,
+                BackColor = Win11Theme.BgCard,
+                DrawCardBorder = true
+            };
+        }
+
+        private BufferedPanel CreateAutoCard()
+        {
+            return new BufferedPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Margin = new Padding(0, 0, 0, 12),
+                Padding = new Padding(16, 14, 16, 14),
+                BackColor = Win11Theme.BgCard,
+                DrawCardBorder = true
+            };
+        }
+
+        private Control CreateStatCard(string caption, bool isLast, out Label valueLbl, out Label subLbl)
+        {
+            var card = new BufferedPanel
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 0, isLast ? 0 : 10, 0),
+                Padding = new Padding(14, 10, 14, 10),
+                BackColor = Win11Theme.BgCard,
+                DrawCardBorder = true
+            };
+            var grid = new BufferedTableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                BackColor = Win11Theme.BgCard
+            };
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 26f));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 46f));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 28f));
+
+            var cap = new Label
+            {
+                Text = caption,
+                Font = new Font("Segoe UI", 8f, FontStyle.Regular),
+                ForeColor = Win11Theme.TextSecondary,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            };
+            valueLbl = new Label
+            {
+                Text = "--",
+                Font = new Font("Consolas", 14.5f, FontStyle.Bold),
+                ForeColor = Win11Theme.TextPrimary,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            };
+            subLbl = new Label
+            {
+                Text = "",
+                Font = new Font("Consolas", 8.5f, FontStyle.Regular),
+                ForeColor = Win11Theme.TextSecondary,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            };
+            grid.Controls.Add(cap, 0, 0);
+            grid.Controls.Add(valueLbl, 0, 1);
+            grid.Controls.Add(subLbl, 0, 2);
+            card.Controls.Add(grid);
+            return card;
+        }
+
+        private Label CreateDockedTitle(string text)
+        {
+            return new Label
+            {
+                Text = text,
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                ForeColor = Win11Theme.TextPrimary,
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+        }
+
+        private Label CreateInlineLabel(string text)
+        {
+            return new Label
+            {
+                Text = text,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
+                ForeColor = Win11Theme.TextSecondary,
+                AutoSize = true,
+                Anchor = AnchorStyles.Left,
+                Margin = new Padding(0, 6, 4, 2)
+            };
+        }
+
+        private Label CreateSmallCaption(string text)
+        {
+            return new Label
+            {
+                Text = text,
+                Font = new Font("Segoe UI", 8f, FontStyle.Regular),
+                ForeColor = Win11Theme.TextSecondary,
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                TextAlign = ContentAlignment.BottomLeft,
+                Margin = new Padding(0, 0, 0, 2)
+            };
+        }
+
+        private Control WrapLabeledField(string caption, Control input)
+        {
+            var panel = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 2,
+                Margin = new Padding(0, 4, 12, 4),
+                BackColor = Win11Theme.BgCard
+            };
+            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            panel.Controls.Add(CreateSmallCaption(caption), 0, 0);
+            input.Margin = new Padding(0, 4, 0, 2);
+            panel.Controls.Add(input, 0, 1);
+            return panel;
+        }
+
+        private Button CreateFlowButton(string text, int w, int h, bool primary)
+        {
+            var btn = new Button
+            {
+                Text = text,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                Size = new Size(w, h),
+                BackColor = primary ? Win11Theme.AccentBlue : Win11Theme.BgButton,
+                ForeColor = primary ? Color.White : Win11Theme.TextPrimary,
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            btn.FlatAppearance.BorderColor = primary ? Win11Theme.AccentBlue : Win11Theme.BorderStrong;
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(29, 78, 216) : Win11Theme.BgButtonHover;
+            return btn;
+        }
+
+        private Button CreateFillButton(string text, bool primary)
+        {
+            var btn = CreateFlowButton(text, 100, 32, primary);
+            btn.Dock = DockStyle.Fill;
+            return btn;
+        }
+
+        private TextBox CreateDockedTextBox()
+        {
+            return new TextBox
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Win11Theme.BgInput,
+                ForeColor = Win11Theme.TextPrimary,
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Segoe UI", 9f, FontStyle.Regular)
+            };
+        }
+
+        private ComboBox CreateDockedCombo()
+        {
+            var cb = new ComboBox
+            {
+                Dock = DockStyle.Fill,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Win11Theme.BgInput,
+                ForeColor = Win11Theme.TextPrimary,
+                Font = new Font("Segoe UI", 9f, FontStyle.Regular)
+            };
+            Win11Theme.ApplyDarkControlTheme(cb);
+            return cb;
+        }
+
+        private CheckBox CreateDockedCheck(string text)
+        {
+            return new CheckBox
+            {
+                Text = text,
+                AutoSize = true,
+                Dock = DockStyle.Fill,
+                ForeColor = Win11Theme.TextPrimary,
+                BackColor = Win11Theme.BgCard,
+                Font = new Font("Segoe UI", 8.75f, FontStyle.Regular)
+            };
+        }
+
+        private NumericUpDown CreateDockedNumber(int min, int max)
+        {
+            return new NumericUpDown
+            {
+                Width = 84,
+                Minimum = min,
+                Maximum = max,
+                BackColor = Win11Theme.BgInput,
+                ForeColor = Win11Theme.TextPrimary,
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Consolas", 9.5f, FontStyle.Regular)
+            };
+        }
+
+        private BufferedListView CreateStyledListView()
+        {
+            var lv = new BufferedListView { Dock = DockStyle.Fill };
+            lv.DrawColumnHeader += (s, e) =>
+            {
+                using (var bg = new SolidBrush(Win11Theme.BgButton))
+                using (var pen = new Pen(Win11Theme.BorderSubtle, 1))
+                {
+                    e.Graphics.FillRectangle(bg, e.Bounds);
+                    e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                }
+                using (var hdrFont = new Font("Segoe UI", 8.25f, FontStyle.Bold))
+                {
+                    TextRenderer.DrawText(e.Graphics, e.Header.Text, hdrFont,
+                        new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 10, e.Bounds.Height),
+                        Win11Theme.TextSecondary, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+                }
+            };
+            lv.DrawItem += (s, e) =>
+            {
+                Color rowBg = e.Item.Selected ? Color.FromArgb(30, 58, 138) : (e.ItemIndex % 2 == 0 ? Win11Theme.BgInput : Win11Theme.BgSidebar);
+                using (var bg = new SolidBrush(rowBg))
+                {
+                    e.Graphics.FillRectangle(bg, e.Bounds);
+                }
+            };
+            lv.DrawSubItem += (s, e) =>
+            {
+                Color fg = e.Item.Selected ? Color.White : (e.ColumnIndex == 0 ? Win11Theme.TextPrimary : Win11Theme.TextSecondary);
+                TextRenderer.DrawText(e.Graphics, e.SubItem.Text, lv.Font,
+                    new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 10, e.Bounds.Height),
+                    fg, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+            };
+            return lv;
+        }
+
+        private void RefreshAvailableAppsDropdown()
+        {
+            _pickerSnapshot.Clear();
+            _appsPickerCombo.Items.Clear();
+            _appsPickerCombo.Items.Add("-- Pick a running or installed app, or click Browse .exe... --");
+            foreach (var item in _app.GetAvailableDesktopApps())
+            {
+                _pickerSnapshot.Add(item);
+                string tag = item.ExitPreset == "running" ? "[Running] " : "[Installed] ";
+                _appsPickerCombo.Items.Add(tag + item.DisplayName + " (" + item.Executable + ")");
+            }
+            _appsPickerCombo.SelectedIndex = 0;
+        }
+
+        private void SubmitNewRule()
+        {
+            string[] launchMap = { "quiet", "balanced", "performance", "g_mode" };
+            string[] exitMap = { "default", "balanced", "quiet", "keep" };
+            string launch = launchMap[Math.Max(0, _ruleLaunchCombo.SelectedIndex)];
+            string exitChoice = exitMap[Math.Max(0, _ruleExitCombo.SelectedIndex)];
+
+            string err = _app.AddRuleFromUi(
+                _ruleNameBox.Text,
+                _ruleExeBox.Text,
+                _ruleFolderBox.Text,
+                _ruleExactPathCheck.Checked,
+                _rulePublisherBox.Text,
+                launch,
+                exitChoice);
+            if (!string.IsNullOrEmpty(err))
+            {
+                _ruleErrorLabel.Text = err;
+                return;
+            }
+
+            _ruleErrorLabel.Text = "";
+            _ruleNameBox.Text = "";
+            _ruleExeBox.Text = "";
+            _ruleFolderBox.Text = "";
+            _ruleExactPathCheck.Checked = false;
+            _rulePublisherBox.Text = "";
+            SyncFromApp();
+        }
+
+        private void DeleteSelectedRule()
+        {
+            if (_rulesList.SelectedIndices.Count == 0) return;
+            _app.RemoveRuleAtFromUi(_rulesList.SelectedIndices[0]);
+            SyncFromApp();
+        }
+
+        private void LoadSettingsIntoControls()
+        {
+            var s = _app.GetSettingsSnapshot();
+            _pendingOverlayHotkey = string.IsNullOrEmpty(s.OverlayHotkey) ? "Alt+G" : s.OverlayHotkey;
+            _overlayHotkeyBox.Text = _pendingOverlayHotkey;
+            _chkEnableGModeKey.Checked = s.EnableGModeKey;
+            _pendingGModeHotkey = string.IsNullOrEmpty(s.GModeKeyBinding) ? "F9" : s.GModeKeyBinding;
+            _gModeHotkeyBox.Text = _pendingGModeHotkey;
+            _hotkeyStatusLabel.ForeColor = Win11Theme.AccentBlueSoft;
+            _hotkeyStatusLabel.Text = _app.GetHotkeyStatusSummary();
+
+            _chkAutoRevert.Checked = s.AutoRevertOnExit;
+            _cmbIdlePreset.SelectedIndex = (s.IdlePreset == "quiet") ? 0 : 1;
+            _numLaunchGrace.Value = Math.Max(0, Math.Min(30, s.LaunchGraceDelaySeconds));
+            _numExitCooldown.Value = Math.Max(0, Math.Min(60, s.ExitCooldownSeconds));
+            _chkInstantAc.Checked = s.InstantAcPowerReaction;
+            _cmbBatteryFallback.SelectedIndex = (s.BatteryFallbackPreset == "quiet") ? 0 : 1;
+            _chkResyncWake.Checked = s.ResyncOnWake;
+            _chkSyncWinPower.Checked = s.SyncWindowsPowerMode;
+            _chkFailSafe.Checked = s.BiosFailSafeGuard;
+            _chkAutoDetectBios.Checked = s.AutoDetectBiosTable;
+            _chkConfigBackup.Checked = s.ConfigIntegrityBackup;
+            _chkVerifyInstallPath.Checked = s.VerifyInstallPathOnStartup;
+            _cmbOverlayCorner.SelectedIndex = s.OverlayCorner == "top-left" ? 1 : (s.OverlayCorner == "bottom-right" ? 2 : (s.OverlayCorner == "bottom-left" ? 3 : 0));
+            _numOverlayTuck.Value = Math.Max(0, Math.Min(30, s.OverlayAutoTuckSeconds));
+            _chkOsdToast.Checked = s.ShowGModeOsdToast;
+            _settingsSavedLabel.Text = "";
+        }
+
+        private void SaveSettingsToApp()
+        {
+            if (_recordingOverlayHotkey || _recordingGModeHotkey) StopAllHotkeyRecording();
+            string[] cornerMap = { "top-right", "top-left", "bottom-right", "bottom-left" };
+            var dto = new AppSettingsDto
+            {
+                OverlayHotkey = _pendingOverlayHotkey,
+                EnableGModeKey = _chkEnableGModeKey.Checked,
+                GModeKeyBinding = _pendingGModeHotkey,
+                AutoRevertOnExit = _chkAutoRevert.Checked,
+                IdlePreset = _cmbIdlePreset.SelectedIndex == 0 ? "quiet" : "balanced",
+                LaunchGraceDelaySeconds = (int)_numLaunchGrace.Value,
+                ExitCooldownSeconds = (int)_numExitCooldown.Value,
+                InstantAcPowerReaction = _chkInstantAc.Checked,
+                BatteryFallbackPreset = _cmbBatteryFallback.SelectedIndex == 0 ? "quiet" : "balanced",
+                ResyncOnWake = _chkResyncWake.Checked,
+                SyncWindowsPowerMode = _chkSyncWinPower.Checked,
+                BiosFailSafeGuard = _chkFailSafe.Checked,
+                AutoDetectBiosTable = _chkAutoDetectBios.Checked,
+                ConfigIntegrityBackup = _chkConfigBackup.Checked,
+                VerifyInstallPathOnStartup = _chkVerifyInstallPath.Checked,
+                OverlayCorner = cornerMap[Math.Max(0, _cmbOverlayCorner.SelectedIndex)],
+                OverlayAutoTuckSeconds = (int)_numOverlayTuck.Value,
+                ShowGModeOsdToast = _chkOsdToast.Checked
+            };
+            _app.ApplySettingsFromUi(dto);
+            _hotkeyStatusLabel.ForeColor = Win11Theme.AccentGreen;
+            _hotkeyStatusLabel.Text = _app.GetHotkeyStatusSummary();
+            _settingsSavedLabel.Text = "Saved to apps.json (+ SHA-256 .bak) & hotkeys applied live";
+        }
+
+        public void UpdateLiveTelemetry(string activePreset, string activeLabel, string hexCode, ThermalSensors sensors, bool paused, AppRuleConfig matchedRule, int watchedCount)
+        {
+            _profileValue.Text = activeLabel;
+            _profileSub.Text = "BIOS " + hexCode + " \\u00B7 " + (paused ? "Auto Paused" : "Auto Active");
+
+            _cpuValue.Text = sensors.CpuTempC > 0 ? sensors.CpuTempC + "\\u00B0C" : "--\\u00B0C";
+            _cpuFanSub.Text = sensors.CpuFanRpm > 0 ? sensors.CpuFanRpm.ToString("N0") + " RPM" : "0 RPM";
+
+            _gpuValue.Text = sensors.GpuTempC > 0 ? sensors.GpuTempC + "\\u00B0C" : "--\\u00B0C";
+            _gpuFanSub.Text = sensors.VideoFanRpm > 0 ? sensors.VideoFanRpm.ToString("N0") + " RPM" : "0 RPM";
+
+            bool onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
+            _powerValue.Text = onBattery ? "Battery" : "AC Power";
+            _powerSub.Text = watchedCount + " watched apps";
+
+            _pauseBtn.Text = paused ? "Resume Auto-Switch" : "Pause Auto-Switch";
+            _pauseBtn.BackColor = paused ? Color.FromArgb(146, 64, 14) : Win11Theme.BgButton;
+            _pauseBtn.ForeColor = paused ? Color.White : Win11Theme.TextPrimary;
+
+            foreach (var kv in _profileButtons)
+            {
+                bool active = kv.Key == activePreset;
+                Color activeBg = kv.Key == "g_mode" ? Color.FromArgb(180, 83, 9) : Win11Theme.AccentBlue;
+                kv.Value.BackColor = active ? activeBg : Win11Theme.BgButton;
+                kv.Value.ForeColor = active ? Color.White : Win11Theme.TextSecondary;
+                kv.Value.FlatAppearance.BorderColor = active ? activeBg : Win11Theme.BorderStrong;
+            }
+
+            string securitySuffix = _app.GetSecurityStatusBadge();
+            if (paused)
+            {
+                _statusLine.Text = "Auto-switching paused. Holding " + activeLabel + " until resumed. " + securitySuffix;
+            }
+            else if (matchedRule != null)
+            {
+                _statusLine.Text = "Matched running app: " + matchedRule.DisplayName + " (" + matchedRule.Executable + ") -> " + activeLabel + ". " + securitySuffix;
+            }
+            else
+            {
+                _statusLine.Text = "No watched apps running. BIOS Fail-Safe active (95\\u00B0C CPU / 85\\u00B0C GPU). " + securitySuffix;
+            }
+        }
+
+        public void SyncFromApp()
+        {
+            var rules = _app.GetRulesSnapshot();
+            _overviewRulesList.BeginUpdate();
+            _overviewRulesList.Items.Clear();
+            _rulesList.BeginUpdate();
+            _rulesList.Items.Clear();
+
+            foreach (var r in rules)
+            {
+                var ov = new ListViewItem(r.DisplayName);
+                ov.SubItems.Add(r.Executable);
+                ov.SubItems.Add(r.LaunchPreset);
+                ov.SubItems.Add(r.ExitPreset);
+                _overviewRulesList.Items.Add(ov);
+
+                var row = new ListViewItem(r.DisplayName);
+                row.SubItems.Add(r.Executable);
+                row.SubItems.Add(r.LaunchPreset);
+                row.SubItems.Add(r.ExitPreset);
+                string lockDesc = string.IsNullOrEmpty(r.MatchPath) ? "Any folder" : (r.RequireExactPath ? "Exact: " + r.MatchPath : r.MatchPath);
+                if (!string.IsNullOrEmpty(r.ExpectedPublisher)) lockDesc += " | Signed: " + r.ExpectedPublisher;
+                row.SubItems.Add(lockDesc);
+                _rulesList.Items.Add(row);
+            }
+
+            _overviewRulesList.EndUpdate();
+            _rulesList.EndUpdate();
+            _overviewRulesList.FitColumnsToWidth();
+            _rulesList.FitColumnsToWidth();
+        }
+    }
+
+    sealed class GlobalHotkeyManager : NativeWindow, IDisposable
+    {
+        private const int WM_HOTKEY = 0x0312;
+        private const int WH_KEYBOARD_LL = 13;
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_KEYUP = 0x0101;
+        private const int WM_SYSKEYDOWN = 0x0104;
+        private const int WM_SYSKEYUP = 0x0105;
+
+        private const int VK_SHIFT = 0x10;
+        private const int VK_CONTROL = 0x11;
+        private const int VK_MENU = 0x12;
+        private const uint VK_F17 = 0x80u;
+        private const uint VK_ESCAPE = 0x1Bu;
+
+        private const int OVERLAY_HOTKEY_ID = 0x4715;
+        private const int GMODE_HOTKEY_ID = 0x4716;
+        private const int GMODE_F17_HOTKEY_ID = 0x4717;
+        private const int QUICK_PRESET_BASE_ID = 0x4720;
+
+        private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KBDLLHOOKSTRUCT
+        {
+            public uint vkCode;
+            public uint scanCode;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        private readonly Action _onOverlayHotkey;
+        private readonly Action _onGModeHotkey;
+        private readonly Action<int> _onQuickPresetIndex;
+        private readonly Action<Action> _dispatchUi;
+        private readonly Action<uint, uint, string> _onRawKeyDetected;
+        private readonly LowLevelKeyboardProc _llHookCallback;
+
+        private IntPtr _hookHandle = IntPtr.Zero;
+        private HotkeySpec _overlaySpec;
+        private HotkeySpec _gModeSpec;
+        private bool _enableGMode;
+        private bool _overlayWin32Registered;
+        private bool _gModeWin32Registered;
+        private bool _gModeF17Win32Registered;
+        private bool _overlayKeyHeld;
+        private bool _gModeKeyHeld;
+        private bool _gModeF17KeyHeld;
+        private bool _recordingPaused;
+        private long _lastOverlayTick;
+        private long _lastGModeTick;
+
+        public GlobalHotkeyManager(
+            string overlayHotkey,
+            bool enableGMode,
+            string gModeBinding,
+            Action onOverlayHotkey,
+            Action onGModeHotkey,
+            Action<int> onQuickPresetIndex,
+            Action<Action> dispatchUi,
+            Action<uint, uint, string> onRawKeyDetected)
+        {
+            _onOverlayHotkey = onOverlayHotkey;
+            _onGModeHotkey = onGModeHotkey;
+            _onQuickPresetIndex = onQuickPresetIndex;
+            _dispatchUi = dispatchUi;
+            _onRawKeyDetected = onRawKeyDetected;
+            _llHookCallback = HookProc;
+
+            CreateHandle(new CreateParams());
+            InstallKeyboardHook();
+            Rebind(overlayHotkey, enableGMode, gModeBinding);
+        }
+
+        public bool IsHookActive { get { return _hookHandle != IntPtr.Zero; } }
+        public bool IsOverlayWin32Registered { get { return _overlayWin32Registered; } }
+
+        public void SetRecordingPaused(bool paused)
+        {
+            _recordingPaused = paused;
+            _overlayKeyHeld = false;
+            _gModeKeyHeld = false;
+            _gModeF17KeyHeld = false;
+        }
+
+        public void Rebind(string overlayHotkey, bool enableGMode, string gModeBinding)
+        {
+            UnregisterAllWin32();
+
+            _overlaySpec = HotkeyCodec.Parse(overlayHotkey, true);
+            if (!_overlaySpec.Valid) _overlaySpec = HotkeyCodec.Parse("Alt+G", true);
+
+            _enableGMode = enableGMode;
+            _gModeSpec = HotkeyCodec.Parse(gModeBinding, false);
+            if (!_gModeSpec.Valid) _gModeSpec = HotkeyCodec.Parse("F9", false);
+
+            _overlayWin32Registered = RegisterHotKey(
+                Handle,
+                OVERLAY_HOTKEY_ID,
+                _overlaySpec.Modifiers | HotkeyCodec.MOD_NOREPEAT,
+                _overlaySpec.Vk);
+
+            if (_enableGMode && !_gModeSpec.IsAcpiOnly)
+            {
+                _gModeWin32Registered = RegisterHotKey(
+                    Handle,
+                    GMODE_HOTKEY_ID,
+                    _gModeSpec.Modifiers | HotkeyCodec.MOD_NOREPEAT,
+                    _gModeSpec.Vk);
+            }
+            else
+            {
+                _gModeWin32Registered = false;
+            }
+
+            // Always register Dell G15 5511 hardware G-Key (VK_F17 = 0x80) alongside configured key
+            if (_enableGMode && !(_gModeWin32Registered && _gModeSpec.Vk == VK_F17 && _gModeSpec.Modifiers == 0u))
+            {
+                _gModeF17Win32Registered = RegisterHotKey(
+                    Handle,
+                    GMODE_F17_HOTKEY_ID,
+                    HotkeyCodec.MOD_NOREPEAT,
+                    VK_F17);
+            }
+            else
+            {
+                _gModeF17Win32Registered = false;
+            }
+
+            for (int i = 0; i < 4; i++)
+            {
+                RegisterHotKey(Handle, QUICK_PRESET_BASE_ID + i, HotkeyCodec.MOD_ALT | HotkeyCodec.MOD_NOREPEAT, (uint)(0x31 + i));
+            }
+        }
+
+        private void InstallKeyboardHook()
+        {
+            try
+            {
+                IntPtr hMod = GetModuleHandle(null);
+                _hookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, _llHookCallback, hMod, 0u);
+            }
+            catch { _hookHandle = IntPtr.Zero; }
+        }
+
+        private static uint ReadCurrentModifiers()
+        {
+            uint m = 0u;
+            if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) m |= HotkeyCodec.MOD_ALT;
+            if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) m |= HotkeyCodec.MOD_CONTROL;
+            if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) m |= HotkeyCodec.MOD_SHIFT;
+            return m;
+        }
+
+        private static bool IsModifierVk(uint vk)
+        {
+            return vk == 0x10u || vk == 0x11u || vk == 0x12u ||
+                   (vk >= 0xA0u && vk <= 0xA5u) || vk == 0x5Bu || vk == 0x5Cu;
+        }
+
+        private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int msg = wParam.ToInt32();
+                bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+                bool isUp = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
+                if (isDown || isUp)
+                {
+                    var kb = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
+                    uint vk = kb.vkCode;
+                    uint mods = ReadCurrentModifiers();
+                    if ((kb.flags & 0x20u) != 0u) mods |= HotkeyCodec.MOD_ALT;
+
+                    if (_recordingPaused)
+                    {
+                        if (isDown && _onRawKeyDetected != null && vk != VK_ESCAPE && !IsModifierVk(vk))
+                        {
+                            uint capturedVk = vk;
+                            uint capturedMods = mods;
+                            _dispatchUi(() => _onRawKeyDetected(capturedVk, capturedMods, "HOOK"));
+                        }
+                    }
+                    else if (isUp)
+                    {
+                        if (vk == _overlaySpec.Vk) _overlayKeyHeld = false;
+                        if (vk == _gModeSpec.Vk) _gModeKeyHeld = false;
+                        if (vk == VK_F17) _gModeF17KeyHeld = false;
+                    }
+                    else
+                    {
+                        if (_overlaySpec.Valid && vk == _overlaySpec.Vk && mods == _overlaySpec.Modifiers)
+                        {
+                            if (!_overlayKeyHeld)
+                            {
+                                _overlayKeyHeld = true;
+                                FireOverlayDebounced();
+                            }
+                        }
+                        else if (_enableGMode && _gModeSpec.Valid && !_gModeSpec.IsAcpiOnly &&
+                                 vk == _gModeSpec.Vk && mods == _gModeSpec.Modifiers)
+                        {
+                            if (!_gModeKeyHeld)
+                            {
+                                _gModeKeyHeld = true;
+                                FireGModeDebounced();
+                            }
+                        }
+                        else if (_enableGMode && vk == VK_F17 && mods == 0u)
+                        {
+                            if (!_gModeF17KeyHeld)
+                            {
+                                _gModeF17KeyHeld = true;
+                                FireGModeDebounced();
+                            }
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+        }
+
+        private void FireOverlayDebounced()
+        {
+            long now = Environment.TickCount & Int32.MaxValue;
+            if (Math.Abs(now - _lastOverlayTick) < 280) return;
+            _lastOverlayTick = now;
+            _dispatchUi(_onOverlayHotkey);
+        }
+
+        private void FireGModeDebounced()
+        {
+            long now = Environment.TickCount & Int32.MaxValue;
+            if (Math.Abs(now - _lastGModeTick) < 650) return;
+            _lastGModeTick = now;
+            _dispatchUi(_onGModeHotkey);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY && !_recordingPaused)
+            {
+                int id = m.WParam.ToInt32();
+                if (id == OVERLAY_HOTKEY_ID) FireOverlayDebounced();
+                else if (id == GMODE_HOTKEY_ID || id == GMODE_F17_HOTKEY_ID) FireGModeDebounced();
+                else if (id >= QUICK_PRESET_BASE_ID && id < QUICK_PRESET_BASE_ID + 4)
+                {
+                    int idx = id - QUICK_PRESET_BASE_ID;
+                    _dispatchUi(() => _onQuickPresetIndex(idx));
+                }
+            }
+            base.WndProc(ref m);
+        }
+
+        private void UnregisterAllWin32()
+        {
+            try
+            {
+                UnregisterHotKey(Handle, OVERLAY_HOTKEY_ID);
+                if (_gModeWin32Registered) UnregisterHotKey(Handle, GMODE_HOTKEY_ID);
+                if (_gModeF17Win32Registered) UnregisterHotKey(Handle, GMODE_F17_HOTKEY_ID);
+                for (int i = 0; i < 4; i++) UnregisterHotKey(Handle, QUICK_PRESET_BASE_ID + i);
+            }
+            catch { }
+        }
+
+        public void Dispose()
+        {
+            if (_hookHandle != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(_hookHandle);
+                _hookHandle = IntPtr.Zero;
+            }
+            UnregisterAllWin32();
+            DestroyHandle();
+        }
+    }
+
+    sealed class StandaloneTrayApp : ApplicationContext
+    {
+        private const long MaxConfigBytes = 131072;
+        private const int MaxAppRules = 256;
+        private const bool OverlapProtection = ${settings.overlapProtection ? 'true' : 'false'};
+        private const bool SkipOnBattery = ${settings.skipOnBattery ? 'true' : 'false'};
+        private const bool TrayQuickAddRunningApps = ${settings.trayQuickAddRunningApps ? 'true' : 'false'};
+        private const bool LockConfigToProgramData = ${settings.lockConfigToProgramData ? 'true' : 'false'};
+        private const int CpuFailSafeC = ${FAILSAFE_CPU_TEMP_C};
+        private const int GpuFailSafeC = ${FAILSAFE_GPU_TEMP_C};
+
+        private string _defaultExitPreset = "${settings.idlePreset}";
+        private string _defaultAppPreset = "${settings.defaultAppPreset}";
+        private bool _autoRevertOnExit = ${settings.autoRevertOnExit ? 'true' : 'false'};
+        private int _launchGraceDelaySeconds = ${settings.launchGraceDelaySeconds};
+        private int _exitCooldownSeconds = ${settings.exitCooldownSeconds};
+        private bool _instantAcPowerReaction = ${settings.instantAcPowerReaction ? 'true' : 'false'};
+        private string _batteryFallbackPreset = "${settings.batteryFallbackPreset}";
+        private bool _resyncOnWake = ${settings.resyncOnWake ? 'true' : 'false'};
+        private bool _syncWindowsPowerMode = ${settings.syncWindowsPowerMode ? 'true' : 'false'};
+        private bool _autoDetectBiosTable = ${settings.autoDetectBiosTable ? 'true' : 'false'};
+        private bool _biosFailSafeGuard = ${settings.biosFailSafeGuard ? 'true' : 'false'};
+        private string _overlayHotkey = "${escapeCSharpString(overlayHk.display)}";
+        private string _overlayCorner = "${settings.overlayCorner}";
+        private int _overlayAutoTuckSeconds = ${settings.overlayAutoTuckSeconds};
+        private bool _showGModeOsdToast = ${settings.showGModeOsdToast ? 'true' : 'false'};
+        private bool _enableGModeKey = ${settings.enableGModeKey ? 'true' : 'false'};
+        private string _gModeKeyBinding = "${escapeCSharpString(settings.gModeKeyBinding)}";
+        private bool _configIntegrityBackup = ${settings.configIntegrityBackup ? 'true' : 'false'};
+        private bool _verifyInstallPathOnStartup = ${settings.verifyInstallPathOnStartup ? 'true' : 'false'};
+        private bool _installPathVerified = true;
+        private string _installPathDetail = "";
+        private bool _configRecoveredFromBackup = false;
+        private bool _manualGModeHold = false;
+
+        private static readonly string[] QuickPresetOrder = { "quiet", "balanced", "performance", "g_mode" };
+        private static readonly HashSet<string> ValidCorners = new HashSet<string>
+        {
+            "top-left", "top-right", "bottom-left", "bottom-right"
+        };
+
+        private static readonly Dictionary<string, int> PresetRank = new Dictionary<string, int>
+        {
+            { "quiet", 0 },
+            { "balanced", 1 },
+            { "performance", 2 },
+            { "g_mode", 3 }
+        };
+
+        private static readonly Dictionary<string, string> PresetLabels = new Dictionary<string, string>
+        {
+            { "quiet", "Quiet" },
+            { "balanced", "Balanced" },
+            { "performance", "Performance" },
+            { "g_mode", "G-Mode" }
+        };
+
+        private readonly Dictionary<string, uint> _dellThermalCodes = new Dictionary<string, uint>
+        {
+            { "quiet", ${quietHex} },
+            { "balanced", ${balancedHex} },
+            { "performance", ${perfHex} },
+            { "g_mode", ${gModeHex} }
+        };
+
+        private List<AppRuleConfig> _watchedRules = new List<AppRuleConfig>
+        {
+${ruleEntries}
+        };
+
+        private readonly Control _uiDispatcher;
+        private readonly NotifyIcon _trayIcon;
+        private readonly DarkGameOverlay _overlay;
+        private readonly OsdToastForm _osdToast;
+        private readonly GlobalHotkeyManager _hotkeys;
+        private readonly System.Windows.Forms.Timer _pollTimer;
+        private readonly System.Windows.Forms.Timer _sensorTimer;
+        private readonly System.Windows.Forms.Timer _launchGraceTimer;
+        private readonly System.Windows.Forms.Timer _cooldownTimer;
+        private readonly System.Windows.Forms.Timer _configReloadDebounce;
+        private readonly string _appsJsonPath;
+        private readonly EventWaitHandle _showMainEvent;
+        private readonly ToolStripMenuItem _pauseMenuItem;
+        private readonly ToolStripMenuItem _overlayMenuItem;
+        private readonly ToolStripMenuItem _gModeMenuItem;
+        private MainDashboardForm _mainWindow;
+        private Icon _currentTrayIcon;
+        private FileSystemWatcher _configWatcher;
+        private ManagementEventWatcher _startWatcher;
+        private ManagementEventWatcher _stopWatcher;
+        private ManagementEventWatcher _dellGKeyWatcher;
+        private string _activePreset = "${settings.idlePreset}";
+        private string _presetBeforeGModeKey = "${settings.idlePreset}";
+        private string _presetBeforeBatteryUnplug = null;
+        private string _pendingExitTarget = "${settings.idlePreset}";
+        private AppRuleConfig _lastMatchedRule = null;
+        private ThermalSensors _lastSensors;
+        private long _lastGModeToggleTick = 0;
+        private bool _launchGracePending = false;
+        private bool _paused = false;
+        private bool _isShuttingDown = false;
+
+        public StandaloneTrayApp(bool startInTray)
+        {
+            _uiDispatcher = new Control();
+            IntPtr uiHandle = _uiDispatcher.Handle;
+            if (uiHandle == IntPtr.Zero) { }
+
+            if (_verifyInstallPathOnStartup)
+            {
+                _installPathVerified = SecuritySelfCheck.VerifyInstallLocation(out _installPathDetail);
+            }
+
+            Environment.SpecialFolder baseFolder = LockConfigToProgramData
+                ? Environment.SpecialFolder.CommonApplicationData
+                : Environment.SpecialFolder.LocalApplicationData;
+            string configDir = Path.Combine(Environment.GetFolderPath(baseFolder), "ThermSwitch");
+            Directory.CreateDirectory(configDir);
+            _appsJsonPath = Path.Combine(configDir, "apps.json");
+
+            _overlay = new DarkGameOverlay(preset =>
+            {
+                SelectPresetFromUi(preset);
+            }, _overlayHotkey, _overlayCorner, _overlayAutoTuckSeconds);
+
+            _osdToast = new OsdToastForm(_overlayCorner);
+
+            _hotkeys = new GlobalHotkeyManager(
+                _overlayHotkey,
+                _enableGModeKey,
+                _gModeKeyBinding,
+                ToggleOverlay,
+                ToggleHardwareGModeKey,
+                index =>
+                {
+                    if (_overlay.Visible && !_overlay.IsTucked && index >= 0 && index < QuickPresetOrder.Length)
+                    {
+                        SelectPresetFromUi(QuickPresetOrder[index]);
+                    }
+                },
+                PostUiAsync,
+                OnRawHardwareKeyFromHook);
+
+            if (_enableGModeKey)
+            {
+                StartDellAcpiGKeyWatcher();
+            }
+
+            // Dark-themed Windows 11 tray menu
+            var menu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), ShowImageMargin = false };
+            var openItem = new ToolStripMenuItem("Open ThermSwitch") { Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
+            openItem.Click += (s, e) => ShowMainWindow();
+            menu.Items.Add(openItem);
+            menu.Items.Add(new ToolStripSeparator());
+
+            _pauseMenuItem = new ToolStripMenuItem("Pause Auto-Switch");
+            _pauseMenuItem.Click += (s, e) => TogglePauseFromUi();
+
+            _overlayMenuItem = new ToolStripMenuItem("Toggle Overlay (" + _overlayHotkey + ")");
+            _overlayMenuItem.Click += (s, e) => ToggleOverlay();
+            menu.Items.Add(_overlayMenuItem);
+
+            menu.Items.Add("Pin / Unpin Overlay", null, (s, e) => { if (!_overlay.Visible) _overlay.ShowExpanded(); _overlay.TogglePin(); });
+            if (TrayQuickAddRunningApps)
+            {
+                var quickAddMenu = new ToolStripMenuItem("Add Running App");
+                quickAddMenu.DropDownOpening += (s, e) => PopulateRunningAppsMenu(quickAddMenu);
+                menu.Items.Add(quickAddMenu);
+            }
+            menu.Items.Add("Reload apps.json", null, (s, e) => ReloadExternalConfig());
+            menu.Items.Add(_pauseMenuItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Quiet", null, (s, e) => SelectPresetFromUi("quiet"));
+            menu.Items.Add("Balanced", null, (s, e) => SelectPresetFromUi("balanced"));
+            menu.Items.Add("Performance", null, (s, e) => SelectPresetFromUi("performance"));
+            _gModeMenuItem = new ToolStripMenuItem("G-Mode (" + FormatGModeLabel() + ")");
+            _gModeMenuItem.Click += (s, e) => ToggleHardwareGModeKey();
+            menu.Items.Add(_gModeMenuItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Exit", null, (s, e) => Shutdown());
+
+            _currentTrayIcon = Win11Theme.CreateBrandIcon(32, Win11Theme.GetPresetAccent(_activePreset));
+            _trayIcon = new NotifyIcon
+            {
+                Icon = _currentTrayIcon,
+                ContextMenuStrip = menu,
+                Visible = true,
+                Text = "Profile: Balanced"
+            };
+            _trayIcon.DoubleClick += (s, e) => ShowMainWindow();
+
+            _showMainEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\\ThermSwitchG15_ShowMain");
+            var wakeThread = new Thread(() =>
+            {
+                while (!_isShuttingDown)
+                {
+                    try
+                    {
+                        if (_showMainEvent.WaitOne() && !_isShuttingDown)
+                        {
+                            BeginInvokeSafe(ShowMainWindow);
+                        }
+                    }
+                    catch { break; }
+                }
+            }) { IsBackground = true };
+            wakeThread.Start();
+
+            _pollTimer = new System.Windows.Forms.Timer();
+            _pollTimer.Tick += (s, e) => EvaluateProcesses(true);
+
+            _sensorTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+            _sensorTimer.Tick += (s, e) => RefreshSensors();
+            _sensorTimer.Start();
+
+            _launchGraceTimer = new System.Windows.Forms.Timer { Interval = Math.Max(1, _launchGraceDelaySeconds) * 1000 };
+            _launchGraceTimer.Tick += (s, e) =>
+            {
+                _launchGraceTimer.Stop();
+                _launchGracePending = false;
+                if (!_isShuttingDown && !_paused)
+                {
+                    EvaluateProcesses(false);
+                }
+            };
+
+            _cooldownTimer = new System.Windows.Forms.Timer { Interval = Math.Max(1, _exitCooldownSeconds) * 1000 };
+            _cooldownTimer.Tick += (s, e) =>
+            {
+                _cooldownTimer.Stop();
+                if (!_isShuttingDown && !_paused && _autoRevertOnExit && !string.IsNullOrEmpty(_pendingExitTarget))
+                {
+                    ApplyPreset(_pendingExitTarget, false, false);
+                }
+            };
+
+            _configReloadDebounce = new System.Windows.Forms.Timer { Interval = 350 };
+            _configReloadDebounce.Tick += (s, e) =>
+            {
+                _configReloadDebounce.Stop();
+                if (!_isShuttingDown) ReloadExternalConfig();
+            };
+
+            ReloadExternalConfig();
+            StartAppsJsonWatcher();
+            RunStartupBiosSelfCheck();
+
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+${watcherSetup}
+            EvaluateProcesses();
+            RefreshSensors();
+            if (!startInTray)
+            {
+                ShowMainWindow();
+            }
+        }
+
+        private string FormatGModeLabel()
+        {
+            if (!_enableGModeKey) return "Disabled";
+            if (_gModeKeyBinding == "Dell-GKey") return "Dell G-Key";
+            return _gModeKeyBinding + " + G-Key";
+        }
+
+        public string GetHotkeyStatusSummary()
+        {
+            string engine = _hotkeys.IsHookActive ? "Global Hook + Win32 Active" : (_hotkeys.IsOverlayWin32Registered ? "Win32 Active" : "Retry Alternate Key");
+            return "Overlay: " + _overlayHotkey + " | G-Mode: " + FormatGModeLabel() + " (" + engine + ")";
+        }
+
+        private void OnRawHardwareKeyFromHook(uint vk, uint mods, string sourceNote)
+        {
+            if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible)
+            {
+                _mainWindow.OnHardwareKeyDetectedFromHook(vk, mods, sourceNote);
+            }
+        }
+
+        public string RunBiosHealthCheckFromUi()
+        {
+            if (_verifyInstallPathOnStartup)
+            {
+                _installPathVerified = SecuritySelfCheck.VerifyInstallLocation(out _installPathDetail);
+            }
+            return DellBiosAcpi.RunHealthCheck(_dellThermalCodes["balanced"], _installPathVerified, _configRecoveredFromBackup);
+        }
+
+        public string GetSecurityStatusBadge()
+        {
+            if (_configRecoveredFromBackup) return "[Config Restored .bak]";
+            if (_verifyInstallPathOnStartup && !_installPathVerified) return "[Outside Program Files]";
+            return "[Path OK | SHA-256 OK]";
+        }
+
+        public void SetHotkeyRecordingPaused(bool paused)
+        {
+            _hotkeys.SetRecordingPaused(paused);
+        }
+
+        public void ShowMainWindow()
+        {
+            if (_isShuttingDown) return;
+            if (_mainWindow == null || _mainWindow.IsDisposed)
+            {
+                _mainWindow = new MainDashboardForm(this);
+            }
+            _sensorTimer.Interval = 1500;
+            _mainWindow.SyncFromApp();
+            PushLiveUiUpdate();
+            if (!_mainWindow.Visible) _mainWindow.Show();
+            if (_mainWindow.WindowState == FormWindowState.Minimized) _mainWindow.WindowState = FormWindowState.Normal;
+            _mainWindow.Activate();
+        }
+
+        public void OnMainWindowHidden()
+        {
+            if (!_overlay.Visible) _sensorTimer.Interval = 5000;
+        }
+
+        public void TriggerOverlayFromUi()
+        {
+            ToggleOverlay();
+        }
+
+        public void SelectPresetFromUi(string preset)
+        {
+            CancelLaunchGrace();
+            _cooldownTimer.Stop();
+            _presetBeforeBatteryUnplug = null;
+            if (preset == "g_mode" && _activePreset != "g_mode")
+            {
+                _presetBeforeGModeKey = _activePreset;
+            }
+            _manualGModeHold = (preset == "g_mode");
+            ApplyPreset(preset, true, false);
+            RefreshSensors();
+        }
+
+        public void TogglePauseFromUi()
+        {
+            _paused = !_paused;
+            _pauseMenuItem.Checked = _paused;
+            if (_paused)
+            {
+                CancelLaunchGrace();
+                _cooldownTimer.Stop();
+            }
+            else
+            {
+                EvaluateProcesses(true);
+            }
+            PushLiveUiUpdate();
+        }
+
+        public List<AppRuleConfig> GetRulesSnapshot()
+        {
+            return new List<AppRuleConfig>(_watchedRules);
+        }
+
+        public List<AppRuleConfig> GetAvailableDesktopApps()
+        {
+            var list = new List<AppRuleConfig>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. Currently open desktop apps
+            foreach (var proc in Process.GetProcesses())
+            {
+                try
+                {
+                    if (proc.MainWindowHandle == IntPtr.Zero) continue;
+                    string exe = (proc.ProcessName + ".exe").ToLowerInvariant();
+                    if (exe == "thermswitchg15.exe" || !seen.Add(exe)) continue;
+                    string dir = "";
+                    try
+                    {
+                        if (proc.MainModule != null && !string.IsNullOrEmpty(proc.MainModule.FileName))
+                        {
+                            dir = SanitizeMatchPath(Path.GetDirectoryName(proc.MainModule.FileName));
+                        }
+                    }
+                    catch { }
+                    string title = string.IsNullOrEmpty(proc.MainWindowTitle) ? proc.ProcessName : proc.MainWindowTitle;
+                    if (title.Length > 36) title = title.Substring(0, 36);
+                    list.Add(new AppRuleConfig(title, exe, dir, false, "", _defaultAppPreset, "running"));
+                }
+                catch { }
+                finally { proc.Dispose(); }
+            }
+
+            // 2. Installed apps & games (not currently running) from Windows Registry App Paths & Uninstall entries
+            var installed = new List<AppRuleConfig>();
+            ScanAppPathsKey(Registry.LocalMachine, @"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths", seen, installed);
+            ScanAppPathsKey(Registry.CurrentUser, @"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths", seen, installed);
+            ScanUninstallAppsKey(Registry.LocalMachine, @"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", seen, installed);
+            ScanUninstallAppsKey(Registry.LocalMachine, @"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", seen, installed);
+            ScanUninstallAppsKey(Registry.CurrentUser, @"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", seen, installed);
+
+            installed.Sort((a, b) => string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase));
+            for (int i = 0; i < installed.Count && i < 160; i++)
+            {
+                list.Add(installed[i]);
+            }
+            return list;
+        }
+
+        private void ScanAppPathsKey(RegistryKey root, string subKeyPath, HashSet<string> seen, List<AppRuleConfig> output)
+        {
+            try
+            {
+                using (var key = root.OpenSubKey(subKeyPath))
+                {
+                    if (key == null) return;
+                    foreach (string name in key.GetSubKeyNames())
+                    {
+                        try
+                        {
+                            using (var sub = key.OpenSubKey(name))
+                            {
+                                if (sub == null) continue;
+                                string rawPath = Convert.ToString(sub.GetValue("") ?? "").Trim().Trim('"');
+                                TryAddInstalledCandidate(Path.GetFileNameWithoutExtension(name), rawPath, seen, output);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void ScanUninstallAppsKey(RegistryKey root, string subKeyPath, HashSet<string> seen, List<AppRuleConfig> output)
+        {
+            try
+            {
+                using (var key = root.OpenSubKey(subKeyPath))
+                {
+                    if (key == null) return;
+                    foreach (string subName in key.GetSubKeyNames())
+                    {
+                        try
+                        {
+                            using (var sub = key.OpenSubKey(subName))
+                            {
+                                if (sub == null) continue;
+                                string displayName = Convert.ToString(sub.GetValue("DisplayName") ?? "").Trim();
+                                if (string.IsNullOrEmpty(displayName)) continue;
+                                string iconVal = Convert.ToString(sub.GetValue("DisplayIcon") ?? "").Trim();
+                                if (string.IsNullOrEmpty(iconVal)) continue;
+
+                                int comma = iconVal.LastIndexOf(',');
+                                if (comma > 0) iconVal = iconVal.Substring(0, comma);
+                                iconVal = iconVal.Trim().Trim('"');
+                                TryAddInstalledCandidate(displayName, iconVal, seen, output);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void TryAddInstalledCandidate(string displayName, string candidateExePath, HashSet<string> seen, List<AppRuleConfig> output)
+        {
+            if (string.IsNullOrEmpty(candidateExePath)) return;
+            if (!candidateExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return;
+            string exe = SanitizeExecutable(candidateExePath);
+            if (string.IsNullOrEmpty(exe)) return;
+            if (exe == "thermswitchg15.exe" || exe == "unins000.exe" || exe == "uninstall.exe" ||
+                exe == "setup.exe" || exe == "msiexec.exe" || exe == "updater.exe")
+            {
+                return;
+            }
+            if (!File.Exists(candidateExePath)) return;
+            if (!seen.Add(exe)) return;
+
+            string cleanName = string.IsNullOrEmpty(displayName) ? Path.GetFileNameWithoutExtension(exe) : displayName.Trim();
+            if (cleanName.Length > 40) cleanName = cleanName.Substring(0, 40).Trim();
+            string dir = SanitizeMatchPath(Path.GetDirectoryName(candidateExePath));
+            output.Add(new AppRuleConfig(cleanName, exe, dir, false, "", _defaultAppPreset, "installed"));
+        }
+
+        public string AddRuleFromUi(string name, string exeRaw, string folderRaw, bool requireExactPath, string expectedPublisherRaw, string launchPreset, string exitPreset)
+        {
+            string cleanExe = SanitizeExecutable(exeRaw);
+            if (string.IsNullOrEmpty(cleanExe)) return "Enter a valid executable ending in .exe (e.g. blender.exe).";
+            string cleanFolder = SanitizeMatchPath(folderRaw);
+            if (!string.IsNullOrEmpty(folderRaw) && string.IsNullOrEmpty(cleanFolder)) return "Invalid folder path.";
+            if (requireExactPath && string.IsNullOrEmpty(cleanFolder)) return "Select a folder or browse the .exe file to enable exact path lock.";
+            if (_watchedRules.Count >= MaxAppRules) return "Maximum rule limit reached.";
+
+            string cleanName = string.IsNullOrEmpty(name) ? Path.GetFileNameWithoutExtension(cleanExe) : name.Trim();
+            if (cleanName.Length > 64) cleanName = cleanName.Substring(0, 64);
+
+            string cleanPublisher = string.IsNullOrEmpty(expectedPublisherRaw) ? "" : expectedPublisherRaw.Trim();
+            if (cleanPublisher.Length > 120) cleanPublisher = cleanPublisher.Substring(0, 120);
+
+            for (int i = 0; i < _watchedRules.Count; i++)
+            {
+                if (string.Equals(_watchedRules[i].Executable, cleanExe, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(_watchedRules[i].MatchPath, cleanFolder, StringComparison.OrdinalIgnoreCase))
+                {
+                    return "A rule for this app and folder already exists.";
+                }
+            }
+
+            _watchedRules.Add(new AppRuleConfig(cleanName, cleanExe, cleanFolder, requireExactPath, cleanPublisher, launchPreset, exitPreset));
+            PersistAppsJsonAtomic();
+            EvaluateProcesses();
+            PushLiveUiUpdate();
+            return "";
+        }
+
+        public void RemoveRuleAtFromUi(int index)
+        {
+            if (index < 0 || index >= _watchedRules.Count) return;
+            _watchedRules.RemoveAt(index);
+            PersistAppsJsonAtomic();
+            EvaluateProcesses();
+            PushLiveUiUpdate();
+        }
+
+        public AppSettingsDto GetSettingsSnapshot()
+        {
+            return new AppSettingsDto
+            {
+                IdlePreset = _defaultExitPreset,
+                AutoRevertOnExit = _autoRevertOnExit,
+                LaunchGraceDelaySeconds = _launchGraceDelaySeconds,
+                ExitCooldownSeconds = _exitCooldownSeconds,
+                InstantAcPowerReaction = _instantAcPowerReaction,
+                BatteryFallbackPreset = _batteryFallbackPreset,
+                ResyncOnWake = _resyncOnWake,
+                SyncWindowsPowerMode = _syncWindowsPowerMode,
+                AutoDetectBiosTable = _autoDetectBiosTable,
+                BiosFailSafeGuard = _biosFailSafeGuard,
+                ConfigIntegrityBackup = _configIntegrityBackup,
+                VerifyInstallPathOnStartup = _verifyInstallPathOnStartup,
+                OverlayHotkey = _overlayHotkey,
+                OverlayCorner = _overlayCorner,
+                OverlayAutoTuckSeconds = _overlayAutoTuckSeconds,
+                ShowGModeOsdToast = _showGModeOsdToast,
+                EnableGModeKey = _enableGModeKey,
+                GModeKeyBinding = _gModeKeyBinding
+            };
+        }
+
+        public void ApplySettingsFromUi(AppSettingsDto dto)
+        {
+            _defaultExitPreset = dto.IdlePreset;
+            _autoRevertOnExit = dto.AutoRevertOnExit;
+            _launchGraceDelaySeconds = ClampInt(dto.LaunchGraceDelaySeconds, 0, 30);
+            _exitCooldownSeconds = ClampInt(dto.ExitCooldownSeconds, 0, 60);
+            _instantAcPowerReaction = dto.InstantAcPowerReaction;
+            _batteryFallbackPreset = dto.BatteryFallbackPreset;
+            _resyncOnWake = dto.ResyncOnWake;
+            _syncWindowsPowerMode = dto.SyncWindowsPowerMode;
+            _autoDetectBiosTable = dto.AutoDetectBiosTable;
+            _biosFailSafeGuard = dto.BiosFailSafeGuard;
+            _configIntegrityBackup = dto.ConfigIntegrityBackup;
+            _verifyInstallPathOnStartup = dto.VerifyInstallPathOnStartup;
+            if (_verifyInstallPathOnStartup)
+            {
+                _installPathVerified = SecuritySelfCheck.VerifyInstallLocation(out _installPathDetail);
+            }
+            if (ValidCorners.Contains(dto.OverlayCorner)) _overlayCorner = dto.OverlayCorner;
+            _overlayAutoTuckSeconds = ClampInt(dto.OverlayAutoTuckSeconds, 0, 30);
+            _showGModeOsdToast = dto.ShowGModeOsdToast;
+
+            HotkeySpec nextOv = HotkeyCodec.Parse(dto.OverlayHotkey, true);
+            if (nextOv.Valid) _overlayHotkey = nextOv.Display;
+            _enableGModeKey = dto.EnableGModeKey;
+            HotkeySpec nextG = HotkeyCodec.Parse(dto.GModeKeyBinding, false);
+            if (nextG.Valid) _gModeKeyBinding = nextG.Display;
+
+            ApplyHotkeysLive();
+            _launchGraceTimer.Interval = Math.Max(1, _launchGraceDelaySeconds) * 1000;
+            _cooldownTimer.Interval = Math.Max(1, _exitCooldownSeconds) * 1000;
+            _overlay.SetHotkeyLabel(_overlayHotkey);
+            _overlay.ConfigurePlacement(_overlayCorner, _overlayAutoTuckSeconds);
+            _osdToast.SetCorner(_overlayCorner);
+
+            PersistAppsJsonAtomic();
+            EvaluateProcesses();
+            PushLiveUiUpdate();
+        }
+
+        private void ApplyHotkeysLive()
+        {
+            _hotkeys.Rebind(_overlayHotkey, _enableGModeKey, _gModeKeyBinding);
+            if (_enableGModeKey && _dellGKeyWatcher == null)
+            {
+                StartDellAcpiGKeyWatcher();
+            }
+            else if (!_enableGModeKey && _dellGKeyWatcher != null)
+            {
+                try { _dellGKeyWatcher.Stop(); _dellGKeyWatcher.Dispose(); } catch { }
+                _dellGKeyWatcher = null;
+            }
+            if (_overlayMenuItem != null) _overlayMenuItem.Text = "Toggle Overlay (" + _overlayHotkey + ")";
+            if (_gModeMenuItem != null) _gModeMenuItem.Text = "G-Mode (" + FormatGModeLabel() + ")";
+        }
+
+        private void PushLiveUiUpdate()
+        {
+            if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible)
+            {
+                string label = PresetLabels.ContainsKey(_activePreset) ? PresetLabels[_activePreset] : _activePreset;
+                string hex = _dellThermalCodes.ContainsKey(_activePreset) ? "0x" + _dellThermalCodes[_activePreset].ToString("X2") : "0xA0";
+                _mainWindow.UpdateLiveTelemetry(_activePreset, label, hex, _lastSensors, _paused, _lastMatchedRule, _watchedRules.Count);
+            }
+        }
+
+        private void StartDellAcpiGKeyWatcher()
+        {
+            try
+            {
+                var scope = new ManagementScope(@"\\\\.\\root\\wmi");
+                scope.Connect();
+                _dellGKeyWatcher = new ManagementEventWatcher(scope, new WqlEventQuery("SELECT * FROM AWCCWmiEvent"));
+                _dellGKeyWatcher.EventArrived += (s, e) => BeginInvokeSafe(() =>
+                {
+                    if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible && _mainWindow.IsRecordingGModeHotkey)
+                    {
+                        _mainWindow.OnHardwareKeyDetectedFromHook(0x80u, 0u, "ACPI");
+                        return;
+                    }
+                    ToggleHardwareGModeKey();
+                });
+                _dellGKeyWatcher.Start();
+            }
+            catch { }
+        }
+
+        private void RunStartupBiosSelfCheck()
+        {
+            if (!_autoDetectBiosTable) return;
+            bool ok = DellBiosAcpi.SetThermalProfile(_dellThermalCodes["balanced"]);
+            if (!ok && _dellThermalCodes["balanced"] == 0xA0u)
+            {
+                _dellThermalCodes["quiet"] = 0x96u;
+                _dellThermalCodes["balanced"] = 0x97u;
+                _dellThermalCodes["performance"] = 0x99u;
+                _dellThermalCodes["g_mode"] = 0xABu;
+            }
+        }
+
+        private void PopulateRunningAppsMenu(ToolStripMenuItem parentMenu)
+        {
+            parentMenu.DropDownItems.Clear();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var proc in Process.GetProcesses())
+            {
+                try
+                {
+                    if (proc.MainWindowHandle == IntPtr.Zero) continue;
+                    string exe = (proc.ProcessName + ".exe").ToLowerInvariant();
+                    bool alreadyWatched = _watchedRules.Exists(r => string.Equals(r.Executable, exe, StringComparison.OrdinalIgnoreCase));
+                    if (alreadyWatched || !seen.Add(exe)) continue;
+                    string title = string.IsNullOrEmpty(proc.MainWindowTitle) ? proc.ProcessName : proc.MainWindowTitle;
+                    if (title.Length > 34) title = title.Substring(0, 34) + "...";
+
+                    string matchDir = "";
+                    try
+                    {
+                        if (proc.MainModule != null && !string.IsNullOrEmpty(proc.MainModule.FileName))
+                        {
+                            matchDir = SanitizeMatchPath(Path.GetDirectoryName(proc.MainModule.FileName));
+                        }
+                    }
+                    catch { }
+
+                    string capturedExe = exe;
+                    string capturedName = proc.ProcessName;
+                    string capturedDir = matchDir;
+                    var item = new ToolStripMenuItem(title + " (" + exe + ")");
+                    item.Click += (s, e) => QuickAddWatchedApp(capturedName, capturedExe, capturedDir);
+                    parentMenu.DropDownItems.Add(item);
+                }
+                catch { }
+                finally { proc.Dispose(); }
+            }
+
+            if (parentMenu.DropDownItems.Count == 0)
+            {
+                var empty = new ToolStripMenuItem("No unwatched desktop apps open") { Enabled = false };
+                parentMenu.DropDownItems.Add(empty);
+            }
+        }
+
+        private void QuickAddWatchedApp(string displayName, string executable, string matchPath)
+        {
+            string cleanExe = SanitizeExecutable(executable);
+            if (string.IsNullOrEmpty(cleanExe) || _watchedRules.Count >= MaxAppRules) return;
+            _watchedRules.Add(new AppRuleConfig(displayName, cleanExe, SanitizeMatchPath(matchPath), false, "", _defaultAppPreset, "default"));
+            PersistAppsJsonAtomic();
+            EvaluateProcesses();
+        }
+
+        private void PersistAppsJsonAtomic()
+        {
+            try
+            {
+                var appList = new List<Dictionary<string, object>>();
+                foreach (var rule in _watchedRules)
+                {
+                    var row = new Dictionary<string, object>
+                    {
+                        { "name", rule.DisplayName },
+                        { "executable", rule.Executable },
+                        { "targetPreset", rule.LaunchPreset },
+                        { "exitPreset", rule.ExitPreset },
+                        { "enabled", true }
+                    };
+                    if (!string.IsNullOrEmpty(rule.MatchPath)) row["matchPath"] = rule.MatchPath;
+                    if (rule.RequireExactPath) row["requireExactPath"] = true;
+                    if (!string.IsNullOrEmpty(rule.ExpectedPublisher)) row["expectedPublisher"] = rule.ExpectedPublisher;
+                    appList.Add(row);
+                }
+
+                var payload = new Dictionary<string, object>
+                {
+                    { "hardware", "${DELL_G15_5511_HARDWARE.model}" },
+                    { "os", "${DELL_G15_5511_HARDWARE.os}" },
+                    {
+                        "settings",
+                        new Dictionary<string, object>
+                        {
+                            { "idlePreset", _defaultExitPreset },
+                            { "autoRevertOnExit", _autoRevertOnExit },
+                            { "defaultAppPreset", _defaultAppPreset },
+                            { "launchGraceDelaySeconds", _launchGraceDelaySeconds },
+                            { "exitCooldownSeconds", _exitCooldownSeconds },
+                            { "instantAcPowerReaction", _instantAcPowerReaction },
+                            { "batteryFallbackPreset", _batteryFallbackPreset },
+                            { "resyncOnWake", _resyncOnWake },
+                            { "syncWindowsPowerMode", _syncWindowsPowerMode },
+                            { "autoDetectBiosTable", _autoDetectBiosTable },
+                            { "biosFailSafeGuard", _biosFailSafeGuard },
+                            { "configIntegrityBackup", _configIntegrityBackup },
+                            { "verifyInstallPathOnStartup", _verifyInstallPathOnStartup },
+                            { "overlayHotkey", _overlayHotkey },
+                            { "overlayCorner", _overlayCorner },
+                            { "overlayAutoTuckSeconds", _overlayAutoTuckSeconds },
+                            { "showGModeOsdToast", _showGModeOsdToast },
+                            { "enableGModeKey", _enableGModeKey },
+                            { "gModeKeyBinding", _gModeKeyBinding }
+                        }
+                    },
+                    { "apps", appList }
+                };
+
+                var serializer = new JavaScriptSerializer();
+                string serialized = serializer.Serialize(payload);
+                if (serialized.Length > MaxConfigBytes) return;
+
+                string hashPath = _appsJsonPath + ".sha256";
+                string bakPath = _appsJsonPath + ".bak";
+                string bakHashPath = _appsJsonPath + ".bak.sha256";
+
+                if (_configIntegrityBackup && File.Exists(_appsJsonPath))
+                {
+                    try
+                    {
+                        string prevJson = File.ReadAllText(_appsJsonPath);
+                        if (!string.IsNullOrEmpty(prevJson) && prevJson.Length <= MaxConfigBytes)
+                        {
+                            var prevObj = serializer.DeserializeObject(prevJson) as Dictionary<string, object>;
+                            if (prevObj != null)
+                            {
+                                File.WriteAllText(bakPath, prevJson);
+                                File.WriteAllText(bakHashPath, SecuritySelfCheck.ComputeSha256Hex(prevJson));
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                string tmpPath = _appsJsonPath + ".tmp";
+                File.WriteAllText(tmpPath, serialized);
+                if (File.Exists(_appsJsonPath))
+                {
+                    File.Replace(tmpPath, _appsJsonPath, null);
+                }
+                else
+                {
+                    File.Move(tmpPath, _appsJsonPath);
+                }
+
+                if (_configIntegrityBackup)
+                {
+                    string nextHash = SecuritySelfCheck.ComputeSha256Hex(serialized);
+                    File.WriteAllText(hashPath, nextHash);
+                    if (!File.Exists(bakPath))
+                    {
+                        File.WriteAllText(bakPath, serialized);
+                        File.WriteAllText(bakHashPath, nextHash);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void StartAppsJsonWatcher()
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(_appsJsonPath);
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+
+                _configWatcher = new FileSystemWatcher(dir, "apps.json");
+                _configWatcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size;
+                _configWatcher.Changed += (s, e) => BeginInvokeSafe(() => { _configReloadDebounce.Stop(); _configReloadDebounce.Start(); });
+                _configWatcher.Created += (s, e) => BeginInvokeSafe(() => { _configReloadDebounce.Stop(); _configReloadDebounce.Start(); });
+                _configWatcher.EnableRaisingEvents = true;
+            }
+            catch { }
+        }
+
+        private Dictionary<string, object> TryReadVerifiedConfigFile(string jsonPath, string hashPath, bool enforceHash)
+        {
+            try
+            {
+                if (!File.Exists(jsonPath)) return null;
+                var info = new FileInfo(jsonPath);
+                if (info.Length <= 0 || info.Length > MaxConfigBytes) return null;
+
+                string json = File.ReadAllText(jsonPath);
+                if (enforceHash && File.Exists(hashPath))
+                {
+                    string expectedHash = File.ReadAllText(hashPath).Trim().ToLowerInvariant();
+                    string actualHash = SecuritySelfCheck.ComputeSha256Hex(json);
+                    if (expectedHash.Length == 64 && !string.Equals(expectedHash, actualHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return null;
+                    }
+                }
+                var serializer = new JavaScriptSerializer { MaxJsonLength = (int)MaxConfigBytes };
+                return serializer.DeserializeObject(json) as Dictionary<string, object>;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void ReloadExternalConfig()
+        {
+            if (!File.Exists(_appsJsonPath) && !File.Exists(_appsJsonPath + ".bak")) return;
+            try
+            {
+                string hashPath = _appsJsonPath + ".sha256";
+                string bakPath = _appsJsonPath + ".bak";
+                string bakHashPath = _appsJsonPath + ".bak.sha256";
+
+                Dictionary<string, object> root = TryReadVerifiedConfigFile(_appsJsonPath, hashPath, _configIntegrityBackup);
+                if (root == null && _configIntegrityBackup && File.Exists(bakPath))
+                {
+                    // Tamper or corruption detected: recover from verified apps.json.bak
+                    root = TryReadVerifiedConfigFile(bakPath, bakHashPath, true);
+                    if (root != null)
+                    {
+                        try
+                        {
+                            string recoveredJson = File.ReadAllText(bakPath);
+                            File.WriteAllText(_appsJsonPath, recoveredJson);
+                            File.WriteAllText(hashPath, SecuritySelfCheck.ComputeSha256Hex(recoveredJson));
+                            _configRecoveredFromBackup = true;
+                        }
+                        catch { }
+                    }
+                }
+                if (root == null) return;
+
+                if (_configIntegrityBackup && File.Exists(_appsJsonPath) && !File.Exists(hashPath))
+                {
+                    try
+                    {
+                        string currentJson = File.ReadAllText(_appsJsonPath);
+                        string h = SecuritySelfCheck.ComputeSha256Hex(currentJson);
+                        File.WriteAllText(hashPath, h);
+                        if (!File.Exists(bakPath))
+                        {
+                            File.WriteAllText(bakPath, currentJson);
+                            File.WriteAllText(bakHashPath, h);
+                        }
+                    }
+                    catch { }
+                }
+
+                object settingsObj;
+                if (root.TryGetValue("settings", out settingsObj) && settingsObj is Dictionary<string, object>)
+                {
+                    var s = (Dictionary<string, object>)settingsObj;
+                    _defaultExitPreset = ReadPreset(s, "idlePreset", _defaultExitPreset);
+                    _defaultAppPreset = ReadPreset(s, "defaultAppPreset", _defaultAppPreset);
+                    _autoRevertOnExit = ReadBool(s, "autoRevertOnExit", _autoRevertOnExit);
+                    _launchGraceDelaySeconds = ClampInt(ReadInt(s, "launchGraceDelaySeconds", _launchGraceDelaySeconds), 0, 30);
+                    _exitCooldownSeconds = ClampInt(ReadInt(s, "exitCooldownSeconds", _exitCooldownSeconds), 0, 120);
+                    _instantAcPowerReaction = ReadBool(s, "instantAcPowerReaction", _instantAcPowerReaction);
+                    _batteryFallbackPreset = ReadPreset(s, "batteryFallbackPreset", _batteryFallbackPreset);
+                    _resyncOnWake = ReadBool(s, "resyncOnWake", _resyncOnWake);
+                    _syncWindowsPowerMode = ReadBool(s, "syncWindowsPowerMode", _syncWindowsPowerMode);
+                    _autoDetectBiosTable = ReadBool(s, "autoDetectBiosTable", _autoDetectBiosTable);
+                    _biosFailSafeGuard = ReadBool(s, "biosFailSafeGuard", _biosFailSafeGuard);
+                    _configIntegrityBackup = ReadBool(s, "configIntegrityBackup", _configIntegrityBackup);
+                    _verifyInstallPathOnStartup = ReadBool(s, "verifyInstallPathOnStartup", _verifyInstallPathOnStartup);
+
+                    string ovHkCandidate = ReadString(s, "overlayHotkey", _overlayHotkey);
+                    HotkeySpec ovParsed = HotkeyCodec.Parse(ovHkCandidate, true);
+                    if (ovParsed.Valid) _overlayHotkey = ovParsed.Display;
+
+                    _enableGModeKey = ReadBool(s, "enableGModeKey", _enableGModeKey);
+                    string gHkCandidate = ReadString(s, "gModeKeyBinding", _gModeKeyBinding);
+                    HotkeySpec gParsed = HotkeyCodec.Parse(gHkCandidate, false);
+                    if (gParsed.Valid) _gModeKeyBinding = gParsed.Display;
+
+                    string cornerCandidate = ReadString(s, "overlayCorner", _overlayCorner);
+                    if (ValidCorners.Contains(cornerCandidate)) _overlayCorner = cornerCandidate;
+                    _overlayAutoTuckSeconds = ClampInt(ReadInt(s, "overlayAutoTuckSeconds", _overlayAutoTuckSeconds), 0, 30);
+                    _showGModeOsdToast = ReadBool(s, "showGModeOsdToast", _showGModeOsdToast);
+
+                    ApplyHotkeysLive();
+                    _launchGraceTimer.Interval = Math.Max(1, _launchGraceDelaySeconds) * 1000;
+                    _cooldownTimer.Interval = Math.Max(1, _exitCooldownSeconds) * 1000;
+                    _overlay.SetHotkeyLabel(_overlayHotkey);
+                    _overlay.ConfigurePlacement(_overlayCorner, _overlayAutoTuckSeconds);
+                    _osdToast.SetCorner(_overlayCorner);
+                }
+
+                object appsObj;
+                if (root.TryGetValue("apps", out appsObj) && appsObj is object[])
+                {
+                    var nextList = new List<AppRuleConfig>();
+                    foreach (object item in (object[])appsObj)
+                    {
+                        if (nextList.Count >= MaxAppRules) break;
+                        var row = item as Dictionary<string, object>;
+                        if (row == null) continue;
+                        if (!ReadBool(row, "enabled", true)) continue;
+                        string exe = SanitizeExecutable(ReadString(row, "executable", ""));
+                        if (string.IsNullOrEmpty(exe)) continue;
+                        string matchPath = SanitizeMatchPath(ReadString(row, "matchPath", ""));
+                        bool requireExactPath = ReadBool(row, "requireExactPath", false);
+                        string expectedPublisher = ReadString(row, "expectedPublisher", "").Trim();
+                        if (expectedPublisher.Length > 120) expectedPublisher = expectedPublisher.Substring(0, 120);
+                        string name = ReadString(row, "name", exe).Trim();
+                        if (name.Length > 64) name = name.Substring(0, 64);
+                        string launch = ReadPreset(row, "targetPreset", "performance");
+                        string exitChoice = ReadExitChoice(row, "exitPreset", "default");
+                        nextList.Add(new AppRuleConfig(name, exe, matchPath, requireExactPath, expectedPublisher, launch, exitChoice));
+                    }
+                    _watchedRules = nextList;
+                }
+
+                EvaluateProcesses();
+                if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible)
+                {
+                    _mainWindow.SyncFromApp();
+                    PushLiveUiUpdate();
+                }
+            }
+            catch { }
+        }
+
+        private static string SanitizeExecutable(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string exe = Path.GetFileName(raw.Trim()).ToLowerInvariant();
+            if (exe.Length <= 4 || exe.Length > 120 || !exe.EndsWith(".exe")) return "";
+            foreach (char c in Path.GetInvalidFileNameChars())
+            {
+                if (exe.IndexOf(c) >= 0) return "";
+            }
+            return exe;
+        }
+
+        private static string SanitizeMatchPath(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string clean = raw.Trim().Replace('/', '\\\\').TrimEnd('\\\\');
+            if (clean.Length > 220 || clean.Contains("..")) return "";
+            foreach (char c in Path.GetInvalidPathChars())
+            {
+                if (clean.IndexOf(c) >= 0) return "";
+            }
+            return clean.ToLowerInvariant();
+        }
+
+        private static int ClampInt(int val, int min, int max)
+        {
+            return val < min ? min : (val > max ? max : val);
+        }
+
+        private static string ReadString(Dictionary<string, object> map, string key, string fallback)
+        {
+            object val;
+            return (map.TryGetValue(key, out val) && val != null) ? Convert.ToString(val) : fallback;
+        }
+
+        private static bool ReadBool(Dictionary<string, object> map, string key, bool fallback)
+        {
+            object val;
+            if (!map.TryGetValue(key, out val) || val == null) return fallback;
+            bool parsed;
+            return bool.TryParse(Convert.ToString(val), out parsed) ? parsed : fallback;
+        }
+
+        private static int ReadInt(Dictionary<string, object> map, string key, int fallback)
+        {
+            object val;
+            if (!map.TryGetValue(key, out val) || val == null) return fallback;
+            int parsed;
+            return int.TryParse(Convert.ToString(val), out parsed) ? parsed : fallback;
+        }
+
+        private string ReadPreset(Dictionary<string, object> map, string key, string fallback)
+        {
+            string v = ReadString(map, key, fallback);
+            return _dellThermalCodes.ContainsKey(v) ? v : fallback;
+        }
+
+        private static string ReadExitChoice(Dictionary<string, object> map, string key, string fallback)
+        {
+            string v = ReadString(map, key, fallback);
+            return (v == "default" || v == "quiet" || v == "balanced" || v == "keep") ? v : fallback;
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.StatusChange)
+            {
+                BeginInvokeSafe(HandlePowerLineChange);
+            }
+            else if (e.Mode == PowerModes.Resume && _resyncOnWake)
+            {
+                BeginInvokeSafe(() =>
+                {
+                    ApplyPreset(_activePreset, true, false);
+                    EvaluateProcesses();
+                    RefreshSensors();
+                });
+            }
+        }
+
+        private void HandlePowerLineChange()
+        {
+            if (!_instantAcPowerReaction) return;
+            bool onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
+            if (onBattery)
+            {
+                CancelLaunchGrace();
+                _cooldownTimer.Stop();
+                _manualGModeHold = false;
+                if (PresetRank[_activePreset] >= 2)
+                {
+                    _presetBeforeBatteryUnplug = _activePreset;
+                    ApplyPreset(_batteryFallbackPreset, false, false);
+                }
+            }
+            else
+            {
+                string restore = _presetBeforeBatteryUnplug;
+                _presetBeforeBatteryUnplug = null;
+                EvaluateProcesses(false);
+                if (_lastMatchedRule == null && !string.IsNullOrEmpty(restore))
+                {
+                    ApplyPreset(restore, false, false);
+                }
+            }
+        }
+
+        private void CancelLaunchGrace()
+        {
+            _launchGracePending = false;
+            if (_launchGraceTimer != null) _launchGraceTimer.Stop();
+        }
+
+        // ALWAYS posts asynchronously onto the WinForms message queue so WH_KEYBOARD_LL hooks
+        // exit immediately and WMI/COM calls never hit RPC_E_CANTCALLOUT_ININPUTSYNCCALL (0x8001010D).
+        private void PostUiAsync(Action action)
+        {
+            if (_isShuttingDown) return;
+            try
+            {
+                if (_uiDispatcher != null && !_uiDispatcher.IsDisposed && _uiDispatcher.IsHandleCreated)
+                {
+                    _uiDispatcher.BeginInvoke(action);
+                }
+            }
+            catch { }
+        }
+
+        private void BeginInvokeSafe(Action action)
+        {
+            if (_isShuttingDown) return;
+            try
+            {
+                if (_uiDispatcher != null && !_uiDispatcher.IsDisposed && _uiDispatcher.IsHandleCreated)
+                {
+                    if (_uiDispatcher.InvokeRequired) _uiDispatcher.BeginInvoke(action);
+                    else action();
+                }
+            }
+            catch { }
+        }
+
+        private void ToggleHardwareGModeKey()
+        {
+            long now = Environment.TickCount & Int32.MaxValue;
+            if (Math.Abs(now - _lastGModeToggleTick) < 650) return;
+            _lastGModeToggleTick = now;
+
+            CancelLaunchGrace();
+            _cooldownTimer.Stop();
+            if (_activePreset == "g_mode")
+            {
+                string restore = _presetBeforeGModeKey;
+                if (string.IsNullOrEmpty(restore) || restore == "g_mode")
+                {
+                    restore = (_defaultExitPreset != "g_mode") ? _defaultExitPreset : "balanced";
+                }
+                _manualGModeHold = false;
+                bool ok = ApplyPreset(restore, true, true);
+                if (!ok) _manualGModeHold = true;
+            }
+            else
+            {
+                bool onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
+                if ((SkipOnBattery || _instantAcPowerReaction) && onBattery)
+                {
+                    if (_showGModeOsdToast)
+                    {
+                        _osdToast.ShowToast("G-Mode Blocked (Battery)", "Plug in AC adapter to enable G-Mode", false);
+                    }
+                    return;
+                }
+                string prevPreset = _activePreset;
+                _manualGModeHold = true;
+                bool ok = ApplyPreset("g_mode", true, true);
+                if (ok)
+                {
+                    _presetBeforeGModeKey = prevPreset;
+                }
+                else
+                {
+                    _manualGModeHold = false;
+                }
+            }
+            RefreshSensors();
+        }
+
+        private void ToggleOverlay()
+        {
+            if (!_overlay.Visible)
+            {
+                RefreshSensors();
+                _sensorTimer.Interval = 1500;
+                _overlay.ShowExpanded();
+            }
+            else if (_overlay.IsTucked)
+            {
+                RefreshSensors();
+                _sensorTimer.Interval = 1500;
+                _overlay.ExpandFromEdge();
+            }
+            else
+            {
+                _overlay.HideOverlay();
+                if (_mainWindow == null || _mainWindow.IsDisposed || !_mainWindow.Visible)
+                {
+                    _sensorTimer.Interval = 5000;
+                }
+            }
+        }
+
+        private void RefreshSensors()
+        {
+            _lastSensors = DellBiosAcpi.ReadSensors();
+            if (_biosFailSafeGuard && _activePreset == "quiet" &&
+                (_lastSensors.CpuTempC >= CpuFailSafeC || _lastSensors.GpuTempC >= GpuFailSafeC))
+            {
+                ApplyPreset("balanced", false, false);
+            }
+            if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);
+            PushLiveUiUpdate();
+            UpdateTrayTooltip();
+        }
+
+        private void EvaluateProcesses()
+        {
+            EvaluateProcesses(true);
+        }
+
+        private void EvaluateProcesses(bool allowLaunchGrace)
+        {
+            if (_isShuttingDown || _paused) return;
+            if (_manualGModeHold && _activePreset == "g_mode") return;
+
+            AppRuleConfig chosen = null;
+            foreach (var process in Process.GetProcesses())
+            {
+                string exeName;
+                string fullPath = null;
+                try
+                {
+                    exeName = (process.ProcessName + ".exe").ToLowerInvariant();
+                    for (int i = 0; i < _watchedRules.Count; i++)
+                    {
+                        var rule = _watchedRules[i];
+                        if (!string.Equals(rule.Executable, exeName, StringComparison.OrdinalIgnoreCase)) continue;
+
+                        bool needPath = !string.IsNullOrEmpty(rule.MatchPath) || rule.RequireExactPath || !string.IsNullOrEmpty(rule.ExpectedPublisher);
+                        if (needPath)
+                        {
+                            if (fullPath == null)
+                            {
+                                try { fullPath = process.MainModule != null ? process.MainModule.FileName : ""; }
+                                catch { fullPath = ""; }
+                            }
+                            if (string.IsNullOrEmpty(fullPath)) continue;
+
+                            string normFull = fullPath.Replace('/', '\\\\').TrimEnd('\\\\').ToLowerInvariant();
+                            if (rule.RequireExactPath)
+                            {
+                                if (string.IsNullOrEmpty(rule.MatchPath)) continue;
+                                string expectedFull = rule.MatchPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                                    ? rule.MatchPath
+                                    : (rule.MatchPath + "\\\\" + rule.Executable);
+                                if (!string.Equals(normFull, expectedFull, StringComparison.OrdinalIgnoreCase)) continue;
+                            }
+                            else if (!string.IsNullOrEmpty(rule.MatchPath))
+                            {
+                                if (normFull.IndexOf(rule.MatchPath, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            }
+
+                            if (!string.IsNullOrEmpty(rule.ExpectedPublisher))
+                            {
+                                if (!SecuritySelfCheck.MatchesExpectedPublisher(fullPath, rule.ExpectedPublisher)) continue;
+                            }
+                        }
+
+                        if (chosen == null || (OverlapProtection && PresetRank[rule.LaunchPreset] > PresetRank[chosen.LaunchPreset]))
+                        {
+                            chosen = rule;
+                        }
+                    }
+                }
+                catch { continue; }
+                finally { process.Dispose(); }
+            }
+
+            if (chosen == null)
+            {
+                CancelLaunchGrace();
+                if (_autoRevertOnExit && _lastMatchedRule != null)
+                {
+                    string exitChoice = _lastMatchedRule.ExitPreset;
+                    _lastMatchedRule = null;
+                    if (exitChoice == "keep") return;
+
+                    string returnTarget = (exitChoice == "default") ? _defaultExitPreset : exitChoice;
+                    if (_activePreset != returnTarget)
+                    {
+                        _pendingExitTarget = returnTarget;
+                        if (_exitCooldownSeconds <= 0) ApplyPreset(returnTarget, false, false);
+                        else if (!_cooldownTimer.Enabled) _cooldownTimer.Start();
+                    }
+                }
+                return;
+            }
+
+            bool wasInExitCooldown = _cooldownTimer.Enabled;
+            _cooldownTimer.Stop();
+
+            bool onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
+            if ((SkipOnBattery || _instantAcPowerReaction) && onBattery && PresetRank[chosen.LaunchPreset] >= 2)
+            {
+                CancelLaunchGrace();
+                _lastMatchedRule = chosen;
+                ApplyPreset(_batteryFallbackPreset, false, false);
+                return;
+            }
+
+            if (allowLaunchGrace && _launchGraceDelaySeconds > 0 && _lastMatchedRule == null && !wasInExitCooldown && _activePreset != chosen.LaunchPreset)
+            {
+                if (!_launchGracePending)
+                {
+                    _launchGracePending = true;
+                    _launchGraceTimer.Interval = Math.Max(1, _launchGraceDelaySeconds) * 1000;
+                    _launchGraceTimer.Start();
+                }
+                return;
+            }
+
+            CancelLaunchGrace();
+            _lastMatchedRule = chosen;
+            ApplyPreset(chosen.LaunchPreset, false, false);
+        }
+
+        private bool ApplyPreset(string preset, bool forceBiosWrite, bool showOsdIfHidden)
+        {
+            if (_biosFailSafeGuard && preset == "quiet" &&
+                (_lastSensors.CpuTempC >= CpuFailSafeC || _lastSensors.GpuTempC >= GpuFailSafeC))
+            {
+                preset = "balanced";
+            }
+
+            if (!forceBiosWrite && _activePreset == preset) return true;
+            bool leavingGMode = (_activePreset == "g_mode" && preset != "g_mode");
+            bool biosOk = DellBiosAcpi.ApplyProfile(preset, _dellThermalCodes[preset], leavingGMode);
+            if (!biosOk)
+            {
+                if (showOsdIfHidden && _showGModeOsdToast)
+                {
+                    _osdToast.ShowToast(
+                        "BIOS Switch Failed",
+                        "Run ThermSwitch as Administrator",
+                        false);
+                }
+                PushLiveUiUpdate();
+                return false;
+            }
+
+            _activePreset = preset;
+            if (_syncWindowsPowerMode) WindowsPowerOverlay.Sync(preset);
+            if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);
+            else if (showOsdIfHidden && _showGModeOsdToast)
+            {
+                string label = PresetLabels.ContainsKey(preset) ? PresetLabels[preset] : preset;
+                string codeHex = "0x" + _dellThermalCodes[preset].ToString("X2");
+                _osdToast.ShowToast(
+                    preset == "g_mode" ? "G-Mode ON" : label,
+                    "Dell G15 5511 \\u00B7 " + codeHex,
+                    preset == "g_mode");
+            }
+            UpdateTrayIconBadge();
+            PushLiveUiUpdate();
+            UpdateTrayTooltip();
+            return true;
+        }
+
+        private void UpdateTrayIconBadge()
+        {
+            try
+            {
+                Icon next = Win11Theme.CreateBrandIcon(32, Win11Theme.GetPresetAccent(_activePreset));
+                Icon prev = _currentTrayIcon;
+                _currentTrayIcon = next;
+                _trayIcon.Icon = next;
+                if (prev != null) prev.Dispose();
+            }
+            catch { }
+        }
+
+        // System tray hover tooltip: strictly ONLY the profile and CPU/GPU temps (<= 63 chars)
+        private void UpdateTrayTooltip()
+        {
+            string label = PresetLabels.ContainsKey(_activePreset) ? PresetLabels[_activePreset] : _activePreset;
+            string cpu = _lastSensors.CpuTempC > 0 ? _lastSensors.CpuTempC + "\\u00B0C" : "--\\u00B0C";
+            string gpu = _lastSensors.GpuTempC > 0 ? _lastSensors.GpuTempC + "\\u00B0C" : "--\\u00B0C";
+            string text = "Profile: " + label + "\\nCPU: " + cpu + " | GPU: " + gpu;
+            _trayIcon.Text = text.Length <= 63 ? text : text.Substring(0, 63);
+        }
+
+        private void Shutdown()
+        {
+            _isShuttingDown = true;
+            try { _showMainEvent.Set(); } catch { }
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            _pollTimer.Stop();
+            _sensorTimer.Stop();
+            CancelLaunchGrace();
+            _cooldownTimer.Stop();
+            _configReloadDebounce.Stop();
+            _pollTimer.Dispose();
+            _sensorTimer.Dispose();
+            _launchGraceTimer.Dispose();
+            _cooldownTimer.Dispose();
+            _configReloadDebounce.Dispose();
+            if (_configWatcher != null) _configWatcher.Dispose();
+            if (_startWatcher != null) _startWatcher.Dispose();
+            if (_stopWatcher != null) _stopWatcher.Dispose();
+            if (_dellGKeyWatcher != null) _dellGKeyWatcher.Dispose();
+            if (_mainWindow != null && !_mainWindow.IsDisposed)
+            {
+                _mainWindow.AllowFinalClose();
+                _mainWindow.Close();
+                _mainWindow.Dispose();
+            }
+            _showMainEvent.Dispose();
+            _hotkeys.Dispose();
+            _osdToast.Dispose();
+            _overlay.Dispose();
+            _uiDispatcher.Dispose();
+            if (_activePreset == "g_mode") DellBiosAcpi.ApplyProfile("balanced", _dellThermalCodes["balanced"], true);
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+            if (_currentTrayIcon != null) _currentTrayIcon.Dispose();
+            Application.Exit();
+        }
+    }
+}
+`;
+}
+
+export function generateWindowsInstallerBatchFile(config: AppConfig): string {
+  const configDirExpr = config.settings.lockConfigToProgramData
+    ? '%ProgramData%\\ThermSwitch'
+    : '%LOCALAPPDATA%\\ThermSwitch';
+
+  const configAclLine = config.settings.lockConfigToProgramData
+    ? `icacls "%CONFIG_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)R" >nul`
+    : `rem User-editable config stored in %LOCALAPPDATA%\\ThermSwitch (strict 128 KB validation enforced on load)`;
+
+  const codeSignBlock = config.settings.signInstalledBinary
+    ? `echo [3/6] Signing ThermSwitchG15.exe with local machine-trusted Authenticode certificate...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$subj='CN=ThermSwitch Local Code Signing'; $cert=Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.Subject -eq $subj } | Select-Object -First 1; if (-not $cert) { $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject $subj -CertStoreLocation Cert:\\LocalMachine\\My -NotAfter (Get-Date).AddYears(5); $tmp=Join-Path $env:TEMP 'thermswitch_local.cer'; Export-Certificate -Cert $cert -FilePath $tmp | Out-Null; Import-Certificate -FilePath $tmp -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null; Import-Certificate -FilePath $tmp -CertStoreLocation Cert:\\LocalMachine\\TrustedPublisher | Out-Null; Remove-Item $tmp -Force }; Set-AuthenticodeSignature -FilePath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe') -Certificate $cert | Out-Null"`
+    : `echo [3/6] Local Authenticode signing skipped (disabled in settings)...`;
+
+  const autoStartBlock = config.settings.autoStartAtLogin
+    ? `echo [5/6] Registering silent elevated Windows 11 login task (--tray, no UAC prompt on boot)...
+schtasks /Create /F /RL HIGHEST /SC ONLOGON /TN "ThermSwitchG15" /TR "\\"%INSTALL_DIR%\\ThermSwitchG15.exe\\" --tray" >nul`
+    : `echo [5/6] Login auto-start disabled in settings (skipping scheduled task)...`;
+
+  const embeddedCSharp = generateCSharpTrayApp(config).trimEnd();
+  const embeddedAppsJson = generateAppsJsonConfig(config).trimEnd();
+  const embeddedUninstaller = generateWindowsUninstallerBatchFile().trimEnd();
+
+  return `@echo off
+setlocal
+title ThermSwitch Installer - Dell G15 5511 (Windows 11)
+set "SELF_BAT=%~f0"
+set "SRC_DIR=%~dp0"
+
+net session >nul 2>&1
+if %errorlevel% equ 0 goto :inst_is_admin
+
+echo Requesting Administrator permission (Windows UAC)...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process -FilePath $env:SELF_BAT -Verb RunAs } catch { exit 1 }"
+if %errorlevel% neq 0 goto :inst_uac_failed
+exit /b 0
+
+:inst_uac_failed
+echo.
+echo [ERROR] Administrator permission is required to install into Program Files.
+echo Please click Yes on the Windows Administrator prompt, or right-click this file and choose Run as administrator.
+echo.
+pause
+exit /b 1
+
+:inst_is_admin
+echo ========================================================================
+echo  ThermSwitch Hardened Installer for Dell G15 5511 (Windows 11 Native)
+echo ========================================================================
+echo.
+
+set "CSC=%SystemRoot%\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe"
+if not exist "%CSC%" set "CSC=%SystemRoot%\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe"
+if not exist "%CSC%" goto :inst_no_csc
+
+set "INSTALL_DIR=%ProgramFiles%\\ThermSwitch"
+set "CONFIG_DIR=${configDirExpr}"
+set "START_MENU=%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\ThermSwitch.lnk"
+set "UNINSTALL_KEY=HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ThermSwitchG15"
+set "WORK_DIR=%TEMP%\\ThermSwitchInstall"
+set "USED_TEMP="
+
+if exist "%SRC_DIR%ThermSwitchG15.cs" goto :inst_use_local
+
+echo Preparing embedded plain-text source files...
+set "USED_TEMP=1"
+if exist "%WORK_DIR%" rmdir /S /Q "%WORK_DIR%" >nul 2>&1
+mkdir "%WORK_DIR%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$lines=[System.IO.File]::ReadAllLines($env:SELF_BAT); $cur=$null; $buf=New-Object System.Collections.Generic.List[string]; $enc=New-Object System.Text.UTF8Encoding($false); foreach($l in $lines){ if($l.StartsWith(':::BEGIN ') -and $l.EndsWith(':::')){ $cur=$l.Substring(9,$l.Length-12); $buf.Clear() } elseif($l -eq ':::END FILE:::'){ if($cur){ [System.IO.File]::WriteAllLines((Join-Path $env:WORK_DIR $cur),$buf.ToArray(),$enc); $cur=$null } } elseif($cur){ $buf.Add($l) } }"
+set "BUILD_CS=%WORK_DIR%\\ThermSwitchG15.cs"
+set "BUILD_JSON=%WORK_DIR%\\apps.json"
+set "BUILD_UNINST=%WORK_DIR%\\Uninstall-ThermSwitchG15.bat"
+if not exist "%BUILD_CS%" goto :inst_extract_failed
+goto :inst_files_ready
+
+:inst_use_local
+echo Using local packaged files from %SRC_DIR%...
+set "BUILD_CS=%SRC_DIR%ThermSwitchG15.cs"
+set "BUILD_JSON=%SRC_DIR%apps.json"
+set "BUILD_UNINST=%SRC_DIR%Uninstall-ThermSwitchG15.bat"
+
+:inst_files_ready
+taskkill /F /IM ThermSwitchG15.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
+if not exist "%CONFIG_DIR%" mkdir "%CONFIG_DIR%"
+
+echo [1/6] Generating ThermSwitch icon and compiling native Windows 11 app...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.Drawing; $bmp=New-Object System.Drawing.Bitmap(48,48); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.SmoothingMode='AntiAlias'; $g.Clear([System.Drawing.Color]::Transparent); $bg=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(17,24,39)); $g.FillRectangle($bg,2,2,44,44); $pen=New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(37,99,235),3); $g.DrawRectangle($pen,3,3,41,41); $b1=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(59,130,246)); $g.FillRectangle($b1,12,12,24,6); $g.FillRectangle($b1,12,12,6,24); $b2=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(147,197,253)); $g.FillRectangle($b2,22,30,14,6); $g.FillRectangle($b2,30,22,6,14); $w=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(248,250,252)); $g.FillEllipse($w,20,20,8,8); $g.Dispose(); $ico=[System.Drawing.Icon]::FromHandle($bmp.GetHicon()); $fs=[System.IO.File]::Create((Join-Path $env:INSTALL_DIR 'ThermSwitch.ico')); $ico.Save($fs); $fs.Close(); $ico.Dispose(); $bmp.Dispose()" >nul 2>&1
+if exist "%INSTALL_DIR%\\ThermSwitch.ico" goto :inst_compile_with_icon
+"%CSC%" /nologo /target:winexe /optimize+ /out:"%INSTALL_DIR%\\ThermSwitchG15.exe" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
+goto :inst_after_compile
+
+:inst_compile_with_icon
+"%CSC%" /nologo /target:winexe /optimize+ /win32icon:"%INSTALL_DIR%\\ThermSwitch.ico" /out:"%INSTALL_DIR%\\ThermSwitchG15.exe" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
+
+:inst_after_compile
+if %errorlevel% neq 0 goto :inst_build_failed
+
+echo [2/6] Locking Program Files ACLs and installing configuration...
+if exist "%BUILD_JSON%" if not exist "%CONFIG_DIR%\\apps.json" copy /Y "%BUILD_JSON%" "%CONFIG_DIR%\\apps.json" >nul
+if exist "%BUILD_UNINST%" copy /Y "%BUILD_UNINST%" "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat" >nul
+icacls "%INSTALL_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" >nul
+${configAclLine}
+
+${codeSignBlock}
+
+echo [4/6] Adding Start Menu shortcut and Windows 11 Installed Apps entry...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:START_MENU); $s.TargetPath=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'); $s.WorkingDirectory=$env:INSTALL_DIR; $s.IconLocation=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe') + ',0'; $s.Save()"
+reg add "%UNINSTALL_KEY%" /v "DisplayName" /t REG_SZ /d "ThermSwitch (Dell G15 5511)" /f >nul
+reg add "%UNINSTALL_KEY%" /v "Publisher" /t REG_SZ /d "ThermSwitch Standalone" /f >nul
+reg add "%UNINSTALL_KEY%" /v "DisplayVersion" /t REG_SZ /d "1.4.1" /f >nul
+reg add "%UNINSTALL_KEY%" /v "DisplayIcon" /t REG_SZ /d "%INSTALL_DIR%\\ThermSwitchG15.exe,0" /f >nul
+reg add "%UNINSTALL_KEY%" /v "InstallLocation" /t REG_SZ /d "%INSTALL_DIR%" /f >nul
+reg add "%UNINSTALL_KEY%" /v "UninstallString" /t REG_SZ /d "\\"%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat\\"" /f >nul
+
+${autoStartBlock}
+
+echo [6/6] Launching ThermSwitch desktop window (minimizes cleanly to system tray)...
+start "" "%INSTALL_DIR%\\ThermSwitchG15.exe"
+timeout /t 1 /nobreak >nul
+if defined USED_TEMP rmdir /S /Q "%WORK_DIR%" >nul 2>&1
+
+echo.
+tasklist /FI "IMAGENAME eq ThermSwitchG15.exe" 2>nul | find /I "ThermSwitchG15.exe" >nul
+if %errorlevel% equ 0 echo [SUCCESS] ThermSwitchG15.exe is installed and running!
+if %errorlevel% neq 0 echo [DONE] ThermSwitchG15.exe was installed to %INSTALL_DIR%. Launch "ThermSwitch" from the Start Menu.
+echo Installed folder: %INSTALL_DIR%
+echo Config file:      %CONFIG_DIR%\\apps.json
+echo.
+pause
+endlocal
+exit /b 0
+
+:inst_no_csc
+echo [ERROR] Could not locate built-in Windows .NET Framework 4.x compiler (csc.exe).
+echo Enable ".NET Framework 4.8 Advanced Services" in Windows Features and re-run.
+echo.
+pause
+endlocal
+exit /b 1
+
+:inst_extract_failed
+echo [ERROR] Failed to extract embedded source files into %WORK_DIR%.
+echo Check antivirus or write permissions for your %%TEMP%% folder and try again.
+echo.
+pause
+endlocal
+exit /b 1
+
+:inst_build_failed
+echo.
+echo [ERROR] Native C# compilation failed (see compiler message above).
+if defined USED_TEMP rmdir /S /Q "%WORK_DIR%" >nul 2>&1
+echo.
+pause
+endlocal
+exit /b 1
+
+:::BEGIN ThermSwitchG15.cs:::
+${embeddedCSharp}
+:::END FILE:::
+:::BEGIN apps.json:::
+${embeddedAppsJson}
+:::END FILE:::
+:::BEGIN Uninstall-ThermSwitchG15.bat:::
+${embeddedUninstaller}
+:::END FILE:::
+`;
+}
+
+export function generateWindowsUninstallerBatchFile(): string {
+  return `@echo off
+setlocal
+title ThermSwitch Uninstaller - Dell G15 5511
+set "SELF_BAT=%~f0"
+
+net session >nul 2>&1
+if %errorlevel% equ 0 goto :uninst_is_admin
+
+echo Requesting Administrator permission (Windows UAC)...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process -FilePath $env:SELF_BAT -Verb RunAs } catch { exit 1 }"
+if %errorlevel% neq 0 goto :uninst_uac_failed
+exit /b 0
+
+:uninst_uac_failed
+echo.
+echo [ERROR] Administrator permission is required to uninstall ThermSwitch.
+echo.
+pause
+exit /b 1
+
+:uninst_is_admin
+set "INSTALL_DIR=%ProgramFiles%\\ThermSwitch"
+set "START_MENU=%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\ThermSwitch.lnk"
+set "UNINSTALL_KEY=HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ThermSwitchG15"
+
+echo [1/5] Stopping ThermSwitchG15.exe...
+taskkill /F /IM ThermSwitchG15.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+echo [2/5] Resetting Dell G15 5511 BIOS G-Mode OFF and Balanced (0xA0)...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $wmi = Get-WmiObject -Namespace root\\wmi -Class AWCCWmiMethodFunction -ErrorAction SilentlyContinue | Select-Object -First 1; if ($wmi) { try { $wmi.SetGMode(0) | Out-Null } catch {}; try { $wmi.Thermal_Control(0xA001) | Out-Null } catch {} } } catch {}" >nul 2>&1
+
+echo [3/5] Removing scheduled login task, Start Menu shortcut, and Installed Apps entry...
+schtasks /Delete /TN "ThermSwitchG15" /F >nul 2>&1
+if exist "%START_MENU%" del /F /Q "%START_MENU%"
+reg delete "%UNINSTALL_KEY%" /f >nul 2>&1
+
+echo [4/5] Removing local machine code-signing certificates (My / Root / TrustedPublisher)...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "foreach ($s in 'My','Root','TrustedPublisher') { Get-ChildItem ('Cert:\\LocalMachine\\' + $s) -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=ThermSwitch Local Code Signing' } | Remove-Item -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+
+echo [5/5] Removing installed program folder %INSTALL_DIR%...
+if exist "%INSTALL_DIR%" rmdir /S /Q "%INSTALL_DIR%" >nul 2>&1
+
+echo.
+echo === Cleanup Verification ===
+tasklist /FI "IMAGENAME eq ThermSwitchG15.exe" 2>nul | find /I "ThermSwitchG15.exe" >nul
+if %errorlevel% neq 0 (echo [VERIFIED] Process stopped) else (echo [WARN] ThermSwitchG15.exe still running)
+
+echo [VERIFIED] Dell G15 BIOS reset requested (G-Mode OFF, Balanced 0xA0)
+
+schtasks /Query /TN "ThermSwitchG15" >nul 2>&1
+if %errorlevel% neq 0 (echo [VERIFIED] Scheduled login task removed) else (echo [WARN] Scheduled task still exists)
+
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$left = @('My','Root','TrustedPublisher') | ForEach-Object { Get-ChildItem ('Cert:\\LocalMachine\\' + $_) -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=ThermSwitch Local Code Signing' } }; if ($left.Count -eq 0) { exit 0 } else { exit 1 }" >nul 2>&1
+if %errorlevel% equ 0 (echo [VERIFIED] Local code-signing certificates removed) else (echo [WARN] Residual local signing certificate found)
+
+if not exist "%INSTALL_DIR%" (echo [VERIFIED] Program Files folder removed) else (echo [WARN] %INSTALL_DIR% still exists)
+
+echo.
+echo [SUCCESS] ThermSwitch has been uninstalled cleanly.
+echo Note: Your rules file (apps.json) was kept in case you reinstall.
+echo.
+pause
+endlocal
+exit /b 0
+`;
+}
+
+export function generatePowerShellScript(config: AppConfig): string {
+  const { settings, rules } = config;
+  const activeRules = rules.filter((r) => r.enabled);
+
+  const quietHex = getWmiHexForPreset('quiet', settings.wmiTable);
+  const balancedHex = getWmiHexForPreset('balanced', settings.wmiTable);
+  const perfHex = getWmiHexForPreset('performance', settings.wmiTable);
+  const gModeHex = getWmiHexForPreset('g_mode', settings.wmiTable);
+
+  const rulesEntries =
+    activeRules.length > 0
+      ? activeRules
+          .map(
+            (r) =>
+              `    '${escapePowerShellString(r.executable.toLowerCase())}' = @{ Launch = '${r.targetPreset}'; Exit = '${r.exitPreset}' } # ${r.name.replace(/[\r\n]/g, ' ')}`
+          )
+          .join('\n')
+      : "    # 'blender.exe' = @{ Launch = 'performance'; Exit = 'quiet' }";
+
+  const batteryHelper =
+    settings.skipOnBattery || settings.instantAcPowerReaction
+      ? `function Test-IsOnBattery {
+    $battery = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+    return ($null -ne $battery -and $battery.BatteryStatus -eq 1)
+}`
+      : `function Test-IsOnBattery { return $false }`;
+
+  const watcherLoop =
+    settings.detectionMode === 'wmi-events'
+      ? `# Event-driven WMI watcher (0.0% idle CPU, run elevated)
+Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStartTrace" -SourceIdentifier "ThermSwitchStart" | Out-Null
+Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStopTrace" -SourceIdentifier "ThermSwitchStop" | Out-Null
+
+try {
+    Sync-G15Profile
+    while ($true) {
+        $evt = Wait-Event -Timeout 1
+        if ($null -ne $evt) {
+            Remove-Event -EventIdentifier $evt.EventIdentifier
+            Sync-G15Profile
+        } elseif ($null -ne $script:GraceUntil -and (Get-Date) -ge $script:GraceUntil) {
+            $script:GraceUntil = $null
+            Sync-G15Profile -SkipLaunchGrace
+        } elseif ($null -ne $script:RevertAt -and (Get-Date) -ge $script:RevertAt) {
+            $script:RevertAt = $null
+            if ($AutoRevertOnExit -and $script:PendingExitTarget) {
+                Apply-G15Profile $script:PendingExitTarget
+            }
+        }
+    }
+} finally {
+    Unregister-Event -SourceIdentifier "ThermSwitchStart" -ErrorAction SilentlyContinue
+    Unregister-Event -SourceIdentifier "ThermSwitchStop" -ErrorAction SilentlyContinue
+}`
+      : `# Low-impact interval polling (checks every ${settings.pollIntervalSeconds}s)
+while ($true) {
+    if ($null -ne $script:GraceUntil -and (Get-Date) -ge $script:GraceUntil) {
+        $script:GraceUntil = $null
+        Sync-G15Profile -SkipLaunchGrace
+    } else {
+        Sync-G15Profile
+    }
+    if ($null -ne $script:RevertAt -and (Get-Date) -ge $script:RevertAt) {
+        $script:RevertAt = $null
+        if ($AutoRevertOnExit -and $script:PendingExitTarget) {
+            Apply-G15Profile $script:PendingExitTarget
+        }
+    }
+    Start-Sleep -Seconds ${settings.pollIntervalSeconds}
+}`;
+
+  return `# ThermSwitchG15.ps1 - Optional Headless Windows 11 Service Script for ${DELL_G15_5511_HARDWARE.model}
+# Reads %LOCALAPPDATA%\\ThermSwitch\\apps.json automatically if installed.
+# BIOS-Safe: Only calls stock ACPI Thermal_Control profiles. Zero telemetry.
+
+$ErrorActionPreference = 'SilentlyContinue'
+
+$DefaultExitPreset = '${settings.idlePreset}'
+$AutoRevertOnExit = $${settings.autoRevertOnExit ? 'true' : 'false'}
+$LaunchGraceDelaySeconds = ${settings.launchGraceDelaySeconds}
+$ExitCooldownSeconds = ${settings.exitCooldownSeconds}
+$SkipOnBattery = $${settings.skipOnBattery || settings.instantAcPowerReaction ? 'true' : 'false'}
+$BatteryFallbackPreset = '${settings.batteryFallbackPreset}'
+$OverlapProtection = $${settings.overlapProtection ? 'true' : 'false'}
+$BiosFailSafeGuard = $${settings.biosFailSafeGuard ? 'true' : 'false'}
+
+$PresetRank = @{
+    'quiet'       = 0
+    'balanced'    = 1
+    'performance' = 2
+    'g_mode'      = 3
+}
+
+$DellThermalCodes = @{
+    'quiet'       = ${quietHex}
+    'balanced'    = ${balancedHex}
+    'performance' = ${perfHex}
+    'g_mode'      = ${gModeHex}
+}
+
+$WatchedApps = @{
+${rulesEntries}
+}
+
+$ExternalConfigPath = Join-Path ${settings.lockConfigToProgramData ? '$env:ProgramData' : '$env:LOCALAPPDATA'} 'ThermSwitch\\apps.json'
+if (Test-Path $ExternalConfigPath) {
+    try {
+        if ((Get-Item $ExternalConfigPath).Length -le 131072) {
+            $cfg = Get-Content -Path $ExternalConfigPath -Raw | ConvertFrom-Json
+            if ($cfg.settings) {
+                if ($cfg.settings.idlePreset) { $DefaultExitPreset = $cfg.settings.idlePreset }
+                if ($null -ne $cfg.settings.autoRevertOnExit) { $AutoRevertOnExit = [bool]$cfg.settings.autoRevertOnExit }
+                if ($null -ne $cfg.settings.launchGraceDelaySeconds) {
+                    $g = [int]$cfg.settings.launchGraceDelaySeconds
+                    if ($g -lt 0) { $g = 0 } elseif ($g -gt 30) { $g = 30 }
+                    $LaunchGraceDelaySeconds = $g
+                }
+                if ($cfg.settings.batteryFallbackPreset) { $BatteryFallbackPreset = $cfg.settings.batteryFallbackPreset }
+            }
+            if ($cfg.apps) {
+                $WatchedApps = @{}
+                foreach ($app in $cfg.apps) {
+                    if ($app.enabled -and $app.executable) {
+                        $WatchedApps[$app.executable.ToLowerInvariant()] = @{ Launch = $app.targetPreset; Exit = $app.exitPreset }
+                    }
+                }
+            }
+        }
+    } catch {}
+}
+
+$script:CurrentPreset = ''
+$script:LastRule = $null
+$script:PendingExitTarget = $DefaultExitPreset
+$script:RevertAt = $null
+$script:GraceUntil = $null
+
+function Invoke-BiosThermalControl([uint32]$ModeCode) {
+    $arg2 = [uint32]((($ModeCode -band 0xFF) -shl 8) -bor 1)
+    try {
+        $bios = Get-CimInstance -Namespace 'root\\wmi' -ClassName 'AWCCWmiMethodFunction' -ErrorAction Stop | Select-Object -First 1
+        Invoke-CimMethod -InputObject $bios -MethodName 'Thermal_Control' -Arguments @{ arg2 = $arg2 } | Out-Null
+    } catch {
+        Write-Warning "Dell G15 5511 BIOS ACPI Thermal_Control requires running as Administrator."
+    }
+}
+
+function Test-IsOverheating {
+    if (-not $BiosFailSafeGuard) { return $false }
+    try {
+        $bios = Get-CimInstance -Namespace 'root\\wmi' -ClassName 'AWCCWmiMethodFunction' -ErrorAction Stop | Select-Object -First 1
+        $cpu = (Invoke-CimMethod -InputObject $bios -MethodName 'Thermal_Information' -Arguments @{ arg2 = [uint32]((0x01 -shl 8) -bor 0x04) }).argr
+        $gpu = (Invoke-CimMethod -InputObject $bios -MethodName 'Thermal_Information' -Arguments @{ arg2 = [uint32]((0x06 -shl 8) -bor 0x04) }).argr
+        return ($cpu -ge ${FAILSAFE_CPU_TEMP_C} -or $gpu -ge ${FAILSAFE_GPU_TEMP_C})
+    } catch { return $false }
+}
+
+${batteryHelper}
+
+function Apply-G15Profile([string]$Preset) {
+    if ($Preset -eq 'quiet' -and (Test-IsOverheating)) {
+        $Preset = 'balanced'
+    }
+    if ($script:CurrentPreset -eq $Preset) { return }
+    $script:CurrentPreset = $Preset
+    Invoke-BiosThermalControl ([uint32]$DellThermalCodes[$Preset])
+}
+
+function Sync-G15Profile {
+    param([switch]$SkipLaunchGrace)
+
+    $running = Get-Process | ForEach-Object { ($_.ProcessName + '.exe').ToLowerInvariant() }
+    $matched = @()
+    foreach ($proc in $running) {
+        if ($WatchedApps.ContainsKey($proc)) {
+            $matched += $WatchedApps[$proc]
+        }
+    }
+
+    if ($matched.Count -eq 0) {
+        $script:GraceUntil = $null
+        if ($AutoRevertOnExit -and $null -ne $script:LastRule) {
+            $exitChoice = $script:LastRule.Exit
+            $script:LastRule = $null
+            if ($exitChoice -eq 'keep') { return }
+            $returnTarget = if ($exitChoice -eq 'default') { $DefaultExitPreset } else { $exitChoice }
+            if ($script:CurrentPreset -ne $returnTarget -and $null -eq $script:RevertAt) {
+                $script:PendingExitTarget = $returnTarget
+                if ($ExitCooldownSeconds -le 0) {
+                    Apply-G15Profile $returnTarget
+                } else {
+                    $script:RevertAt = (Get-Date).AddSeconds($ExitCooldownSeconds)
+                }
+            }
+        }
+        return
+    }
+
+    $wasInCooldown = ($null -ne $script:RevertAt)
+    $script:RevertAt = $null
+    $chosen = $matched[0]
+    if ($OverlapProtection) {
+        foreach ($rule in $matched) {
+            if ($PresetRank[$rule.Launch] -gt $PresetRank[$chosen.Launch]) {
+                $chosen = $rule
+            }
+        }
+    }
+
+    if ($SkipOnBattery -and (Test-IsOnBattery) -and $PresetRank[$chosen.Launch] -ge 2) {
+        $script:GraceUntil = $null
+        $script:LastRule = $chosen
+        Apply-G15Profile $BatteryFallbackPreset
+        return
+    }
+
+    if (-not $SkipLaunchGrace -and $LaunchGraceDelaySeconds -gt 0 -and $null -eq $script:LastRule -and -not $wasInCooldown -and $script:CurrentPreset -ne $chosen.Launch) {
+        if ($null -eq $script:GraceUntil) {
+            $script:GraceUntil = (Get-Date).AddSeconds($LaunchGraceDelaySeconds)
+        }
+        return
+    }
+
+    $script:GraceUntil = $null
+    $script:LastRule = $chosen
+    Apply-G15Profile $chosen.Launch
+}
+
+${watcherLoop}
+`;
+}
+
+export function generateAllArtifacts(config: AppConfig): GeneratedArtifact[] {
+  const configPathLabel = config.settings.lockConfigToProgramData
+    ? '%ProgramData%\\ThermSwitch\\apps.json'
+    : '%LOCALAPPDATA%\\ThermSwitch\\apps.json';
+
+  return [
+    {
+      id: 'install-bat',
+      filename: 'Install-ThermSwitchG15.bat',
+      label: 'Windows 11 Native Installer (.bat)',
+      summary: 'Double-click inside the extracted folder: auto-elevates via UAC, compiles into Program Files, locks ACLs, signs locally, and opens ThermSwitch.',
+      content: generateWindowsInstallerBatchFile(config),
+    },
+    {
+      id: 'csharp',
+      filename: 'ThermSwitchG15.cs',
+      label: 'Native Windows 11 App Source (C#)',
+      summary: 'DPI-aware Win11 dark UI with fullscreen scaling, Browse .exe + Installed Apps picker, live hotkey picker, dual WH_KEYBOARD_LL + RegisterHotKey (Alt+G & F9), exact RPM, and slim edge handle.',
+      content: generateCSharpTrayApp(config),
+    },
+    {
+      id: 'apps-json',
+      filename: 'apps.json',
+      label: 'Installed Config (.json)',
+      summary: `Installed to ${configPathLabel} with live hotkeys, watched rules, strict 128 KB validation, and hot-reload.`,
+      content: generateAppsJsonConfig(config),
+    },
+    {
+      id: 'uninstall-bat',
+      filename: 'Uninstall-ThermSwitchG15.bat',
+      label: 'Windows 11 Uninstaller (.bat)',
+      summary: 'Cleanly stops the app, removes the login task, Start Menu shortcut, Installed Apps entry, local signing cert, and Program Files folder.',
+      content: generateWindowsUninstallerBatchFile(),
+    },
+    {
+      id: 'powershell',
+      filename: 'ThermSwitchG15.ps1',
+      label: 'Headless PowerShell Companion (.ps1)',
+      summary: `Optional zero-UI background watcher reading ${configPathLabel} (128 KB capped).`,
+      content: generatePowerShellScript(config),
+    },
+  ];
+}
