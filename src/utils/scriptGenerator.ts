@@ -122,6 +122,11 @@ Default Hotkeys (live editable inside Settings):
 - G-Mode Toggle:  ${gModeDisplay}
 - Quick Profiles (while overlay expanded): Alt+1 Quiet, Alt+2 Balanced, Alt+3 Perf, Alt+4 G-Mode
 
+Note on Administrator Elevation:
+- Reading Dell G15 5511 BIOS temperatures and fan RPM requires Administrator access.
+- Boot auto-start runs elevated silently with zero UAC prompts.
+- Launching ThermSwitch manually from Start Menu will prompt UAC once so live temps & profile switching work immediately.
+
 Uninstall:
 - Use Windows 11 Settings -> Apps -> Installed Apps -> ThermSwitch,
   or run C:\\Program Files\\ThermSwitch\\Uninstall-ThermSwitchG15.bat.
@@ -200,6 +205,7 @@ export function generateCSharpTrayApp(config: AppConfig): string {
 
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -208,6 +214,7 @@ using System.Management;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -240,6 +247,9 @@ namespace ThermSwitchG15
 
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
@@ -301,6 +311,11 @@ namespace ThermSwitchG15
 
         public static void EnableDpiAwareness()
         {
+            try
+            {
+                if (SetProcessDpiAwarenessContext((IntPtr)(-4))) return;
+            }
+            catch { }
             try { SetProcessDPIAware(); } catch { }
         }
 
@@ -333,16 +348,26 @@ namespace ThermSwitchG15
 
         public static void ApplyDarkControlTheme(Control ctrl)
         {
+            ApplyThemeBySubApp(ctrl, "DarkMode_Explorer");
+        }
+
+        public static void ApplyDarkComboTheme(Control ctrl)
+        {
+            ApplyThemeBySubApp(ctrl, "DarkMode_CFD");
+        }
+
+        private static void ApplyThemeBySubApp(Control ctrl, string subApp)
+        {
             if (ctrl == null) return;
             if (ctrl.IsHandleCreated)
             {
-                try { SetWindowTheme(ctrl.Handle, "DarkMode_Explorer", null); } catch { }
+                try { SetWindowTheme(ctrl.Handle, subApp, null); } catch { }
             }
             else
             {
                 ctrl.HandleCreated += (s, e) =>
                 {
-                    try { SetWindowTheme(ctrl.Handle, "DarkMode_Explorer", null); } catch { }
+                    try { SetWindowTheme(ctrl.Handle, subApp, null); } catch { }
                 };
             }
         }
@@ -528,7 +553,7 @@ namespace ThermSwitchG15
         public override Color ImageMarginGradientMiddle { get { return Win11Theme.BgCard; } }
         public override Color ImageMarginGradientEnd { get { return Win11Theme.BgCard; } }
         public override Color MenuBorder { get { return Win11Theme.BorderStrong; } }
-        public override Color MenuItemBorder { get { return Win11Theme.BorderStrong; } }
+        public override Color MenuItemBorder { get { return Color.Transparent; } }
         public override Color MenuItemSelected { get { return Win11Theme.BgButtonHover; } }
         public override Color MenuItemSelectedGradientBegin { get { return Win11Theme.BgButtonHover; } }
         public override Color MenuItemSelectedGradientEnd { get { return Win11Theme.BgButtonHover; } }
@@ -540,10 +565,938 @@ namespace ThermSwitchG15
     {
         public DarkMenuRenderer() : base(new DarkMenuColorTable()) { RoundedEdges = false; }
 
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var bg = new SolidBrush(Win11Theme.BgCard))
+            {
+                e.Graphics.FillRectangle(bg, e.AffectedBounds);
+            }
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            using (var pen = new Pen(Win11Theme.BorderStrong, 1))
+            {
+                e.Graphics.DrawRectangle(pen, 0, 0, e.AffectedBounds.Width - 1, e.AffectedBounds.Height - 1);
+            }
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            var mi = e.Item as ToolStripMenuItem;
+            bool isChecked = (mi != null && mi.Checked);
+            if (e.Item == null || (!e.Item.Selected && !e.Item.Pressed && !isChecked)) return;
+
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var rect = new RectangleF(6f, 2f, Math.Max(10f, e.Item.Width - 12f), Math.Max(8f, e.Item.Height - 4f));
+            Color fill = e.Item.Pressed
+                ? Color.FromArgb(29, 78, 216)
+                : (isChecked ? Color.FromArgb(26, 44, 78) : Win11Theme.BgButtonHover);
+            using (var path = Win11Theme.CreateRoundedPath(rect.X, rect.Y, rect.Width, rect.Height, 6f))
+            using (var br = new SolidBrush(fill))
+            {
+                e.Graphics.FillPath(br, path);
+            }
+
+            if (isChecked || e.Item.Selected)
+            {
+                Color pillColor = isChecked ? Win11Theme.AccentBlueSoft : Win11Theme.AccentBlue;
+                using (var pillPath = Win11Theme.CreateRoundedPath(rect.X + 1f, rect.Y + 5f, 3f, Math.Max(6f, rect.Height - 10f), 1.5f))
+                using (var pillBrush = new SolidBrush(pillColor))
+                {
+                    e.Graphics.FillPath(pillBrush, pillPath);
+                }
+            }
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            int y = e.Item.Height / 2;
+            using (var pen = new Pen(Win11Theme.BorderSubtle, 1))
+            {
+                e.Graphics.DrawLine(pen, 12, y, e.Item.Width - 12, y);
+            }
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = e.Item != null && e.Item.Selected ? Color.White : Win11Theme.TextSecondary;
+            base.OnRenderArrow(e);
+        }
+
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
-            e.TextColor = e.Item.Enabled ? Win11Theme.TextPrimary : Win11Theme.TextMuted;
+            var mi = e.Item as ToolStripMenuItem;
+            bool isChecked = (mi != null && mi.Checked);
+            e.TextColor = !e.Item.Enabled
+                ? Win11Theme.TextMuted
+                : (isChecked || e.Item.Selected ? Color.White : Win11Theme.TextPrimary);
+            e.TextRectangle = new Rectangle(e.TextRectangle.X + 4, e.TextRectangle.Y, Math.Max(10, e.TextRectangle.Width - 4), e.TextRectangle.Height);
             base.OnRenderItemText(e);
+        }
+    }
+
+    sealed class DarkComboBox : Control
+    {
+        public sealed class ItemCollection
+        {
+            private readonly DarkComboBox _owner;
+            private readonly List<object> _list = new List<object>();
+
+            public ItemCollection(DarkComboBox owner)
+            {
+                _owner = owner;
+            }
+
+            public int Count { get { return _list.Count; } }
+
+            public object this[int index]
+            {
+                get { return _list[index]; }
+            }
+
+            public void Clear()
+            {
+                _list.Clear();
+                _owner.SetSelectedIndexInternal(-1, false);
+                _owner.Invalidate();
+            }
+
+            public void Add(object item)
+            {
+                if (item != null) _list.Add(item);
+                _owner.Invalidate();
+            }
+
+            public void AddRange(object[] items)
+            {
+                if (items == null) return;
+                for (int i = 0; i < items.Length; i++)
+                {
+                    if (items[i] != null) _list.Add(items[i]);
+                }
+                _owner.Invalidate();
+            }
+
+            public string GetDisplayText(int index)
+            {
+                if (index < 0 || index >= _list.Count || _list[index] == null) return "";
+                return Convert.ToString(_list[index]);
+            }
+        }
+
+        private sealed class Win11ComboPopupList : Control
+        {
+            private const int RowHeight = 32;
+            private const int Pad = 6;
+            private readonly DarkComboBox _owner;
+            private readonly Action<int> _onCommit;
+            private readonly int _maxVisible;
+            private int _hoverIndex = -1;
+            private int _scrollOffset = 0;
+            private bool _draggingThumb = false;
+            private int _dragStartY = 0;
+            private int _dragStartOffset = 0;
+
+            public Win11ComboPopupList(DarkComboBox owner, int width, int maxVisible, Action<int> onCommit)
+            {
+                _owner = owner;
+                _maxVisible = Math.Max(1, maxVisible);
+                _onCommit = onCommit;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                BackColor = Win11Theme.BgCard;
+                ForeColor = Win11Theme.TextPrimary;
+                Font = owner.Font;
+                Cursor = Cursors.Hand;
+
+                int count = Math.Max(1, _owner.Items.Count);
+                int visibleCount = Math.Min(count, _maxVisible);
+                int height = (visibleCount * RowHeight) + (Pad * 2);
+                Size = new Size(width, height);
+
+                int sel = _owner.SelectedIndex;
+                if (sel >= 0 && count > _maxVisible)
+                {
+                    _scrollOffset = Math.Max(0, Math.Min(sel - (_maxVisible / 2), count - _maxVisible));
+                }
+                _hoverIndex = sel;
+            }
+
+            private bool NeedsScrollbar { get { return _owner.Items.Count > _maxVisible; } }
+            private int VisibleRows { get { return Math.Min(_maxVisible, Math.Max(1, _owner.Items.Count)); } }
+            private int MaxScroll { get { return Math.Max(0, _owner.Items.Count - VisibleRows); } }
+
+            private Rectangle GetScrollbarTrackRect()
+            {
+                return new Rectangle(Width - 11, Pad + 2, 6, Math.Max(16, Height - (Pad * 2) - 4));
+            }
+
+            private Rectangle GetScrollbarThumbRect()
+            {
+                Rectangle track = GetScrollbarTrackRect();
+                int total = Math.Max(1, _owner.Items.Count);
+                int thumbH = Math.Max(22, (int)Math.Round((track.Height * (double)VisibleRows) / total));
+                int maxTravel = Math.Max(1, track.Height - thumbH);
+                int thumbY = track.Y + (MaxScroll > 0 ? (int)Math.Round((_scrollOffset / (double)MaxScroll) * maxTravel) : 0);
+                return new Rectangle(track.X, thumbY, track.Width, thumbH);
+            }
+
+            public void MoveHover(int delta)
+            {
+                if (_owner.Items.Count == 0) return;
+                int next = _hoverIndex < 0 ? 0 : _hoverIndex + delta;
+                if (next < 0) next = 0;
+                if (next >= _owner.Items.Count) next = _owner.Items.Count - 1;
+                _hoverIndex = next;
+                if (_hoverIndex < _scrollOffset) _scrollOffset = _hoverIndex;
+                else if (_hoverIndex >= _scrollOffset + VisibleRows) _scrollOffset = _hoverIndex - VisibleRows + 1;
+                Invalidate();
+            }
+
+            public void CommitCurrent()
+            {
+                if (_hoverIndex >= 0 && _hoverIndex < _owner.Items.Count)
+                {
+                    _onCommit(_hoverIndex);
+                }
+            }
+
+            protected override void OnMouseWheel(MouseEventArgs e)
+            {
+                if (NeedsScrollbar)
+                {
+                    int step = e.Delta > 0 ? -1 : 1;
+                    _scrollOffset = Math.Max(0, Math.Min(MaxScroll, _scrollOffset + step));
+                    Invalidate();
+                }
+                base.OnMouseWheel(e);
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                if (NeedsScrollbar && e.X >= Width - 16)
+                {
+                    Rectangle track = GetScrollbarTrackRect();
+                    Rectangle thumb = GetScrollbarThumbRect();
+                    if (thumb.Contains(e.Location))
+                    {
+                        _draggingThumb = true;
+                        _dragStartY = e.Y;
+                        _dragStartOffset = _scrollOffset;
+                    }
+                    else if (track.Height > 0 && MaxScroll > 0)
+                    {
+                        double ratio = (e.Y - track.Y) / (double)track.Height;
+                        _scrollOffset = Math.Max(0, Math.Min(MaxScroll, (int)Math.Round(ratio * MaxScroll)));
+                        Invalidate();
+                    }
+                    return;
+                }
+                base.OnMouseDown(e);
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                if (_draggingThumb)
+                {
+                    Rectangle track = GetScrollbarTrackRect();
+                    Rectangle thumb = GetScrollbarThumbRect();
+                    int maxTravel = Math.Max(1, track.Height - thumb.Height);
+                    int dy = e.Y - _dragStartY;
+                    int next = _dragStartOffset + (int)Math.Round((dy / (double)maxTravel) * MaxScroll);
+                    _scrollOffset = Math.Max(0, Math.Min(MaxScroll, next));
+                    Invalidate();
+                    return;
+                }
+
+                if (NeedsScrollbar && e.X >= Width - 16) return;
+                int row = (e.Y - Pad) / RowHeight;
+                int idx = _scrollOffset + row;
+                if (e.Y < Pad || row < 0 || row >= VisibleRows || idx < 0 || idx >= _owner.Items.Count) idx = -1;
+                if (idx != _hoverIndex)
+                {
+                    _hoverIndex = idx;
+                    Invalidate();
+                }
+                base.OnMouseMove(e);
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                if (_draggingThumb)
+                {
+                    _draggingThumb = false;
+                    return;
+                }
+                if (e.Button == MouseButtons.Left && !(NeedsScrollbar && e.X >= Width - 16))
+                {
+                    int row = (e.Y - Pad) / RowHeight;
+                    int idx = _scrollOffset + row;
+                    if (e.Y >= Pad && row >= 0 && row < VisibleRows && idx >= 0 && idx < _owner.Items.Count)
+                    {
+                        _onCommit(idx);
+                        return;
+                    }
+                }
+                base.OnMouseUp(e);
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                if (!_draggingThumb)
+                {
+                    _hoverIndex = _owner.SelectedIndex;
+                    Invalidate();
+                }
+                base.OnMouseLeave(e);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var bg = new SolidBrush(Win11Theme.BgCard))
+                {
+                    e.Graphics.FillRectangle(bg, ClientRectangle);
+                }
+
+                int rowRightPad = NeedsScrollbar ? 18 : Pad;
+                int rowWidth = Math.Max(20, Width - Pad - rowRightPad);
+
+                if (_owner.Items.Count == 0)
+                {
+                    TextRenderer.DrawText(e.Graphics, "(Empty)", Font, new Rectangle(Pad + 8, Pad, rowWidth, RowHeight),
+                        Win11Theme.TextMuted, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+                }
+                else
+                {
+                    int end = Math.Min(_owner.Items.Count, _scrollOffset + VisibleRows);
+                    for (int i = _scrollOffset; i < end; i++)
+                    {
+                        int visualRow = i - _scrollOffset;
+                        int y = Pad + (visualRow * RowHeight);
+                        bool isSelected = (i == _owner.SelectedIndex);
+                        bool isHovered = (i == _hoverIndex);
+
+                        if (isSelected || isHovered)
+                        {
+                            Color pillBg = isSelected
+                                ? (isHovered ? Color.FromArgb(37, 99, 235) : Color.FromArgb(26, 44, 78))
+                                : Win11Theme.BgButtonHover;
+                            using (var path = Win11Theme.CreateRoundedPath(Pad, y + 1f, rowWidth, RowHeight - 2f, 6f))
+                            using (var br = new SolidBrush(pillBg))
+                            {
+                                e.Graphics.FillPath(br, path);
+                            }
+                        }
+
+                        if (isSelected)
+                        {
+                            using (var barPath = Win11Theme.CreateRoundedPath(Pad + 2f, y + 7f, 3f, RowHeight - 14f, 1.5f))
+                            using (var barBr = new SolidBrush(Win11Theme.AccentBlueSoft))
+                            {
+                                e.Graphics.FillPath(barBr, barPath);
+                            }
+                        }
+
+                        string text = _owner.Items.GetDisplayText(i);
+                        Color fg = isSelected || isHovered ? Color.White : Win11Theme.TextPrimary;
+                        var textRect = new Rectangle(Pad + 12, y, Math.Max(10, rowWidth - 18), RowHeight);
+                        TextRenderer.DrawText(e.Graphics, text, Font, textRect, fg,
+                            TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    }
+                }
+
+                if (NeedsScrollbar)
+                {
+                    Rectangle track = GetScrollbarTrackRect();
+                    Rectangle thumb = GetScrollbarThumbRect();
+                    using (var trackBr = new SolidBrush(Win11Theme.BgInput))
+                    using (var thumbPath = Win11Theme.CreateRoundedPath(thumb.X, thumb.Y, thumb.Width, thumb.Height, 3f))
+                    using (var thumbBr = new SolidBrush(Win11Theme.BorderStrong))
+                    {
+                        e.Graphics.FillRectangle(trackBr, track);
+                        e.Graphics.FillPath(thumbBr, thumbPath);
+                    }
+                }
+
+                using (var border = new Pen(Win11Theme.BorderStrong, 1))
+                {
+                    e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+                }
+            }
+        }
+
+        private readonly ItemCollection _items;
+        private int _selectedIndex = -1;
+        private bool _hovered = false;
+        private bool _droppedDown = false;
+        private int _maxDropDownItems = 9;
+        private long _lastClosedTick = 0;
+        private ToolStripDropDown _activePopup;
+        private Win11ComboPopupList _activeList;
+
+        public event EventHandler SelectedIndexChanged;
+
+        public DarkComboBox()
+        {
+            _items = new ItemCollection(this);
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Size = new Size(160, 30);
+            MinimumSize = new Size(64, 30);
+            MaximumSize = new Size(2000, 30);
+            BackColor = Win11Theme.BgInput;
+            ForeColor = Win11Theme.TextPrimary;
+            Font = new Font("Segoe UI", 9f, FontStyle.Regular);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+        }
+
+        public ItemCollection Items { get { return _items; } }
+
+        public int MaxDropDownItems
+        {
+            get { return _maxDropDownItems; }
+            set { _maxDropDownItems = Math.Max(1, value); }
+        }
+
+        public int SelectedIndex
+        {
+            get { return _selectedIndex; }
+            set
+            {
+                int clamped = (value < 0 || _items.Count == 0) ? -1 : Math.Min(value, _items.Count - 1);
+                SetSelectedIndexInternal(clamped, true);
+            }
+        }
+
+        public object SelectedItem
+        {
+            get { return (_selectedIndex >= 0 && _selectedIndex < _items.Count) ? _items[_selectedIndex] : null; }
+        }
+
+        private void SetSelectedIndexInternal(int nextIndex, bool raiseEvent)
+        {
+            if (_selectedIndex == nextIndex) return;
+            _selectedIndex = nextIndex;
+            Invalidate();
+            if (raiseEvent && SelectedIndexChanged != null)
+            {
+                SelectedIndexChanged(this, EventArgs.Empty);
+            }
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hovered = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Enabled)
+            {
+                Focus();
+                long now = Environment.TickCount & Int32.MaxValue;
+                if (_droppedDown)
+                {
+                    CloseDropDown();
+                }
+                else if (Math.Abs(now - _lastClosedTick) > 120)
+                {
+                    OpenDropDown();
+                }
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            if (keyData == Keys.Down || keyData == Keys.Up || keyData == Keys.Enter || keyData == Keys.Space || keyData == Keys.Escape)
+            {
+                return true;
+            }
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (!Enabled) return;
+            if (_droppedDown && _activeList != null)
+            {
+                if (e.KeyCode == Keys.Down) { _activeList.MoveHover(1); e.Handled = true; return; }
+                if (e.KeyCode == Keys.Up) { _activeList.MoveHover(-1); e.Handled = true; return; }
+                if (e.KeyCode == Keys.Enter) { _activeList.CommitCurrent(); e.Handled = true; return; }
+                if (e.KeyCode == Keys.Escape) { CloseDropDown(); e.Handled = true; return; }
+            }
+            else
+            {
+                if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter || (e.Alt && e.KeyCode == Keys.Down))
+                {
+                    OpenDropDown();
+                    e.Handled = true;
+                    return;
+                }
+                if (e.KeyCode == Keys.Down && _items.Count > 0)
+                {
+                    SelectedIndex = Math.Min(_items.Count - 1, _selectedIndex + 1);
+                    e.Handled = true;
+                    return;
+                }
+                if (e.KeyCode == Keys.Up && _items.Count > 0)
+                {
+                    SelectedIndex = Math.Max(0, _selectedIndex - 1);
+                    e.Handled = true;
+                    return;
+                }
+            }
+            base.OnKeyDown(e);
+        }
+
+        private void OpenDropDown()
+        {
+            CloseDropDown();
+            if (_items.Count == 0) return;
+
+            int popupW = Width;
+            try
+            {
+                using (var g = CreateGraphics())
+                {
+                    for (int i = 0; i < _items.Count; i++)
+                    {
+                        int tw = TextRenderer.MeasureText(g, _items.GetDisplayText(i), Font).Width + 46;
+                        if (tw > popupW) popupW = tw;
+                    }
+                }
+            }
+            catch { }
+            popupW = Math.Min(Math.Max(Width, popupW), 580);
+
+            _activeList = new Win11ComboPopupList(this, popupW, _maxDropDownItems, idx =>
+            {
+                CloseDropDown();
+                SelectedIndex = idx;
+            });
+
+            var host = new ToolStripControlHost(_activeList)
+            {
+                Margin = Padding.Empty,
+                Padding = Padding.Empty,
+                AutoSize = false,
+                Size = _activeList.Size
+            };
+
+            var dd = new ToolStripDropDown
+            {
+                Padding = Padding.Empty,
+                Margin = Padding.Empty,
+                BackColor = Win11Theme.BgCard,
+                DropShadowEnabled = true,
+                AutoSize = false,
+                Size = _activeList.Size
+            };
+            dd.Items.Add(host);
+            dd.HandleCreated += (s, e) => Win11Theme.ApplyRoundedCorners(dd.Handle, false);
+            dd.Opened += (s, e) => Win11Theme.ApplyRoundedCorners(dd.Handle, false);
+            dd.Closed += (s, e) =>
+            {
+                _droppedDown = false;
+                _lastClosedTick = Environment.TickCount & Int32.MaxValue;
+                _activePopup = null;
+                _activeList = null;
+                Invalidate();
+            };
+
+            _activePopup = dd;
+            _droppedDown = true;
+            Invalidate();
+            dd.Show(this, new Point(0, Height + 3));
+        }
+
+        private void CloseDropDown()
+        {
+            if (_activePopup != null)
+            {
+                try { _activePopup.Close(); } catch { }
+                _activePopup = null;
+            }
+            _activeList = null;
+            _droppedDown = false;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+            if (w <= 4 || h <= 4) return;
+
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var outer = new SolidBrush(Parent != null ? Parent.BackColor : Win11Theme.BgCard))
+            {
+                e.Graphics.FillRectangle(outer, 0, 0, w, h);
+            }
+
+            Color fill = Enabled ? ((_hovered || _droppedDown) ? Win11Theme.BgButtonHover : Win11Theme.BgInput) : Win11Theme.BgSidebar;
+            Color border = (_droppedDown || Focused) ? Win11Theme.AccentBlue : (_hovered ? Win11Theme.BorderStrong : Win11Theme.BorderSubtle);
+
+            using (var path = Win11Theme.CreateRoundedPath(0.5f, 0.5f, w - 1.5f, h - 1.5f, 6f))
+            using (var br = new SolidBrush(fill))
+            using (var pen = new Pen(border, 1f))
+            {
+                e.Graphics.FillPath(br, path);
+                e.Graphics.DrawPath(pen, path);
+            }
+
+            if (Enabled && !_droppedDown)
+            {
+                using (var botPen = new Pen(Color.FromArgb(40, 255, 255, 255), 1f))
+                {
+                    e.Graphics.DrawLine(botPen, 6f, h - 1.5f, w - 7f, h - 1.5f);
+                }
+            }
+
+            string display = _selectedIndex >= 0 ? _items.GetDisplayText(_selectedIndex) : "";
+            Color textFg = Enabled ? Win11Theme.TextPrimary : Win11Theme.TextMuted;
+            var textRect = new Rectangle(10, 0, Math.Max(8, w - 34), h);
+            TextRenderer.DrawText(e.Graphics, display, Font, textRect, textFg,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            float cx = w - 15f;
+            float cy = h / 2f;
+            Color chevColor = Enabled ? ((_hovered || _droppedDown) ? Win11Theme.AccentBlueSoft : Win11Theme.TextSecondary) : Win11Theme.TextMuted;
+            using (var chevPen = new Pen(chevColor, 1.6f))
+            {
+                chevPen.StartCap = LineCap.Round;
+                chevPen.EndCap = LineCap.Round;
+                chevPen.LineJoin = LineJoin.Round;
+                if (_droppedDown)
+                {
+                    gDrawChevron(e.Graphics, chevPen, cx, cy, true);
+                }
+                else
+                {
+                    gDrawChevron(e.Graphics, chevPen, cx, cy, false);
+                }
+            }
+        }
+
+        private static void gDrawChevron(Graphics g, Pen pen, float cx, float cy, bool up)
+        {
+            if (up)
+            {
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(cx - 4f, cy + 2f),
+                    new PointF(cx, cy - 2f),
+                    new PointF(cx + 4f, cy + 2f)
+                });
+            }
+            else
+            {
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(cx - 4f, cy - 2f),
+                    new PointF(cx, cy + 2f),
+                    new PointF(cx + 4f, cy - 2f)
+                });
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) CloseDropDown();
+            base.Dispose(disposing);
+        }
+    }
+
+    sealed class DarkStepper : Control
+    {
+        private int _minimum = 0;
+        private int _maximum = 60;
+        private int _value = 0;
+        private string _suffix = "s";
+        private int _hoverZone = 0;
+        private int _pressedZone = 0;
+        private int _repeatDelta = 0;
+        private readonly System.Windows.Forms.Timer _repeatTimer;
+
+        public event EventHandler ValueChanged;
+
+        public DarkStepper()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Size = new Size(128, 30);
+            MinimumSize = new Size(96, 30);
+            MaximumSize = new Size(180, 30);
+            BackColor = Win11Theme.BgInput;
+            ForeColor = Win11Theme.TextPrimary;
+            Font = new Font("Consolas", 9.5f, FontStyle.Bold);
+            TabStop = true;
+            _repeatTimer = new System.Windows.Forms.Timer { Interval = 400 };
+            _repeatTimer.Tick += (s, e) =>
+            {
+                _repeatTimer.Interval = 85;
+                StepBy(_repeatDelta);
+            };
+        }
+
+        public int Minimum
+        {
+            get { return _minimum; }
+            set
+            {
+                _minimum = value;
+                if (_maximum < _minimum) _maximum = _minimum;
+                if (_value < _minimum) Value = _minimum;
+                else Invalidate();
+            }
+        }
+
+        public int Maximum
+        {
+            get { return _maximum; }
+            set
+            {
+                _maximum = Math.Max(_minimum, value);
+                if (_value > _maximum) Value = _maximum;
+                else Invalidate();
+            }
+        }
+
+        public string Suffix
+        {
+            get { return _suffix; }
+            set { _suffix = value ?? ""; Invalidate(); }
+        }
+
+        public int Value
+        {
+            get { return _value; }
+            set
+            {
+                int clamped = Math.Max(_minimum, Math.Min(_maximum, value));
+                if (_value == clamped) return;
+                _value = clamped;
+                Invalidate();
+                if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+        }
+
+        private int GetBtnWidth()
+        {
+            return Math.Max(26, Math.Min(38, Height - 2));
+        }
+
+        private void StepBy(int delta)
+        {
+            if (delta == 0) return;
+            int next = Math.Max(_minimum, Math.Min(_maximum, _value + delta));
+            if (next != _value)
+            {
+                Value = next;
+            }
+            else
+            {
+                _repeatTimer.Stop();
+            }
+        }
+
+        private int HitTestZone(int x)
+        {
+            int btnW = GetBtnWidth();
+            int minusLeft = Math.Max(28, Width - (btnW * 2));
+            int plusLeft = Width - btnW;
+            if (x >= plusLeft) return 2;
+            if (x >= minusLeft) return 1;
+            return 3;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int next = HitTestZone(e.X);
+            if (_hoverZone != next)
+            {
+                _hoverZone = next;
+                Cursor = (next == 1 || next == 2) ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            _hoverZone = 0;
+            _pressedZone = 0;
+            _repeatTimer.Stop();
+            Cursor = Cursors.Default;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Enabled)
+            {
+                Focus();
+                int zone = HitTestZone(e.X);
+                _pressedZone = zone;
+                if (zone == 1 || zone == 2)
+                {
+                    _repeatDelta = (zone == 2) ? 1 : -1;
+                    StepBy(_repeatDelta);
+                    _repeatTimer.Interval = 400;
+                    _repeatTimer.Start();
+                }
+                Invalidate();
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            _pressedZone = 0;
+            _repeatTimer.Stop();
+            Invalidate();
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (Enabled && e.Delta != 0)
+            {
+                StepBy(e.Delta > 0 ? 1 : -1);
+            }
+            base.OnMouseWheel(e);
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            if (keyData == Keys.Up || keyData == Keys.Down || keyData == Keys.Left || keyData == Keys.Right ||
+                keyData == Keys.Home || keyData == Keys.End)
+            {
+                return true;
+            }
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (!Enabled) return;
+            if (e.KeyCode == Keys.Up || e.KeyCode == Keys.Right || e.KeyCode == Keys.Add || e.KeyCode == Keys.Oemplus)
+            {
+                StepBy(1);
+                e.Handled = true;
+                return;
+            }
+            if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Left || e.KeyCode == Keys.Subtract || e.KeyCode == Keys.OemMinus)
+            {
+                StepBy(-1);
+                e.Handled = true;
+                return;
+            }
+            if (e.KeyCode == Keys.Home) { Value = _minimum; e.Handled = true; return; }
+            if (e.KeyCode == Keys.End) { Value = _maximum; e.Handled = true; return; }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+            if (w <= 4 || h <= 4) return;
+
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var outer = new SolidBrush(Parent != null ? Parent.BackColor : Win11Theme.BgCard))
+            {
+                e.Graphics.FillRectangle(outer, 0, 0, w, h);
+            }
+
+            int btnW = GetBtnWidth();
+            int minusLeft = Math.Max(28, w - (btnW * 2));
+            int plusLeft = w - btnW;
+            bool canDec = Enabled && _value > _minimum;
+            bool canInc = Enabled && _value < _maximum;
+
+            using (var pillPath = Win11Theme.CreateRoundedPath(0.5f, 0.5f, w - 1.5f, h - 1.5f, 6f))
+            {
+                using (var bgBr = new SolidBrush(Enabled ? Win11Theme.BgInput : Win11Theme.BgSidebar))
+                {
+                    e.Graphics.FillPath(bgBr, pillPath);
+                }
+
+                GraphicsState clipState = e.Graphics.Save();
+                e.Graphics.SetClip(pillPath);
+
+                if (canDec && (_hoverZone == 1 || _pressedZone == 1))
+                {
+                    Color c = _pressedZone == 1 ? Win11Theme.BgButton : Win11Theme.BgButtonHover;
+                    using (var b = new SolidBrush(c)) e.Graphics.FillRectangle(b, minusLeft, 0, btnW, h);
+                }
+                if (canInc && (_hoverZone == 2 || _pressedZone == 2))
+                {
+                    Color c = _pressedZone == 2 ? Win11Theme.BgButton : Win11Theme.BgButtonHover;
+                    using (var b = new SolidBrush(c)) e.Graphics.FillRectangle(b, plusLeft, 0, btnW, h);
+                }
+
+                e.Graphics.Restore(clipState);
+
+                Color border = Focused ? Win11Theme.AccentBlue : (_hoverZone > 0 ? Win11Theme.BorderStrong : Win11Theme.BorderSubtle);
+                using (var pen = new Pen(border, 1f))
+                {
+                    e.Graphics.DrawPath(pen, pillPath);
+                }
+            }
+
+            if (Enabled)
+            {
+                using (var botPen = new Pen(Color.FromArgb(40, 255, 255, 255), 1f))
+                {
+                    e.Graphics.DrawLine(botPen, 6f, h - 1.5f, w - 7f, h - 1.5f);
+                }
+            }
+
+            using (var sepPen = new Pen(Win11Theme.BorderSubtle, 1f))
+            {
+                e.Graphics.DrawLine(sepPen, minusLeft, 4, minusLeft, h - 5);
+                e.Graphics.DrawLine(sepPen, plusLeft, 4, plusLeft, h - 5);
+            }
+
+            string text = _value.ToString() + _suffix;
+            var textRect = new Rectangle(8, 0, Math.Max(8, minusLeft - 12), h);
+            TextRenderer.DrawText(e.Graphics, text, Font, textRect, Enabled ? Win11Theme.TextPrimary : Win11Theme.TextMuted,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
+
+            float cy = h / 2f;
+            float mcx = minusLeft + (btnW / 2f);
+            Color mColor = canDec ? (_hoverZone == 1 ? Color.White : Win11Theme.TextSecondary) : Win11Theme.TextMuted;
+            using (var mPen = new Pen(mColor, 1.6f))
+            {
+                mPen.StartCap = LineCap.Round;
+                mPen.EndCap = LineCap.Round;
+                e.Graphics.DrawLine(mPen, mcx - 4.5f, cy, mcx + 4.5f, cy);
+            }
+
+            float pcx = plusLeft + (btnW / 2f);
+            Color pColor = canInc ? (_hoverZone == 2 ? Win11Theme.AccentBlueSoft : Win11Theme.TextSecondary) : Win11Theme.TextMuted;
+            using (var pPen = new Pen(pColor, 1.6f))
+            {
+                pPen.StartCap = LineCap.Round;
+                pPen.EndCap = LineCap.Round;
+                e.Graphics.DrawLine(pPen, pcx - 4.5f, cy, pcx + 4.5f, cy);
+                e.Graphics.DrawLine(pPen, pcx, cy - 4.5f, pcx, cy + 4.5f);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _repeatTimer != null)
+            {
+                _repeatTimer.Stop();
+                _repeatTimer.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 
@@ -699,16 +1652,40 @@ namespace ThermSwitchG15
             Win11Theme.EnableDpiAwareness();
 
             bool startInTray = false;
+            bool noElevate = false;
             if (args != null)
             {
                 for (int i = 0; i < args.Length; i++)
                 {
-                    if (string.Equals(args[i], "--tray", StringComparison.OrdinalIgnoreCase))
-                    {
-                        startInTray = true;
-                        break;
-                    }
+                    if (string.Equals(args[i], "--tray", StringComparison.OrdinalIgnoreCase)) startInTray = true;
+                    else if (string.Equals(args[i], "--no-elevate", StringComparison.OrdinalIgnoreCase)) noElevate = true;
                 }
+            }
+
+            if (!noElevate && !SecuritySelfCheck.IsAdministrator())
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = Application.ExecutablePath,
+                        Arguments = startInTray ? "--tray" : "",
+                        Verb = "runas",
+                        UseShellExecute = true
+                    };
+                    Process.Start(psi);
+                    return;
+                }
+                catch (Win32Exception)
+                {
+                    MessageBox.Show(
+                        "ThermSwitch requires Administrator privileges to read Dell G15 5511 BIOS temperatures and switch thermal profiles.\\n\\nClick Yes on the UAC prompt or right-click ThermSwitch and choose 'Run as administrator'.",
+                        "ThermSwitch - Administrator Required",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return;
+                }
+                catch { return; }
             }
 
             bool createdNew;
@@ -784,6 +1761,20 @@ namespace ThermSwitchG15
     static class SecuritySelfCheck
     {
         private static readonly Dictionary<string, string> PublisherCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public static bool IsAdministrator()
+        {
+            try
+            {
+                using (var identity = WindowsIdentity.GetCurrent())
+                {
+                    if (identity == null) return false;
+                    var principal = new WindowsPrincipal(identity);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch { return false; }
+        }
 
         public static bool VerifyInstallLocation(out string detail)
         {
@@ -928,8 +1919,18 @@ namespace ThermSwitchG15
         };
 
         public static string LastWriteError = "";
+        public static readonly List<uint> SupportedModeCodes = new List<uint>();
+        public static readonly List<uint> DiscoveredFanIds = new List<uint>();
+        public static readonly List<uint> DiscoveredSensorIds = new List<uint>();
+        public static uint CpuTempSensorId = 0x01u;
+        public static uint GpuTempSensorId = 0x06u;
+        public static uint CpuFanId = 0x32u;
+        public static uint VideoFanId = 0x33u;
+        public static uint ActiveModeQueryOp = 0x0Bu;
+        public static bool SupportsCurrentModeQuery = false;
+        private static bool _capabilitiesProbed = false;
 
-        private static bool InvokeAllowlistedUint(ManagementObject obj, string methodName, uint arg2, out uint result)
+        private static bool InvokeAllowlistedRaw(ManagementObject obj, string methodName, uint arg2, out uint result)
         {
             result = 0xFFFFFFFFu;
             if (!AllowedMethods.Contains(methodName)) return false;
@@ -966,7 +1967,7 @@ namespace ThermSwitchG15
                             {
                                 if (string.Equals(pd.Name, "argr", StringComparison.OrdinalIgnoreCase) && pd.Value != null)
                                 {
-                                    result = Convert.ToUInt32(pd.Value);
+                                    result = unchecked((uint)Convert.ToInt64(pd.Value));
                                     return result != 0xFFFFFFFFu;
                                 }
                             }
@@ -974,20 +1975,240 @@ namespace ThermSwitchG15
                             {
                                 if (pd.Value != null)
                                 {
-                                    result = Convert.ToUInt32(pd.Value);
+                                    result = unchecked((uint)Convert.ToInt64(pd.Value));
                                     return result != 0xFFFFFFFFu;
                                 }
                             }
                         }
                     }
                 }
-                return true;
+                return false;
             }
             catch (Exception ex)
             {
                 LastWriteError = methodName + ": " + ex.Message;
                 return false;
             }
+        }
+
+        private static bool InvokeQueryUint(ManagementObject obj, string methodName, uint arg2, out uint result)
+        {
+            return InvokeAllowlistedRaw(obj, methodName, arg2, out result);
+        }
+
+        private static bool InvokeControlStatusZero(ManagementObject obj, string methodName, uint arg2, out uint status)
+        {
+            if (!InvokeAllowlistedRaw(obj, methodName, arg2, out status)) return false;
+            if (status != 0u)
+            {
+                LastWriteError = methodName + "(0x" + arg2.ToString("X") + ") returned status 0x" + status.ToString("X");
+                return false;
+            }
+            return true;
+        }
+
+        private static uint PickPreferredMode(uint[] candidates, uint fallback)
+        {
+            if (SupportedModeCodes.Count > 0)
+            {
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    if (SupportedModeCodes.Contains(candidates[i])) return candidates[i];
+                }
+            }
+            return fallback;
+        }
+
+        public static uint[] GetCandidateCodesForPreset(string preset, uint configuredCode)
+        {
+            var ordered = new List<uint>();
+            if (preset == "performance")
+            {
+                AddCandidateList(ordered, new uint[] { 0xA4u, 0xA1u, 0x99u, 0x98u }, configuredCode);
+            }
+            else if (preset == "balanced")
+            {
+                AddCandidateList(ordered, new uint[] { 0xA0u, 0xA1u, 0x97u }, configuredCode);
+            }
+            else if (preset == "quiet")
+            {
+                AddCandidateList(ordered, new uint[] { 0xA3u, 0xA2u, 0xA5u, 0x96u }, configuredCode);
+            }
+            else
+            {
+                AddCandidateList(ordered, new uint[] { 0xABu }, configuredCode);
+            }
+            return ordered.ToArray();
+        }
+
+        private static void AddCandidateList(List<uint> output, uint[] priorityList, uint configuredCode)
+        {
+            if (SupportedModeCodes.Count > 0)
+            {
+                if (SupportedModeCodes.Contains(configuredCode) && !output.Contains(configuredCode)) output.Add(configuredCode);
+                for (int i = 0; i < priorityList.Length; i++)
+                {
+                    if (SupportedModeCodes.Contains(priorityList[i]) && !output.Contains(priorityList[i]))
+                    {
+                        output.Add(priorityList[i]);
+                    }
+                }
+            }
+            if (configuredCode > 0u && !output.Contains(configuredCode)) output.Add(configuredCode);
+            for (int i = 0; i < priorityList.Length; i++)
+            {
+                if (!output.Contains(priorityList[i])) output.Add(priorityList[i]);
+            }
+        }
+
+        public static void DiscoverCapabilities(Dictionary<string, uint> thermalMap, bool forceReprobe)
+        {
+            if (_capabilitiesProbed && !forceReprobe) return;
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(BiosWmiNamespace, "SELECT * FROM " + BiosWmiClass))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        try
+                        {
+                            SupportedModeCodes.Clear();
+                            DiscoveredFanIds.Clear();
+                            DiscoveredSensorIds.Clear();
+
+                            uint sysDesc;
+                            int scanLimit = 20;
+                            int fanCount = 0;
+                            int sensorCount = 0;
+                            int extraCount = 0;
+                            int modeCount = 0;
+                            bool hasSysDesc = false;
+                            if (InvokeQueryUint(obj, "Thermal_Information", 0x02u, out sysDesc))
+                            {
+                                fanCount = (int)(sysDesc & 0xFFu);
+                                sensorCount = (int)((sysDesc >> 8) & 0xFFu);
+                                extraCount = (int)((sysDesc >> 16) & 0xFFu);
+                                modeCount = (int)((sysDesc >> 24) & 0xFFu);
+                                int total = fanCount + sensorCount + extraCount + modeCount;
+                                if (total > 0 && total <= 36)
+                                {
+                                    scanLimit = total;
+                                    hasSysDesc = true;
+                                }
+                            }
+
+                            int sensorEnd = fanCount + sensorCount;
+                            int modeStart = fanCount + sensorCount + extraCount;
+                            for (int idx = 0; idx < scanLimit; idx++)
+                            {
+                                uint resId;
+                                uint queryArg = ((uint)(idx & 0xFF) << 8) | 0x03u;
+                                if (!InvokeQueryUint(obj, "Thermal_Information", queryArg, out resId)) continue;
+                                uint lowByte = resId & 0xFFu;
+                                if (lowByte == 0u && (!hasSysDesc || idx < modeStart)) continue;
+
+                                if (lowByte >= 0x90u && lowByte <= 0xBFu)
+                                {
+                                    if (!SupportedModeCodes.Contains(lowByte)) SupportedModeCodes.Add(lowByte);
+                                }
+                                else if (hasSysDesc && idx >= modeStart)
+                                {
+                                    if (!SupportedModeCodes.Contains(lowByte)) SupportedModeCodes.Add(lowByte);
+                                }
+                                else if ((hasSysDesc && idx < fanCount) || (lowByte >= 0x30u && lowByte <= 0x4Fu))
+                                {
+                                    if (!DiscoveredFanIds.Contains(lowByte)) DiscoveredFanIds.Add(lowByte);
+                                }
+                                else if ((hasSysDesc && idx >= fanCount && idx < sensorEnd) || (lowByte >= 0x01u && lowByte <= 0x2Fu))
+                                {
+                                    if (!DiscoveredSensorIds.Contains(lowByte)) DiscoveredSensorIds.Add(lowByte);
+                                }
+                            }
+
+                            if (DiscoveredFanIds.Count >= 1) CpuFanId = DiscoveredFanIds[0];
+                            if (DiscoveredFanIds.Count >= 2) VideoFanId = DiscoveredFanIds[1];
+                            if (DiscoveredSensorIds.Count >= 1 && !DiscoveredSensorIds.Contains(CpuTempSensorId)) CpuTempSensorId = DiscoveredSensorIds[0];
+                            if (DiscoveredSensorIds.Count >= 2 && !DiscoveredSensorIds.Contains(GpuTempSensorId)) GpuTempSensorId = DiscoveredSensorIds[1];
+
+                            uint currMode;
+                            uint queryOp;
+                            SupportsCurrentModeQuery = TryQueryCurrentModeCode(obj, out currMode, out queryOp);
+                            if (SupportsCurrentModeQuery) ActiveModeQueryOp = queryOp;
+
+                            if (thermalMap != null && SupportedModeCodes.Count > 0)
+                            {
+                                thermalMap["quiet"] = PickPreferredMode(new uint[] { 0xA3u, 0xA2u, 0xA5u, 0x96u }, thermalMap["quiet"]);
+                                thermalMap["balanced"] = PickPreferredMode(new uint[] { 0xA0u, 0xA1u, 0x97u }, thermalMap["balanced"]);
+                                thermalMap["performance"] = PickPreferredMode(new uint[] { 0xA4u, 0xA1u, 0x99u, 0x98u }, thermalMap["performance"]);
+                                thermalMap["g_mode"] = PickPreferredMode(new uint[] { 0xABu }, thermalMap["g_mode"]);
+                            }
+                            _capabilitiesProbed = true;
+                            break;
+                        }
+                        finally
+                        {
+                            obj.Dispose();
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static bool IsValidModeCode(uint val)
+        {
+            if (SupportedModeCodes.Count > 0 && SupportedModeCodes.Contains(val)) return true;
+            return val >= 0x90u && val <= 0xBFu;
+        }
+
+        private static bool TryQueryCurrentModeCode(ManagementObject obj, out uint modeCode, out uint queryOp)
+        {
+            uint r0c;
+            if (InvokeQueryUint(obj, "Thermal_Information", 0x0Cu, out r0c) && IsValidModeCode(r0c))
+            {
+                modeCode = r0c;
+                queryOp = 0x0Cu;
+                return true;
+            }
+            uint r0b;
+            if (InvokeQueryUint(obj, "Thermal_Information", 0x0Bu, out r0b) && IsValidModeCode(r0b))
+            {
+                modeCode = r0b;
+                queryOp = 0x0Bu;
+                return true;
+            }
+            modeCode = 0u;
+            queryOp = 0x0Bu;
+            return false;
+        }
+
+        public static int GetCurrentThermalProfile()
+        {
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(BiosWmiNamespace, "SELECT * FROM " + BiosWmiClass))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        try
+                        {
+                            uint res;
+                            uint queryOp;
+                            if (TryQueryCurrentModeCode(obj, out res, out queryOp))
+                            {
+                                ActiveModeQueryOp = queryOp;
+                                return (int)res;
+                            }
+                        }
+                        finally
+                        {
+                            obj.Dispose();
+                        }
+                    }
+                }
+            }
+            catch { }
+            return -1;
         }
 
         public static bool SetGMode(bool enabled)
@@ -1001,7 +2222,15 @@ namespace ThermSwitchG15
                         try
                         {
                             uint res;
-                            return InvokeAllowlistedUint(obj, "SetGMode", enabled ? 1u : 0u, out res);
+                            bool rawOk = InvokeAllowlistedRaw(obj, "SetGMode", enabled ? 1u : 0u, out res);
+                            if (rawOk && res == 0u) return true;
+                            uint verify;
+                            if (InvokeQueryUint(obj, "GetGMode", 0u, out verify))
+                            {
+                                if ((enabled && verify == 1u) || (!enabled && verify == 0u)) return true;
+                            }
+                            if (rawOk && !enabled && res != 0u) LastWriteError = "SetGMode(0) status 0x" + res.ToString("X");
+                            return false;
                         }
                         finally
                         {
@@ -1028,7 +2257,7 @@ namespace ThermSwitchG15
                         try
                         {
                             uint res;
-                            if (InvokeAllowlistedUint(obj, "GetGMode", 0u, out res))
+                            if (InvokeQueryUint(obj, "GetGMode", 0u, out res))
                             {
                                 return (res == 1u) ? 1 : 0;
                             }
@@ -1055,8 +2284,25 @@ namespace ThermSwitchG15
                     {
                         try
                         {
-                            uint res;
-                            return InvokeAllowlistedUint(obj, "Thermal_Control", arg2, out res);
+                            uint status;
+                            bool statusZero = InvokeControlStatusZero(obj, "Thermal_Control", arg2, out status);
+                            if (SupportsCurrentModeQuery)
+                            {
+                                uint r0c;
+                                if (InvokeQueryUint(obj, "Thermal_Information", 0x0Cu, out r0c) && r0c < 0xFFu && r0c == modeCode)
+                                {
+                                    ActiveModeQueryOp = 0x0Cu;
+                                    return true;
+                                }
+                                uint r0b;
+                                if (InvokeQueryUint(obj, "Thermal_Information", 0x0Bu, out r0b) && r0b < 0xFFu && r0b == modeCode)
+                                {
+                                    ActiveModeQueryOp = 0x0Bu;
+                                    return true;
+                                }
+                                if (!statusZero) return false;
+                            }
+                            return statusZero;
                         }
                         finally
                         {
@@ -1074,26 +2320,53 @@ namespace ThermSwitchG15
 
         public static bool ApplyProfile(string preset, uint modeCode, bool leavingGMode)
         {
+            uint appliedCode;
+            return ApplyProfileVerified(preset, GetCandidateCodesForPreset(preset, modeCode), leavingGMode, out appliedCode);
+        }
+
+        public static bool ApplyProfileVerified(string preset, uint[] candidates, bool leavingGMode, out uint appliedCode)
+        {
+            appliedCode = (candidates != null && candidates.Length > 0) ? candidates[0] : 0xA0u;
             LastWriteError = "";
+
+            if (!_capabilitiesProbed) DiscoverCapabilities(null, false);
+
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 if (attempt > 0) Thread.Sleep(60);
                 if (preset == "g_mode")
                 {
-                    // Dell G15 5511 firmware requires BOTH Thermal_Control(0xAB) and SetGMode(1) with EC settle gap
-                    bool tOk = SetThermalProfile(modeCode);
-                    Thread.Sleep(40);
+                    uint gCode = (candidates != null && candidates.Length > 0) ? candidates[0] : 0xABu;
+                    bool tOk = SetThermalProfile(gCode);
+                    Thread.Sleep(45);
                     bool gOk = SetGMode(true);
-                    if (gOk || tOk) return true;
+                    if (gOk || tOk)
+                    {
+                        appliedCode = gCode;
+                        return true;
+                    }
                 }
                 else
                 {
                     if (leavingGMode || GetGMode() == 1)
                     {
                         SetGMode(false);
-                        Thread.Sleep(40);
+                        Thread.Sleep(45);
                     }
-                    if (SetThermalProfile(modeCode)) return true;
+
+                    if (candidates != null)
+                    {
+                        for (int i = 0; i < candidates.Length; i++)
+                        {
+                            uint candidate = candidates[i];
+                            if (SetThermalProfile(candidate))
+                            {
+                                appliedCode = candidate;
+                                LastWriteError = "";
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
             return false;
@@ -1108,10 +2381,17 @@ namespace ThermSwitchG15
                 {
                     foreach (ManagementObject obj in searcher.Get())
                     {
-                        data.CpuTempC = QueryThermalInfo(obj, 0x01u, 0x04u);
-                        data.GpuTempC = QueryThermalInfo(obj, 0x06u, 0x04u);
-                        data.CpuFanRpm = QueryThermalInfo(obj, 0x32u, 0x05u);
-                        data.VideoFanRpm = QueryThermalInfo(obj, 0x33u, 0x05u);
+                        try
+                        {
+                            data.CpuTempC = QueryThermalInfo(obj, CpuTempSensorId, 0x04u);
+                            data.GpuTempC = QueryThermalInfo(obj, GpuTempSensorId, 0x04u);
+                            data.CpuFanRpm = QueryThermalInfo(obj, CpuFanId, 0x05u);
+                            data.VideoFanRpm = QueryThermalInfo(obj, VideoFanId, 0x05u);
+                        }
+                        finally
+                        {
+                            obj.Dispose();
+                        }
                         break;
                     }
                 }
@@ -1120,10 +2400,21 @@ namespace ThermSwitchG15
             return data;
         }
 
+        private static string FormatHexList(List<uint> items, string fallback)
+        {
+            if (items == null || items.Count == 0) return fallback;
+            var hexParts = new string[items.Count];
+            for (int i = 0; i < items.Count; i++) hexParts[i] = "0x" + items[i].ToString("X2");
+            return string.Join(",", hexParts);
+        }
+
         public static string RunHealthCheck(uint balancedCode, bool installPathVerified, bool configRecovered)
         {
+            DiscoverCapabilities(null, true);
             bool wmiFound = false;
             int gModeState = -1;
+            int currentMode = -1;
+            uint activeQueryOp = ActiveModeQueryOp;
             var sensors = new ThermalSensors();
             try
             {
@@ -1132,12 +2423,26 @@ namespace ThermSwitchG15
                     foreach (ManagementObject obj in searcher.Get())
                     {
                         wmiFound = true;
-                        uint gRes;
-                        if (InvokeAllowlistedUint(obj, "GetGMode", 0u, out gRes)) gModeState = (gRes == 1u) ? 1 : 0;
-                        sensors.CpuTempC = QueryThermalInfo(obj, 0x01u, 0x04u);
-                        sensors.GpuTempC = QueryThermalInfo(obj, 0x06u, 0x04u);
-                        sensors.CpuFanRpm = QueryThermalInfo(obj, 0x32u, 0x05u);
-                        sensors.VideoFanRpm = QueryThermalInfo(obj, 0x33u, 0x05u);
+                        try
+                        {
+                            uint gRes;
+                            if (InvokeQueryUint(obj, "GetGMode", 0u, out gRes)) gModeState = (gRes == 1u) ? 1 : 0;
+                            uint cRes;
+                            uint qOp;
+                            if (TryQueryCurrentModeCode(obj, out cRes, out qOp))
+                            {
+                                currentMode = (int)cRes;
+                                activeQueryOp = qOp;
+                            }
+                            sensors.CpuTempC = QueryThermalInfo(obj, CpuTempSensorId, 0x04u);
+                            sensors.GpuTempC = QueryThermalInfo(obj, GpuTempSensorId, 0x04u);
+                            sensors.CpuFanRpm = QueryThermalInfo(obj, CpuFanId, 0x05u);
+                            sensors.VideoFanRpm = QueryThermalInfo(obj, VideoFanId, 0x05u);
+                        }
+                        finally
+                        {
+                            obj.Dispose();
+                        }
                         break;
                     }
                 }
@@ -1146,24 +2451,30 @@ namespace ThermSwitchG15
 
             string tableName = (balancedCode == 0xA0u) ? "USTT (0xA0-0xAB)" : "Legacy (0x96-0xAB)";
             string gText = gModeState == 1 ? "ON" : (gModeState == 0 ? "OFF" : "Thermal_Control only");
+            string activeHexText = currentMode >= 0 ? ("0x" + currentMode.ToString("X2") + " (0x" + activeQueryOp.ToString("X2") + ")") : "n/a";
+            string supportedText = FormatHexList(SupportedModeCodes, "default");
+            string fansText = FormatHexList(DiscoveredFanIds, "0x" + CpuFanId.ToString("X2") + ",0x" + VideoFanId.ToString("X2"));
+            string sensorsText = FormatHexList(DiscoveredSensorIds, "0x" + CpuTempSensorId.ToString("X2") + ",0x" + GpuTempSensorId.ToString("X2"));
+            string adminText = SecuritySelfCheck.IsAdministrator() ? "Admin: OK" : "Admin: Missing";
             string pathText = installPathVerified ? "Path: OK" : "Path: Non-ProgramFiles";
-            string cfgText = configRecovered ? "Config: Restored from .bak" : "Config: SHA-256 OK";
+            string cfgText = configRecovered ? "Config: Restored .bak" : "Config: SHA-256 OK";
 
             if (!wmiFound)
             {
-                return "WMI Missing: Run as Administrator on Dell G15 5511 (" + pathText + " | " + cfgText + ")";
+                return "WMI Missing: Run as Administrator on Dell G15 5511 (" + adminText + " | " + pathText + " | " + cfgText + ")";
             }
-            return "BIOS OK | " + tableName + " | G-Mode: " + gText +
+            return "BIOS OK | " + tableName + " | Active: " + activeHexText + " | Modes: " + supportedText +
+                   " | Fans: " + fansText + " | Sensors: " + sensorsText + " | G-Mode: " + gText +
                    " | CPU " + sensors.CpuTempC + "C/" + sensors.CpuFanRpm + "RPM" +
                    " | GPU " + sensors.GpuTempC + "C/" + sensors.VideoFanRpm + "RPM | " +
-                   pathText + " | " + cfgText;
+                   adminText + " | " + pathText + " | " + cfgText;
         }
 
         private static int QueryThermalInfo(ManagementObject obj, uint entityId, uint opCode)
         {
             uint arg2 = ((entityId & 0xFFu) << 8) | (opCode & 0xFFu);
             uint res;
-            if (InvokeAllowlistedUint(obj, "Thermal_Information", arg2, out res))
+            if (InvokeQueryUint(obj, "Thermal_Information", arg2, out res))
             {
                 int val = (int)res;
                 return val >= 0 && val < 65000 ? val : 0;
@@ -1459,6 +2770,11 @@ namespace ThermSwitchG15
             if (Visible && !_isTucked && !_isPinned) ResetAutoTuckTimer();
         }
 
+        public void TouchInteraction()
+        {
+            if (Visible && !_isTucked && !_isPinned) ResetAutoTuckTimer();
+        }
+
         private void UpdateHeaderState()
         {
             _pinButton.Text = _isPinned ? "Pinned" : "Pin";
@@ -1693,34 +3009,34 @@ namespace ThermSwitchG15
         private readonly BufferedListView _overviewRulesList;
 
         // App Rules controls (with Exact Path + Publisher Anti-Spoofing)
-        private readonly ComboBox _appsPickerCombo;
+        private readonly DarkComboBox _appsPickerCombo;
         private readonly List<AppRuleConfig> _pickerSnapshot = new List<AppRuleConfig>();
         private readonly TextBox _ruleNameBox;
         private readonly TextBox _ruleExeBox;
         private readonly TextBox _ruleFolderBox;
         private readonly CheckBox _ruleExactPathCheck;
         private readonly TextBox _rulePublisherBox;
-        private readonly ComboBox _ruleLaunchCombo;
-        private readonly ComboBox _ruleExitCombo;
+        private readonly DarkComboBox _ruleLaunchCombo;
+        private readonly DarkComboBox _ruleExitCombo;
         private readonly Label _ruleErrorLabel;
         private readonly BufferedListView _rulesList;
 
         // Settings controls (Live Overlay + Live G-Mode Picker + Key Detector + BIOS Health Check)
         private readonly TextBox _overlayHotkeyBox;
         private readonly Button _recordHotkeyBtn;
-        private readonly ComboBox _cmbOverlayPreset;
+        private readonly DarkComboBox _cmbOverlayPreset;
         private readonly CheckBox _chkEnableGModeKey;
         private readonly TextBox _gModeHotkeyBox;
         private readonly Button _recordGModeBtn;
-        private readonly ComboBox _cmbGModePreset;
+        private readonly DarkComboBox _cmbGModePreset;
         private readonly Label _gModeDetectorLabel;
         private readonly Label _hotkeyStatusLabel;
         private readonly CheckBox _chkAutoRevert;
-        private readonly ComboBox _cmbIdlePreset;
-        private readonly NumericUpDown _numLaunchGrace;
-        private readonly NumericUpDown _numExitCooldown;
+        private readonly DarkComboBox _cmbIdlePreset;
+        private readonly DarkStepper _numLaunchGrace;
+        private readonly DarkStepper _numExitCooldown;
         private readonly CheckBox _chkInstantAc;
-        private readonly ComboBox _cmbBatteryFallback;
+        private readonly DarkComboBox _cmbBatteryFallback;
         private readonly CheckBox _chkResyncWake;
         private readonly CheckBox _chkSyncWinPower;
         private readonly CheckBox _chkFailSafe;
@@ -1728,8 +3044,8 @@ namespace ThermSwitchG15
         private readonly CheckBox _chkConfigBackup;
         private readonly CheckBox _chkVerifyInstallPath;
         private readonly Label _healthCheckResultLabel;
-        private readonly ComboBox _cmbOverlayCorner;
-        private readonly NumericUpDown _numOverlayTuck;
+        private readonly DarkComboBox _cmbOverlayCorner;
+        private readonly DarkStepper _numOverlayTuck;
         private readonly CheckBox _chkOsdToast;
         private readonly Label _settingsSavedLabel;
         private readonly Icon _windowIcon;
@@ -2087,7 +3403,7 @@ namespace ThermSwitchG15
             pickerRow.Controls.Add(CreateInlineLabel("Quick Pick:"), 0, 0);
 
             _appsPickerCombo = CreateDockedCombo();
-            _appsPickerCombo.Margin = new Padding(8, 4, 8, 2);
+            _appsPickerCombo.Margin = new Padding(8, 3, 8, 3);
             _appsPickerCombo.SelectedIndexChanged += (s, e) =>
             {
                 int idx = _appsPickerCombo.SelectedIndex - 1;
@@ -2104,13 +3420,13 @@ namespace ThermSwitchG15
             };
             pickerRow.Controls.Add(_appsPickerCombo, 1, 0);
 
-            var refreshAppsBtn = CreateFlowButton("Refresh List", 98, 28, false);
-            refreshAppsBtn.Margin = new Padding(0, 2, 8, 2);
+            var refreshAppsBtn = CreateFlowButton("Refresh List", 98, 30, false);
+            refreshAppsBtn.Margin = new Padding(0, 3, 8, 3);
             refreshAppsBtn.Click += (s, e) => RefreshAvailableAppsDropdown();
             pickerRow.Controls.Add(refreshAppsBtn, 2, 0);
 
-            var browseExeBtn = CreateFlowButton("Browse .exe...", 116, 28, true);
-            browseExeBtn.Margin = new Padding(0, 2, 0, 2);
+            var browseExeBtn = CreateFlowButton("Browse .exe...", 116, 30, true);
+            browseExeBtn.Margin = new Padding(0, 3, 0, 3);
             browseExeBtn.Click += (s, e) => BrowseForExecutable();
             pickerRow.Controls.Add(browseExeBtn, 3, 0);
             addLayout.Controls.Add(pickerRow, 0, 1);
@@ -2157,8 +3473,9 @@ namespace ThermSwitchG15
             _ruleExitCombo.SelectedIndex = 0;
             fieldsRow.Controls.Add(_ruleExitCombo, 3, 1);
 
-            var addRuleBtn = CreateFillButton("Add Rule", true);
-            addRuleBtn.Margin = new Padding(0, 1, 0, 2);
+            var addRuleBtn = CreateFlowButton("Add Rule", 100, 30, true);
+            addRuleBtn.Dock = DockStyle.Top;
+            addRuleBtn.Margin = new Padding(0, 2, 0, 2);
             addRuleBtn.Click += (s, e) => SubmitNewRule();
             fieldsRow.Controls.Add(addRuleBtn, 4, 1);
             addLayout.Controls.Add(fieldsRow, 0, 2);
@@ -2286,11 +3603,14 @@ namespace ThermSwitchG15
                 Dock = DockStyle.Top,
                 AutoSize = true,
                 ColumnCount = 2,
-                RowCount = 4,
+                RowCount = 3,
                 BackColor = Win11Theme.BgCard
             };
             hkGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
             hkGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            hkGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            hkGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            hkGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             var hkTitle = CreateDockedTitle("Live Hotkey Pickers & Hardware Key Detector (Applies Immediately)");
             hkGrid.Controls.Add(hkTitle, 0, 0);
             hkGrid.SetColumnSpan(hkTitle, 2);
@@ -2298,8 +3618,9 @@ namespace ThermSwitchG15
             // Left column: Overlay Hotkey live recorder + preset dropdown
             var overlayHkPanel = new BufferedTableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 3,
                 RowCount = 2,
                 Margin = new Padding(0, 8, 14, 4),
@@ -2308,25 +3629,27 @@ namespace ThermSwitchG15
             overlayHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             overlayHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104f));
             overlayHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 114f));
+            overlayHkPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 22f));
+            overlayHkPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 36f));
 
             var ovCap = CreateSmallCaption("In-Game Overlay Hotkey:");
             overlayHkPanel.Controls.Add(ovCap, 0, 0);
             overlayHkPanel.SetColumnSpan(ovCap, 3);
 
             _overlayHotkeyBox = CreateDockedTextBox();
+            _overlayHotkeyBox.Dock = DockStyle.Top;
             _overlayHotkeyBox.ReadOnly = true;
             _overlayHotkeyBox.Font = new Font("Consolas", 9.5f, FontStyle.Bold);
-            _overlayHotkeyBox.Margin = new Padding(0, 3, 6, 2);
+            _overlayHotkeyBox.Margin = new Padding(0, 4, 6, 2);
             overlayHkPanel.Controls.Add(_overlayHotkeyBox, 0, 1);
 
-            _recordHotkeyBtn = CreateFlowButton("Record Key", 96, 28, true);
-            _recordHotkeyBtn.Margin = new Padding(0, 1, 6, 2);
+            _recordHotkeyBtn = CreateFlowButton("Record Key", 96, 30, true);
+            _recordHotkeyBtn.Margin = new Padding(0, 2, 6, 2);
             _recordHotkeyBtn.Click += (s, e) => ToggleOverlayHotkeyRecording();
             overlayHkPanel.Controls.Add(_recordHotkeyBtn, 1, 1);
 
             _cmbOverlayPreset = CreateDockedCombo();
-            _cmbOverlayPreset.Width = 104;
-            _cmbOverlayPreset.Margin = new Padding(0, 3, 0, 2);
+            _cmbOverlayPreset.Margin = new Padding(0, 2, 0, 2);
             _cmbOverlayPreset.Items.AddRange(new object[] { "Presets...", "Alt+G", "Ctrl+Shift+G", "Alt+F10", "Alt+O" });
             _cmbOverlayPreset.SelectedIndex = 0;
             _cmbOverlayPreset.SelectedIndexChanged += (s, e) =>
@@ -2343,8 +3666,9 @@ namespace ThermSwitchG15
             // Right column: Live G-Mode Hotkey Picker + Hardware Key Detector
             var gModeHkPanel = new BufferedTableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 3,
                 RowCount = 3,
                 Margin = new Padding(14, 8, 0, 4),
@@ -2353,25 +3677,28 @@ namespace ThermSwitchG15
             gModeHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             gModeHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104f));
             gModeHkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 114f));
+            gModeHkPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 22f));
+            gModeHkPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 36f));
+            gModeHkPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             _chkEnableGModeKey = CreateDockedCheck("Enable G-Mode Trigger (SetGMode + F17/ACPI)");
             gModeHkPanel.Controls.Add(_chkEnableGModeKey, 0, 0);
             gModeHkPanel.SetColumnSpan(_chkEnableGModeKey, 3);
 
             _gModeHotkeyBox = CreateDockedTextBox();
+            _gModeHotkeyBox.Dock = DockStyle.Top;
             _gModeHotkeyBox.ReadOnly = true;
             _gModeHotkeyBox.Font = new Font("Consolas", 9.5f, FontStyle.Bold);
-            _gModeHotkeyBox.Margin = new Padding(0, 3, 6, 2);
+            _gModeHotkeyBox.Margin = new Padding(0, 4, 6, 2);
             gModeHkPanel.Controls.Add(_gModeHotkeyBox, 0, 1);
 
-            _recordGModeBtn = CreateFlowButton("Record G-Key", 96, 28, true);
-            _recordGModeBtn.Margin = new Padding(0, 1, 6, 2);
+            _recordGModeBtn = CreateFlowButton("Record G-Key", 96, 30, true);
+            _recordGModeBtn.Margin = new Padding(0, 2, 6, 2);
             _recordGModeBtn.Click += (s, e) => ToggleGModeHotkeyRecording();
             gModeHkPanel.Controls.Add(_recordGModeBtn, 1, 1);
 
             _cmbGModePreset = CreateDockedCombo();
-            _cmbGModePreset.Width = 104;
-            _cmbGModePreset.Margin = new Padding(0, 3, 0, 2);
+            _cmbGModePreset.Margin = new Padding(0, 2, 0, 2);
             _cmbGModePreset.Items.AddRange(new object[] { "Presets...", "F9", "Alt+F9", "Ctrl+F9", "Dell-GKey" });
             _cmbGModePreset.SelectedIndex = 0;
             _cmbGModePreset.SelectedIndexChanged += (s, e) =>
@@ -2390,6 +3717,7 @@ namespace ThermSwitchG15
                 Font = new Font("Consolas", 8f, FontStyle.Regular),
                 ForeColor = Win11Theme.AccentAmber,
                 AutoSize = true,
+                UseMnemonic = false,
                 Margin = new Padding(0, 4, 0, 0)
             };
             gModeHkPanel.Controls.Add(_gModeDetectorLabel, 0, 2);
@@ -2402,6 +3730,7 @@ namespace ThermSwitchG15
                 Font = new Font("Consolas", 8.25f, FontStyle.Regular),
                 ForeColor = Win11Theme.AccentBlueSoft,
                 AutoSize = true,
+                UseMnemonic = false,
                 Margin = new Padding(0, 6, 0, 2)
             };
             hkGrid.Controls.Add(_hotkeyStatusLabel, 0, 2);
@@ -2497,7 +3826,7 @@ namespace ThermSwitchG15
 
             var healthRow = new BufferedTableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
                 AutoSize = true,
                 ColumnCount = 2,
                 RowCount = 1,
@@ -2506,9 +3835,11 @@ namespace ThermSwitchG15
             };
             healthRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             healthRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            healthRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             var healthBtn = CreateFlowButton("Run BIOS / G-Mode Health Check", 216, 30, false);
             healthBtn.Margin = new Padding(0, 0, 12, 0);
+            healthBtn.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             healthBtn.Click += (s, e) =>
             {
                 string summary = _app.RunBiosHealthCheckFromUi();
@@ -2522,8 +3853,17 @@ namespace ThermSwitchG15
                 Text = "Read-only check: verifies Dell WMI SetGMode/GetGMode, fan RPM, active table & install integrity.",
                 Font = new Font("Consolas", 8f, FontStyle.Regular),
                 ForeColor = Win11Theme.TextSecondary,
-                Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleLeft
+                AutoSize = true,
+                MaximumSize = new Size(620, 0),
+                Padding = new Padding(0, 5, 0, 2),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left,
+                UseMnemonic = false,
+                TextAlign = ContentAlignment.TopLeft
+            };
+            healthRow.SizeChanged += (s, e) =>
+            {
+                int avail = healthRow.ClientSize.Width - healthBtn.Width - 20;
+                if (avail > 200) _healthCheckResultLabel.MaximumSize = new Size(avail, 0);
             };
             healthRow.Controls.Add(_healthCheckResultLabel, 1, 0);
             powerGrid.Controls.Add(healthRow, 0, 5);
@@ -2987,6 +4327,7 @@ namespace ThermSwitchG15
                 ForeColor = Win11Theme.TextPrimary,
                 Dock = DockStyle.Fill,
                 AutoSize = true,
+                UseMnemonic = false,
                 TextAlign = ContentAlignment.MiddleLeft
             };
         }
@@ -2999,6 +4340,7 @@ namespace ThermSwitchG15
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
                 ForeColor = Win11Theme.TextSecondary,
                 AutoSize = true,
+                UseMnemonic = false,
                 Anchor = AnchorStyles.Left,
                 Margin = new Padding(0, 6, 4, 2)
             };
@@ -3013,6 +4355,7 @@ namespace ThermSwitchG15
                 ForeColor = Win11Theme.TextSecondary,
                 Dock = DockStyle.Fill,
                 AutoSize = true,
+                UseMnemonic = false,
                 TextAlign = ContentAlignment.BottomLeft,
                 Margin = new Padding(0, 0, 0, 2)
             };
@@ -3020,18 +4363,21 @@ namespace ThermSwitchG15
 
         private Control WrapLabeledField(string caption, Control input)
         {
-            var panel = new TableLayoutPanel
+            var panel = new BufferedTableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 1,
                 RowCount = 2,
                 Margin = new Padding(0, 4, 12, 4),
                 BackColor = Win11Theme.BgCard
             };
             panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 20f));
+            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 36f));
             panel.Controls.Add(CreateSmallCaption(caption), 0, 0);
-            input.Margin = new Padding(0, 4, 0, 2);
+            input.Margin = new Padding(0, 2, 0, 2);
             panel.Controls.Add(input, 0, 1);
             return panel;
         }
@@ -3046,6 +4392,7 @@ namespace ThermSwitchG15
                 Size = new Size(w, h),
                 BackColor = primary ? Win11Theme.AccentBlue : Win11Theme.BgButton,
                 ForeColor = primary ? Color.White : Win11Theme.TextPrimary,
+                UseMnemonic = false,
                 Cursor = Cursors.Hand,
                 TabStop = false
             };
@@ -3074,19 +4421,13 @@ namespace ThermSwitchG15
             };
         }
 
-        private ComboBox CreateDockedCombo()
+        private DarkComboBox CreateDockedCombo()
         {
-            var cb = new ComboBox
+            return new DarkComboBox
             {
-                Dock = DockStyle.Fill,
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Win11Theme.BgInput,
-                ForeColor = Win11Theme.TextPrimary,
-                Font = new Font("Segoe UI", 9f, FontStyle.Regular)
+                Dock = DockStyle.Top,
+                Height = 30
             };
-            Win11Theme.ApplyDarkControlTheme(cb);
-            return cb;
         }
 
         private CheckBox CreateDockedCheck(string text)
@@ -3095,6 +4436,7 @@ namespace ThermSwitchG15
             {
                 Text = text,
                 AutoSize = true,
+                UseMnemonic = false,
                 Dock = DockStyle.Fill,
                 ForeColor = Win11Theme.TextPrimary,
                 BackColor = Win11Theme.BgCard,
@@ -3102,17 +4444,13 @@ namespace ThermSwitchG15
             };
         }
 
-        private NumericUpDown CreateDockedNumber(int min, int max)
+        private DarkStepper CreateDockedNumber(int min, int max)
         {
-            return new NumericUpDown
+            return new DarkStepper
             {
-                Width = 84,
                 Minimum = min,
                 Maximum = max,
-                BackColor = Win11Theme.BgInput,
-                ForeColor = Win11Theme.TextPrimary,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Consolas", 9.5f, FontStyle.Regular)
+                Suffix = "s"
             };
         }
 
@@ -3292,17 +4630,31 @@ namespace ThermSwitchG15
             }
 
             string securitySuffix = _app.GetSecurityStatusBadge();
-            if (paused)
+            string biosErr = _app.GetLastBiosError();
+            if (!SecuritySelfCheck.IsAdministrator())
             {
+                _statusLine.ForeColor = Win11Theme.AccentAmber;
+                _statusLine.Text = "Run ThermSwitch as Administrator to read Dell BIOS temperatures & switch profiles. " + securitySuffix;
+            }
+            else if (!string.IsNullOrEmpty(biosErr))
+            {
+                _statusLine.ForeColor = Win11Theme.AccentAmber;
+                _statusLine.Text = "BIOS Switch Notice: " + biosErr + " (Run Health Check in Settings to inspect supported hex codes).";
+            }
+            else if (paused)
+            {
+                _statusLine.ForeColor = Win11Theme.TextSecondary;
                 _statusLine.Text = "Auto-switching paused. Holding " + activeLabel + " until resumed. " + securitySuffix;
             }
             else if (matchedRule != null)
             {
+                _statusLine.ForeColor = Win11Theme.TextSecondary;
                 _statusLine.Text = "Matched running app: " + matchedRule.DisplayName + " (" + matchedRule.Executable + ") -> " + activeLabel + ". " + securitySuffix;
             }
             else
             {
-                _statusLine.Text = "No watched apps running. BIOS Fail-Safe active (95\\u00B0C CPU / 85\\u00B0C GPU). " + securitySuffix;
+                _statusLine.ForeColor = Win11Theme.TextSecondary;
+                _statusLine.Text = "BIOS Auto Fan Curve Active \\u00B7 Fail-Safe guard (95\\u00B0C CPU / 85\\u00B0C GPU). " + securitySuffix;
             }
         }
 
@@ -3409,9 +4761,11 @@ namespace ThermSwitchG15
         private bool _overlayKeyHeld;
         private bool _gModeKeyHeld;
         private bool _gModeF17KeyHeld;
+        private readonly bool[] _quickKeyHeld = new bool[4];
         private bool _recordingPaused;
         private long _lastOverlayTick;
         private long _lastGModeTick;
+        private readonly long[] _lastQuickTick = new long[4];
 
         public GlobalHotkeyManager(
             string overlayHotkey,
@@ -3444,6 +4798,7 @@ namespace ThermSwitchG15
             _overlayKeyHeld = false;
             _gModeKeyHeld = false;
             _gModeF17KeyHeld = false;
+            for (int i = 0; i < 4; i++) _quickKeyHeld[i] = false;
         }
 
         public void Rebind(string overlayHotkey, bool enableGMode, string gModeBinding)
@@ -3549,6 +4904,8 @@ namespace ThermSwitchG15
                         if (vk == _overlaySpec.Vk) _overlayKeyHeld = false;
                         if (vk == _gModeSpec.Vk) _gModeKeyHeld = false;
                         if (vk == VK_F17) _gModeF17KeyHeld = false;
+                        if (vk >= 0x31u && vk <= 0x34u) _quickKeyHeld[vk - 0x31u] = false;
+                        else if (vk >= 0x61u && vk <= 0x64u) _quickKeyHeld[vk - 0x61u] = false;
                     }
                     else
                     {
@@ -3577,6 +4934,15 @@ namespace ThermSwitchG15
                                 FireGModeDebounced();
                             }
                         }
+                        else if (mods == HotkeyCodec.MOD_ALT && ((vk >= 0x31u && vk <= 0x34u) || (vk >= 0x61u && vk <= 0x64u)))
+                        {
+                            int qIdx = (int)((vk >= 0x61u) ? (vk - 0x61u) : (vk - 0x31u));
+                            if (!_quickKeyHeld[qIdx])
+                            {
+                                _quickKeyHeld[qIdx] = true;
+                                FireQuickPresetDebounced(qIdx);
+                            }
+                        }
                     }
                 }
             }
@@ -3599,6 +4965,15 @@ namespace ThermSwitchG15
             _dispatchUi(_onGModeHotkey);
         }
 
+        private void FireQuickPresetDebounced(int index)
+        {
+            if (index < 0 || index >= 4) return;
+            long now = Environment.TickCount & Int32.MaxValue;
+            if (Math.Abs(now - _lastQuickTick[index]) < 260) return;
+            _lastQuickTick[index] = now;
+            _dispatchUi(() => _onQuickPresetIndex(index));
+        }
+
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WM_HOTKEY && !_recordingPaused)
@@ -3608,8 +4983,7 @@ namespace ThermSwitchG15
                 else if (id == GMODE_HOTKEY_ID || id == GMODE_F17_HOTKEY_ID) FireGModeDebounced();
                 else if (id >= QUICK_PRESET_BASE_ID && id < QUICK_PRESET_BASE_ID + 4)
                 {
-                    int idx = id - QUICK_PRESET_BASE_ID;
-                    _dispatchUi(() => _onQuickPresetIndex(idx));
+                    FireQuickPresetDebounced(id - QUICK_PRESET_BASE_ID);
                 }
             }
             base.WndProc(ref m);
@@ -3723,6 +5097,9 @@ ${ruleEntries}
         private readonly EventWaitHandle _showMainEvent;
         private readonly ToolStripMenuItem _pauseMenuItem;
         private readonly ToolStripMenuItem _overlayMenuItem;
+        private readonly ToolStripMenuItem _quietMenuItem;
+        private readonly ToolStripMenuItem _balancedMenuItem;
+        private readonly ToolStripMenuItem _perfMenuItem;
         private readonly ToolStripMenuItem _gModeMenuItem;
         private MainDashboardForm _mainWindow;
         private Icon _currentTrayIcon;
@@ -3737,6 +5114,7 @@ ${ruleEntries}
         private AppRuleConfig _lastMatchedRule = null;
         private ThermalSensors _lastSensors;
         private long _lastGModeToggleTick = 0;
+        private string _lastBiosError = "";
         private bool _launchGracePending = false;
         private bool _paused = false;
         private bool _isShuttingDown = false;
@@ -3774,9 +5152,10 @@ ${ruleEntries}
                 ToggleHardwareGModeKey,
                 index =>
                 {
-                    if (_overlay.Visible && !_overlay.IsTucked && index >= 0 && index < QuickPresetOrder.Length)
+                    if (index >= 0 && index < QuickPresetOrder.Length)
                     {
-                        SelectPresetFromUi(QuickPresetOrder[index]);
+                        if (_overlay.Visible && !_overlay.IsTucked) _overlay.TouchInteraction();
+                        SelectPresetFromUi(QuickPresetOrder[index], true);
                     }
                 },
                 PostUiAsync,
@@ -3787,38 +5166,72 @@ ${ruleEntries}
                 StartDellAcpiGKeyWatcher();
             }
 
-            // Dark-themed Windows 11 tray menu
-            var menu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), ShowImageMargin = false };
-            var openItem = new ToolStripMenuItem("Open ThermSwitch") { Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
+            // Modern Windows 11 dark-themed tray menu with rounded corners & generous spacing
+            var menu = new ContextMenuStrip
+            {
+                Renderer = new DarkMenuRenderer(),
+                ShowImageMargin = false,
+                Font = new Font("Segoe UI", 9.25f, FontStyle.Regular),
+                Padding = new Padding(4, 6, 4, 6),
+                BackColor = Win11Theme.BgCard,
+                ForeColor = Win11Theme.TextPrimary
+            };
+            menu.HandleCreated += (s, e) => Win11Theme.ApplyRoundedCorners(menu.Handle, false);
+            menu.Opening += (s, e) => { Win11Theme.ApplyRoundedCorners(menu.Handle, false); UpdateTrayMenuChecks(); };
+
+            var itemPad = new Padding(12, 4, 14, 4);
+            var openItem = new ToolStripMenuItem("Open ThermSwitch") { Font = new Font("Segoe UI", 9.25f, FontStyle.Bold), Padding = itemPad };
             openItem.Click += (s, e) => ShowMainWindow();
             menu.Items.Add(openItem);
             menu.Items.Add(new ToolStripSeparator());
 
-            _pauseMenuItem = new ToolStripMenuItem("Pause Auto-Switch");
+            _pauseMenuItem = new ToolStripMenuItem("Pause Auto-Switch") { Padding = itemPad };
             _pauseMenuItem.Click += (s, e) => TogglePauseFromUi();
 
-            _overlayMenuItem = new ToolStripMenuItem("Toggle Overlay (" + _overlayHotkey + ")");
+            _overlayMenuItem = new ToolStripMenuItem("Toggle Overlay (" + _overlayHotkey + ")") { Padding = itemPad };
             _overlayMenuItem.Click += (s, e) => ToggleOverlay();
             menu.Items.Add(_overlayMenuItem);
 
-            menu.Items.Add("Pin / Unpin Overlay", null, (s, e) => { if (!_overlay.Visible) _overlay.ShowExpanded(); _overlay.TogglePin(); });
+            var pinItem = new ToolStripMenuItem("Pin / Unpin Overlay") { Padding = itemPad };
+            pinItem.Click += (s, e) => { if (!_overlay.Visible) _overlay.ShowExpanded(); _overlay.TogglePin(); };
+            menu.Items.Add(pinItem);
+
             if (TrayQuickAddRunningApps)
             {
-                var quickAddMenu = new ToolStripMenuItem("Add Running App");
+                var quickAddMenu = new ToolStripMenuItem("Add Running App") { Padding = itemPad };
+                quickAddMenu.DropDown.Renderer = menu.Renderer;
+                quickAddMenu.DropDown.BackColor = Win11Theme.BgCard;
+                quickAddMenu.DropDown.ForeColor = Win11Theme.TextPrimary;
+                quickAddMenu.DropDown.HandleCreated += (s, e) => Win11Theme.ApplyRoundedCorners(quickAddMenu.DropDown.Handle, false);
                 quickAddMenu.DropDownOpening += (s, e) => PopulateRunningAppsMenu(quickAddMenu);
                 menu.Items.Add(quickAddMenu);
             }
-            menu.Items.Add("Reload apps.json", null, (s, e) => ReloadExternalConfig());
+            var reloadItem = new ToolStripMenuItem("Reload apps.json") { Padding = itemPad };
+            reloadItem.Click += (s, e) => ReloadExternalConfig();
+            menu.Items.Add(reloadItem);
             menu.Items.Add(_pauseMenuItem);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Quiet", null, (s, e) => SelectPresetFromUi("quiet"));
-            menu.Items.Add("Balanced", null, (s, e) => SelectPresetFromUi("balanced"));
-            menu.Items.Add("Performance", null, (s, e) => SelectPresetFromUi("performance"));
-            _gModeMenuItem = new ToolStripMenuItem("G-Mode (" + FormatGModeLabel() + ")");
+
+            _quietMenuItem = new ToolStripMenuItem("Quiet  (Alt+1)") { Padding = itemPad };
+            _quietMenuItem.Click += (s, e) => SelectPresetFromUi("quiet");
+            menu.Items.Add(_quietMenuItem);
+
+            _balancedMenuItem = new ToolStripMenuItem("Balanced  (Alt+2)") { Padding = itemPad };
+            _balancedMenuItem.Click += (s, e) => SelectPresetFromUi("balanced");
+            menu.Items.Add(_balancedMenuItem);
+
+            _perfMenuItem = new ToolStripMenuItem("Performance  (Alt+3)") { Padding = itemPad };
+            _perfMenuItem.Click += (s, e) => SelectPresetFromUi("performance");
+            menu.Items.Add(_perfMenuItem);
+
+            _gModeMenuItem = new ToolStripMenuItem("G-Mode (" + FormatGModeLabel() + ")") { Padding = itemPad };
             _gModeMenuItem.Click += (s, e) => ToggleHardwareGModeKey();
             menu.Items.Add(_gModeMenuItem);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Exit", null, (s, e) => Shutdown());
+
+            var exitItem = new ToolStripMenuItem("Exit") { Padding = itemPad };
+            exitItem.Click += (s, e) => Shutdown();
+            menu.Items.Add(exitItem);
 
             _currentTrayIcon = Win11Theme.CreateBrandIcon(32, Win11Theme.GetPresetAccent(_activePreset));
             _trayIcon = new NotifyIcon
@@ -3889,6 +5302,10 @@ ${ruleEntries}
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
 ${watcherSetup}
+            if (SecuritySelfCheck.IsAdministrator())
+            {
+                ApplyPreset(_activePreset, true, false);
+            }
             EvaluateProcesses();
             RefreshSensors();
             if (!startInTray)
@@ -3929,9 +5346,15 @@ ${watcherSetup}
 
         public string GetSecurityStatusBadge()
         {
+            if (!SecuritySelfCheck.IsAdministrator()) return "[Not Admin - Temps Disabled]";
             if (_configRecoveredFromBackup) return "[Config Restored .bak]";
             if (_verifyInstallPathOnStartup && !_installPathVerified) return "[Outside Program Files]";
-            return "[Path OK | SHA-256 OK]";
+            return "[Admin OK | Path OK | SHA-256 OK]";
+        }
+
+        public string GetLastBiosError()
+        {
+            return _lastBiosError;
         }
 
         public void SetHotkeyRecordingPaused(bool paused)
@@ -3966,6 +5389,11 @@ ${watcherSetup}
 
         public void SelectPresetFromUi(string preset)
         {
+            SelectPresetFromUi(preset, false);
+        }
+
+        public void SelectPresetFromUi(string preset, bool showOsdIfHidden)
+        {
             CancelLaunchGrace();
             _cooldownTimer.Stop();
             _presetBeforeBatteryUnplug = null;
@@ -3974,7 +5402,7 @@ ${watcherSetup}
                 _presetBeforeGModeKey = _activePreset;
             }
             _manualGModeHold = (preset == "g_mode");
-            ApplyPreset(preset, true, false);
+            ApplyPreset(preset, true, showOsdIfHidden);
             RefreshSensors();
         }
 
@@ -4277,13 +5705,17 @@ ${watcherSetup}
         private void RunStartupBiosSelfCheck()
         {
             if (!_autoDetectBiosTable) return;
-            bool ok = DellBiosAcpi.SetThermalProfile(_dellThermalCodes["balanced"]);
-            if (!ok && _dellThermalCodes["balanced"] == 0xA0u)
+            DellBiosAcpi.DiscoverCapabilities(_dellThermalCodes, true);
+            if (DellBiosAcpi.SupportedModeCodes.Count == 0 && _dellThermalCodes["balanced"] == 0xA0u)
             {
-                _dellThermalCodes["quiet"] = 0x96u;
-                _dellThermalCodes["balanced"] = 0x97u;
-                _dellThermalCodes["performance"] = 0x99u;
-                _dellThermalCodes["g_mode"] = 0xABu;
+                bool ok = DellBiosAcpi.SetThermalProfile(0xA0u);
+                if (!ok)
+                {
+                    _dellThermalCodes["quiet"] = 0x96u;
+                    _dellThermalCodes["balanced"] = 0x97u;
+                    _dellThermalCodes["performance"] = 0x99u;
+                    _dellThermalCodes["g_mode"] = 0xABu;
+                }
             }
         }
 
@@ -4950,24 +6382,32 @@ ${watcherSetup}
 
             if (!forceBiosWrite && _activePreset == preset) return true;
             bool leavingGMode = (_activePreset == "g_mode" && preset != "g_mode");
-            bool biosOk = DellBiosAcpi.ApplyProfile(preset, _dellThermalCodes[preset], leavingGMode);
+            uint[] candidates = DellBiosAcpi.GetCandidateCodesForPreset(preset, _dellThermalCodes[preset]);
+            uint appliedCode;
+            bool biosOk = DellBiosAcpi.ApplyProfileVerified(preset, candidates, leavingGMode, out appliedCode);
             if (!biosOk)
             {
+                _lastBiosError = string.IsNullOrEmpty(DellBiosAcpi.LastWriteError)
+                    ? ("BIOS rejected " + preset + " switch")
+                    : DellBiosAcpi.LastWriteError;
                 if (showOsdIfHidden && _showGModeOsdToast)
                 {
                     _osdToast.ShowToast(
                         "BIOS Switch Failed",
-                        "Run ThermSwitch as Administrator",
+                        _lastBiosError.Length > 42 ? _lastBiosError.Substring(0, 42) : _lastBiosError,
                         false);
                 }
                 PushLiveUiUpdate();
                 return false;
             }
 
+            _lastBiosError = "";
+            _dellThermalCodes[preset] = appliedCode;
             _activePreset = preset;
+            UpdateTrayMenuChecks();
             if (_syncWindowsPowerMode) WindowsPowerOverlay.Sync(preset);
             if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);
-            else if (showOsdIfHidden && _showGModeOsdToast)
+            if ((!_overlay.Visible || _overlay.IsTucked) && showOsdIfHidden && _showGModeOsdToast)
             {
                 string label = PresetLabels.ContainsKey(preset) ? PresetLabels[preset] : preset;
                 string codeHex = "0x" + _dellThermalCodes[preset].ToString("X2");
@@ -4980,6 +6420,14 @@ ${watcherSetup}
             PushLiveUiUpdate();
             UpdateTrayTooltip();
             return true;
+        }
+
+        private void UpdateTrayMenuChecks()
+        {
+            if (_quietMenuItem != null) _quietMenuItem.Checked = (_activePreset == "quiet");
+            if (_balancedMenuItem != null) _balancedMenuItem.Checked = (_activePreset == "balanced");
+            if (_perfMenuItem != null) _perfMenuItem.Checked = (_activePreset == "performance");
+            if (_gModeMenuItem != null) _gModeMenuItem.Checked = (_activePreset == "g_mode");
         }
 
         private void UpdateTrayIconBadge()
@@ -5062,7 +6510,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$subj='CN=ThermSwitch Lo
 
   const autoStartBlock = config.settings.autoStartAtLogin
     ? `echo [5/6] Registering silent elevated Windows 11 login task (--tray, no UAC prompt on boot)...
-schtasks /Create /F /RL HIGHEST /SC ONLOGON /TN "ThermSwitchG15" /TR "\\"%INSTALL_DIR%\\ThermSwitchG15.exe\\" --tray" >nul`
+schtasks /Create /F /RL HIGHEST /SC ONLOGON /TN "ThermSwitchG15" /TR "\\"%INSTALL_DIR%\\ThermSwitchG15.exe\\" --tray" >nul
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; Set-ScheduledTask -TaskName 'ThermSwitchG15' -Settings $s | Out-Null } catch {}" >nul 2>&1`
     : `echo [5/6] Login auto-start disabled in settings (skipping scheduled task)...`;
 
   const embeddedCSharp = generateCSharpTrayApp(config).trimEnd();
@@ -5132,15 +6581,18 @@ taskkill /F /IM ThermSwitchG15.exe >nul 2>&1
 timeout /t 1 /nobreak >nul
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
 if not exist "%CONFIG_DIR%" mkdir "%CONFIG_DIR%"
+if not exist "%WORK_DIR%" mkdir "%WORK_DIR%"
+set "BUILD_MANIFEST=%WORK_DIR%\\ThermSwitchG15.manifest"
 
-echo [1/6] Generating ThermSwitch icon and compiling native Windows 11 app...
+echo [1/6] Generating ThermSwitch icon, UAC Admin manifest, and compiling native Windows 11 app...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$m='<?xml version=''1.0'' encoding=''utf-8''?><assembly xmlns=''urn:schemas-microsoft-com:asm.v1'' manifestVersion=''1.0''><assemblyIdentity version=''1.4.5.0'' processorArchitecture=''*'' name=''ThermSwitchG15'' type=''win32''/><trustInfo xmlns=''urn:schemas-microsoft-com:asm.v3''><security><requestedPrivileges><requestedExecutionLevel level=''requireAdministrator'' uiAccess=''false''/></requestedPrivileges></security></trustInfo></assembly>'; $enc=New-Object System.Text.UTF8Encoding($false); [System.IO.File]::WriteAllText($env:BUILD_MANIFEST,$m,$enc)"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.Drawing; $bmp=New-Object System.Drawing.Bitmap(48,48); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.SmoothingMode='AntiAlias'; $g.Clear([System.Drawing.Color]::Transparent); $bg=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(17,24,39)); $g.FillRectangle($bg,2,2,44,44); $pen=New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(37,99,235),3); $g.DrawRectangle($pen,3,3,41,41); $b1=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(59,130,246)); $g.FillRectangle($b1,12,12,24,6); $g.FillRectangle($b1,12,12,6,24); $b2=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(147,197,253)); $g.FillRectangle($b2,22,30,14,6); $g.FillRectangle($b2,30,22,6,14); $w=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(248,250,252)); $g.FillEllipse($w,20,20,8,8); $g.Dispose(); $ico=[System.Drawing.Icon]::FromHandle($bmp.GetHicon()); $fs=[System.IO.File]::Create((Join-Path $env:INSTALL_DIR 'ThermSwitch.ico')); $ico.Save($fs); $fs.Close(); $ico.Dispose(); $bmp.Dispose()" >nul 2>&1
 if exist "%INSTALL_DIR%\\ThermSwitch.ico" goto :inst_compile_with_icon
-"%CSC%" /nologo /target:winexe /optimize+ /out:"%INSTALL_DIR%\\ThermSwitchG15.exe" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
+"%CSC%" /nologo /target:winexe /optimize+ /win32manifest:"%BUILD_MANIFEST%" /out:"%INSTALL_DIR%\\ThermSwitchG15.exe" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
 goto :inst_after_compile
 
 :inst_compile_with_icon
-"%CSC%" /nologo /target:winexe /optimize+ /win32icon:"%INSTALL_DIR%\\ThermSwitch.ico" /out:"%INSTALL_DIR%\\ThermSwitchG15.exe" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
+"%CSC%" /nologo /target:winexe /optimize+ /win32icon:"%INSTALL_DIR%\\ThermSwitch.ico" /win32manifest:"%BUILD_MANIFEST%" /out:"%INSTALL_DIR%\\ThermSwitchG15.exe" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
 
 :inst_after_compile
 if %errorlevel% neq 0 goto :inst_build_failed
@@ -5157,7 +6609,7 @@ echo [4/6] Adding Start Menu shortcut and Windows 11 Installed Apps entry...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:START_MENU); $s.TargetPath=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'); $s.WorkingDirectory=$env:INSTALL_DIR; $s.IconLocation=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe') + ',0'; $s.Save()"
 reg add "%UNINSTALL_KEY%" /v "DisplayName" /t REG_SZ /d "ThermSwitch (Dell G15 5511)" /f >nul
 reg add "%UNINSTALL_KEY%" /v "Publisher" /t REG_SZ /d "ThermSwitch Standalone" /f >nul
-reg add "%UNINSTALL_KEY%" /v "DisplayVersion" /t REG_SZ /d "1.4.1" /f >nul
+reg add "%UNINSTALL_KEY%" /v "DisplayVersion" /t REG_SZ /d "1.4.5" /f >nul
 reg add "%UNINSTALL_KEY%" /v "DisplayIcon" /t REG_SZ /d "%INSTALL_DIR%\\ThermSwitchG15.exe,0" /f >nul
 reg add "%UNINSTALL_KEY%" /v "InstallLocation" /t REG_SZ /d "%INSTALL_DIR%" /f >nul
 reg add "%UNINSTALL_KEY%" /v "UninstallString" /t REG_SZ /d "\\"%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat\\"" /f >nul
@@ -5167,7 +6619,7 @@ ${autoStartBlock}
 echo [6/6] Launching ThermSwitch desktop window (minimizes cleanly to system tray)...
 start "" "%INSTALL_DIR%\\ThermSwitchG15.exe"
 timeout /t 1 /nobreak >nul
-if defined USED_TEMP rmdir /S /Q "%WORK_DIR%" >nul 2>&1
+if exist "%WORK_DIR%" rmdir /S /Q "%WORK_DIR%" >nul 2>&1
 
 echo.
 tasklist /FI "IMAGENAME eq ThermSwitchG15.exe" 2>nul | find /I "ThermSwitchG15.exe" >nul
@@ -5199,7 +6651,7 @@ exit /b 1
 :inst_build_failed
 echo.
 echo [ERROR] Native C# compilation failed (see compiler message above).
-if defined USED_TEMP rmdir /S /Q "%WORK_DIR%" >nul 2>&1
+if exist "%WORK_DIR%" rmdir /S /Q "%WORK_DIR%" >nul 2>&1
 echo.
 pause
 endlocal
@@ -5247,8 +6699,8 @@ echo [1/5] Stopping ThermSwitchG15.exe...
 taskkill /F /IM ThermSwitchG15.exe >nul 2>&1
 timeout /t 1 /nobreak >nul
 
-echo [2/5] Resetting Dell G15 5511 BIOS G-Mode OFF and Balanced (0xA0)...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $wmi = Get-WmiObject -Namespace root\\wmi -Class AWCCWmiMethodFunction -ErrorAction SilentlyContinue | Select-Object -First 1; if ($wmi) { try { $wmi.SetGMode(0) | Out-Null } catch {}; try { $wmi.Thermal_Control(0xA001) | Out-Null } catch {} } } catch {}" >nul 2>&1
+echo [2/5] Resetting Dell G15 5511 BIOS G-Mode OFF and Balanced (0xA0 / 0x97)...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $wmi = Get-WmiObject -Namespace root\\wmi -Class AWCCWmiMethodFunction -ErrorAction SilentlyContinue | Select-Object -First 1; if ($wmi) { try { $wmi.SetGMode(0) | Out-Null } catch {}; Start-Sleep -Milliseconds 50; try { $r = $wmi.Thermal_Control(0xA001); if ($r.argr -ne 0) { $wmi.Thermal_Control(0x9701) | Out-Null } } catch { try { $wmi.Thermal_Control(0x9701) | Out-Null } catch {} } } } catch {}" >nul 2>&1
 
 echo [3/5] Removing scheduled login task, Start Menu shortcut, and Installed Apps entry...
 schtasks /Delete /TN "ThermSwitchG15" /F >nul 2>&1
@@ -5423,11 +6875,24 @@ $script:PendingExitTarget = $DefaultExitPreset
 $script:RevertAt = $null
 $script:GraceUntil = $null
 
-function Invoke-BiosThermalControl([uint32]$ModeCode) {
+function Invoke-BiosThermalControl([string]$Preset, [uint32]$ModeCode, [bool]$LeavingGMode) {
     $arg2 = [uint32]((($ModeCode -band 0xFF) -shl 8) -bor 1)
     try {
         $bios = Get-CimInstance -Namespace 'root\\wmi' -ClassName 'AWCCWmiMethodFunction' -ErrorAction Stop | Select-Object -First 1
-        Invoke-CimMethod -InputObject $bios -MethodName 'Thermal_Control' -Arguments @{ arg2 = $arg2 } | Out-Null
+        if ($Preset -eq 'g_mode') {
+            Invoke-CimMethod -InputObject $bios -MethodName 'Thermal_Control' -Arguments @{ arg2 = $arg2 } | Out-Null
+            Start-Sleep -Milliseconds 45
+            Invoke-CimMethod -InputObject $bios -MethodName 'SetGMode' -Arguments @{ arg2 = [uint32]1 } | Out-Null
+        } else {
+            if ($LeavingGMode) {
+                Invoke-CimMethod -InputObject $bios -MethodName 'SetGMode' -Arguments @{ arg2 = [uint32]0 } | Out-Null
+                Start-Sleep -Milliseconds 45
+            }
+            $res = Invoke-CimMethod -InputObject $bios -MethodName 'Thermal_Control' -Arguments @{ arg2 = $arg2 }
+            if ($null -eq $res -or $res.argr -ne 0) {
+                Write-Warning ("Dell G15 5511 BIOS Thermal_Control returned status {0}" -f $res.argr)
+            }
+        }
     } catch {
         Write-Warning "Dell G15 5511 BIOS ACPI Thermal_Control requires running as Administrator."
     }
@@ -5437,8 +6902,10 @@ function Test-IsOverheating {
     if (-not $BiosFailSafeGuard) { return $false }
     try {
         $bios = Get-CimInstance -Namespace 'root\\wmi' -ClassName 'AWCCWmiMethodFunction' -ErrorAction Stop | Select-Object -First 1
-        $cpu = (Invoke-CimMethod -InputObject $bios -MethodName 'Thermal_Information' -Arguments @{ arg2 = [uint32]((0x01 -shl 8) -bor 0x04) }).argr
-        $gpu = (Invoke-CimMethod -InputObject $bios -MethodName 'Thermal_Information' -Arguments @{ arg2 = [uint32]((0x06 -shl 8) -bor 0x04) }).argr
+        $cpuRaw = (Invoke-CimMethod -InputObject $bios -MethodName 'Thermal_Information' -Arguments @{ arg2 = [uint32]((0x01 -shl 8) -bor 0x04) }).argr
+        $gpuRaw = (Invoke-CimMethod -InputObject $bios -MethodName 'Thermal_Information' -Arguments @{ arg2 = [uint32]((0x06 -shl 8) -bor 0x04) }).argr
+        $cpu = if ($null -ne $cpuRaw -and [uint32]$cpuRaw -lt 65000) { [int]$cpuRaw } else { 0 }
+        $gpu = if ($null -ne $gpuRaw -and [uint32]$gpuRaw -lt 65000) { [int]$gpuRaw } else { 0 }
         return ($cpu -ge ${FAILSAFE_CPU_TEMP_C} -or $gpu -ge ${FAILSAFE_GPU_TEMP_C})
     } catch { return $false }
 }
@@ -5450,8 +6917,9 @@ function Apply-G15Profile([string]$Preset) {
         $Preset = 'balanced'
     }
     if ($script:CurrentPreset -eq $Preset) { return }
+    $leavingG = ($script:CurrentPreset -eq 'g_mode' -and $Preset -ne 'g_mode')
     $script:CurrentPreset = $Preset
-    Invoke-BiosThermalControl ([uint32]$DellThermalCodes[$Preset])
+    Invoke-BiosThermalControl $Preset ([uint32]$DellThermalCodes[$Preset]) $leavingG
 }
 
 function Sync-G15Profile {

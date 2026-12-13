@@ -91,8 +91,27 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(cs.includes('ApplyPillRegion'));
   assert.ok(cs.includes('Local\\ThermSwitchG15_ShowMain'));
   assert.ok(cs.includes('DarkMenuRenderer'));
+  assert.ok(cs.includes('sealed class DarkComboBox : Control'));
+  assert.ok(cs.includes('MaximumSize = new Size(2000, 30)'));
+  assert.ok(cs.includes('sealed class DarkStepper : Control'));
+  assert.ok(cs.includes('private DarkStepper CreateDockedNumber(int min, int max)'));
+  assert.equal(cs.includes('NumericUpDown'), false);
+  assert.ok(cs.includes('UseMnemonic = false'));
+  assert.ok(cs.includes('sealed class Win11ComboPopupList : Control'));
+  assert.ok(cs.includes('ToolStripDropDown'));
+  assert.ok(cs.includes('ToolStripControlHost'));
+  assert.ok(cs.includes('GetScrollbarThumbRect'));
+  assert.ok(cs.includes('OnRenderMenuItemBackground'));
   assert.ok(cs.includes('WS_EX_NOACTIVATE'));
   assert.ok(cs.includes('ShowWithoutActivation'));
+
+  // Quick preset Alt+1..4 hook support (fixes Alt+3 external RegisterHotKey conflicts) + manual UAC Admin elevation
+  assert.ok(cs.includes('FireQuickPresetDebounced'));
+  assert.ok(cs.includes('vk >= 0x31u && vk <= 0x34u'));
+  assert.ok(cs.includes('vk >= 0x61u && vk <= 0x64u'));
+  assert.ok(cs.includes('IsAdministrator()'));
+  assert.ok(cs.includes('WindowsBuiltInRole.Administrator'));
+  assert.ok(cs.includes('Verb = "runas"'));
 
   // Zero-tear Win11 tab switching (WS_EX_COMPOSITED + WM_SETREDRAW + BufferedTableLayoutPanel)
   assert.ok(cs.includes('WS_EX_COMPOSITED = 0x02000000'));
@@ -101,16 +120,29 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(cs.includes('SetRedraw(Handle, true)'));
   assert.ok(cs.includes('sealed class BufferedTableLayoutPanel : TableLayoutPanel'));
 
-  // Dell G15 5511 G-Mode WMI fix: async PostUiAsync (avoids 0x8001010D inside WH_KEYBOARD_LL), SetGMode(1/0) + GetGMode + Thermal_Control + VK_F17 + manual hold + Health Check
+  // Dell G15 5511 BIOS WMI verification: argr==0 status validation, 0x02/0x03 count-slicing, 0x0C+0x0B active mode probing, Performance fallback (0xA4->0xA1->0x99->0x98), and zero unconditional 0x02 fan boost writes
+  assert.ok(cs.includes('InvokeControlStatusZero'));
+  assert.ok(cs.includes('DiscoverCapabilities'));
+  assert.ok(cs.includes('TryQueryCurrentModeCode'));
+  assert.ok(cs.includes('0x0Cu'));
+  assert.ok(cs.includes('DiscoveredSensorIds'));
+  assert.ok(cs.includes('GetCandidateCodesForPreset'));
+  assert.ok(cs.includes('0xA4u, 0xA1u, 0x99u, 0x98u'));
+  assert.ok(cs.includes('ApplyProfileVerified'));
+  assert.equal(cs.includes('ReleaseManualFanOverride'), false);
+  assert.ok(cs.includes('SelectPresetFromUi(QuickPresetOrder[index], true)'));
+  assert.ok(cs.includes('(!_overlay.Visible || _overlay.IsTucked)'));
+  assert.ok(cs.includes('| Fans: " + fansText + " | Sensors: " + sensorsText'));
+  assert.ok(cs.includes('unchecked((uint)Convert.ToInt64(pd.Value))'));
   assert.ok(cs.includes('public static bool SetGMode(bool enabled)'));
   assert.ok(cs.includes('public static int GetGMode()'));
   assert.ok(cs.includes('public static bool ApplyProfile(string preset, uint modeCode, bool leavingGMode)'));
   assert.ok(cs.includes('private void PostUiAsync(Action action)'));
   assert.ok(cs.includes('PostUiAsync,\n                OnRawHardwareKeyFromHook'));
-  assert.ok(cs.includes('bool biosOk = DellBiosAcpi.ApplyProfile('));
+  assert.ok(cs.includes('bool biosOk = DellBiosAcpi.ApplyProfileVerified('));
   assert.ok(cs.includes('BIOS Switch Failed'));
   assert.ok(cs.includes('leavingGMode || GetGMode() == 1'));
-  assert.ok(cs.includes('Thread.Sleep(40)'));
+  assert.ok(cs.includes('Thread.Sleep(45)'));
   assert.ok(cs.includes('VK_F17 = 0x80u'));
   assert.ok(cs.includes('GMODE_F17_HOTKEY_ID'));
   assert.ok(cs.includes('_manualGModeHold'));
@@ -236,6 +268,7 @@ test('All-in-one single-folder ZIP package contains all 6 Windows 11 files with 
   const uninstaller = files.get(`${PACKAGE_FOLDER_NAME}/Uninstall-ThermSwitchG15.bat`)!;
   assert.ok(uninstaller.includes('SetGMode(0)'));
   assert.ok(uninstaller.includes('Thermal_Control(0xA001)'));
+  assert.ok(uninstaller.includes('Thermal_Control(0x9701)'));
   assert.ok(uninstaller.includes('TrustedPublisher'));
   assert.ok(uninstaller.includes('[VERIFIED] Process stopped'));
   assert.ok(uninstaller.includes('[VERIFIED] Scheduled login task removed'));
@@ -255,6 +288,9 @@ test('Self-contained Windows 11 Installer auto-elevates via UAC, generates Therm
   assert.ok(batchHeader.includes('Start-Process -FilePath $env:SELF_BAT -Verb RunAs'));
   assert.ok(batchHeader.includes('ThermSwitch.ico'));
   assert.ok(batchHeader.includes('/win32icon:"%INSTALL_DIR%\\ThermSwitch.ico"'));
+  assert.ok(batchHeader.includes('/win32manifest:"%BUILD_MANIFEST%"'));
+  assert.ok(batchHeader.includes("level=''requireAdministrator''"));
+  assert.ok(batchHeader.includes('"1.4.5"'));
   assert.ok(batchHeader.includes('%ProgramFiles%\\ThermSwitch'));
   assert.ok(batchHeader.includes('/reference:System.Core.dll'));
   assert.ok(batchHeader.includes('*S-1-5-18:(OI)(CI)F'));
@@ -266,6 +302,7 @@ test('Self-contained Windows 11 Installer auto-elevates via UAC, generates Therm
   assert.ok(batchHeader.includes('DisplayIcon'));
   assert.ok(batchHeader.includes('Start Menu\\Programs\\ThermSwitch.lnk'));
   assert.ok(batchHeader.includes('schtasks /Create /F /RL HIGHEST /SC ONLOGON'));
+  assert.ok(batchHeader.includes('AllowStartIfOnBatteries -DontStopIfGoingOnBatteries'));
   assert.ok(batchHeader.includes('--tray'));
   assert.ok(batchHeader.includes('pause'));
 
@@ -330,6 +367,8 @@ test('PowerShell companion respects config path lock, Launch Grace Delay, folder
   assert.ok(ps.includes('-SkipLaunchGrace'));
   assert.ok(ps.includes("$BatteryFallbackPreset = 'quiet'"));
   assert.ok(ps.includes('Test-IsOverheating'));
+  assert.ok(ps.includes('SetGMode'));
+  assert.ok(ps.includes('-lt 65000'));
 
   const psLocked = generatePowerShellScript({
     ...baseConfig,

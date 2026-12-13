@@ -85,7 +85,13 @@ export function InGameOverlay({
         return;
       }
       if (!isTucked && event.altKey && !event.ctrlKey) {
-        const idx = ['1', '2', '3', '4'].indexOf(event.key);
+        let idx = ['1', '2', '3', '4'].indexOf(event.key);
+        if (idx === -1) {
+          idx = ['Digit1', 'Digit2', 'Digit3', 'Digit4'].indexOf(event.code);
+        }
+        if (idx === -1) {
+          idx = ['Numpad1', 'Numpad2', 'Numpad3', 'Numpad4'].indexOf(event.code);
+        }
         if (idx !== -1) {
           event.preventDefault();
           onSelectProfile(PRESET_ORDER[idx]);

@@ -15,6 +15,20 @@ It talks directly to Dell's stock motherboard BIOS ACPI WMI interface (`AWCCWmiM
 
 ---
 
+## 📸 Screenshots
+
+> Upload your screenshots to `docs/screenshots/` (using the exact filenames below) or replace these paths directly in GitHub's editor.
+
+| Overview Dashboard | Focus-Free In-Game Overlay |
+| :---: | :---: |
+| ![ThermSwitch Overview](docs/screenshots/overview.png) | ![ThermSwitch In-Game Overlay](docs/screenshots/ingame-overlay.png) |
+
+| Smart App Rules & Anti-Spoofing | Live Hotkey Picker & BIOS Health Check |
+| :---: | :---: |
+| ![ThermSwitch App Rules](docs/screenshots/app-rules.png) | ![ThermSwitch Settings](docs/screenshots/settings-hotkey-health.png) |
+
+---
+
 ## 🚀 Why ThermSwitch?
 
 Alienware Command Center (AWCC) is notoriously heavy: it consumes **500 MB – 1 GB+ of RAM**, runs 6+ background services, phones home constantly, delays game launches, and frequently breaks after Windows updates.
@@ -104,7 +118,7 @@ ThermSwitch is distributed as a self-contained, all-in-one package with a one-cl
 2. Extract the folder to any location on your PC.
 3. Right-click `Install-ThermSwitchG15.bat` and select **Run as administrator** (or double-click and accept the UAC prompt).
 4. The installer will:
-   - Compile `ThermSwitchG15.cs` natively into `C:\Program Files\ThermSwitch\ThermSwitchG15.exe`.
+   - Compile `ThermSwitchG15.cs` natively into `C:\Program Files\ThermSwitch\ThermSwitchG15.exe` with an embedded `requireAdministrator` UAC manifest (so manual Start Menu relaunches still retain full BIOS WMI temp & profile permissions).
    - Lock NTFS permissions (ACLs) to Administrators and SYSTEM.
    - Self-sign the binary with a trusted machine certificate for clean Windows SmartScreen integration.
    - Register a silent, elevated logon task (`ThermSwitchG15`) so it runs automatically in your system tray on boot without UAC prompts.
