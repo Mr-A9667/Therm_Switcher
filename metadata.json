@@ -1,6 +1,0 @@
-{
-  "name": "ThermSwitch",
-  "description": "Lightweight, zero-telemetry thermal preset switcher that automatically activates Performance mode when games launch.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
