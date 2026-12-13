@@ -2489,7 +2489,7 @@ namespace ThermSwitchG15
         private const int WS_EX_TOOLWINDOW = 0x00000080;
         private const int WS_EX_NOACTIVATE = 0x08000000;
         private const int ExpandedWidth = 420;
-        private const int ExpandedHeight = 190;
+        private const int ExpandedHeight = 166;
         // Samsung Edge Panel style slim tucked handle (zero text/values)
         private const int TuckedWidth = 9;
         private const int TuckedHeight = 76;
@@ -2555,14 +2555,14 @@ namespace ThermSwitchG15
             _expandedPanel = new BufferedPanel { Dock = DockStyle.Fill, BackColor = Win11Theme.BgSidebar };
             _expandedPanel.Paint += (s, e) =>
             {
-                Win11Theme.DrawBrandMark(e.Graphics, 14, 11, 18, Win11Theme.GetPresetAccent(_activePreset));
+                Win11Theme.DrawBrandMark(e.Graphics, 14, 10, 18, Win11Theme.GetPresetAccent(_activePreset));
                 using (var div = new Pen(Win11Theme.BorderSubtle, 1))
                 {
-                    e.Graphics.DrawLine(div, 14, 40, ExpandedWidth - 14, 40);
-                    e.Graphics.DrawLine(div, 14, 118, ExpandedWidth - 14, 118);
-                    e.Graphics.DrawLine(div, 102, 50, 102, 106);
-                    e.Graphics.DrawLine(div, 210, 50, 210, 106);
-                    e.Graphics.DrawLine(div, 304, 50, 304, 106);
+                    e.Graphics.DrawLine(div, 14, 38, ExpandedWidth - 14, 38);
+                    e.Graphics.DrawLine(div, 14, 104, ExpandedWidth - 14, 104);
+                    e.Graphics.DrawLine(div, 88, 46, 88, 96);
+                    e.Graphics.DrawLine(div, 212, 46, 212, 96);
+                    e.Graphics.DrawLine(div, 294, 46, 294, 96);
                 }
                 using (var border = new Pen(Win11Theme.BorderStrong, 1))
                 {
@@ -2574,7 +2574,7 @@ namespace ThermSwitchG15
             {
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
                 ForeColor = Win11Theme.TextSecondary,
-                Location = new Point(38, 12),
+                Location = new Point(38, 11),
                 AutoSize = true
             };
             _expandedPanel.Controls.Add(_titleLabel);
@@ -2585,7 +2585,7 @@ namespace ThermSwitchG15
                 FlatStyle = FlatStyle.Flat,
                 Font = new Font("Segoe UI", 8f, FontStyle.Bold),
                 Size = new Size(60, 24),
-                Location = new Point(314, 8),
+                Location = new Point(314, 7),
                 BackColor = Win11Theme.BgButton,
                 ForeColor = Win11Theme.TextSecondary,
                 Cursor = Cursors.Hand,
@@ -2603,7 +2603,7 @@ namespace ThermSwitchG15
                 FlatStyle = FlatStyle.Flat,
                 Font = new Font("Segoe UI", 8f, FontStyle.Bold),
                 Size = new Size(28, 24),
-                Location = new Point(380, 8),
+                Location = new Point(380, 7),
                 BackColor = Win11Theme.BgButton,
                 ForeColor = Win11Theme.TextSecondary,
                 Cursor = Cursors.Hand,
@@ -2615,10 +2615,10 @@ namespace ThermSwitchG15
             closeButton.Click += (s, e) => HideOverlay();
             _expandedPanel.Controls.Add(closeButton);
 
-            _cpuValue = AddMetricCell(_expandedPanel, "CPU", 16, 52);
-            _cpuFanValue = AddMetricCell(_expandedPanel, "CPU Fan", 112, 52);
-            _gpuValue = AddMetricCell(_expandedPanel, "GPU", 220, 52);
-            _videoFanValue = AddMetricCell(_expandedPanel, "Video Fan", 314, 52);
+            _cpuValue = AddMetricCell(_expandedPanel, "CPU", 16, 48, 10f);
+            _cpuFanValue = AddMetricCell(_expandedPanel, "CPU Fan", 98, 48, 9f);
+            _gpuValue = AddMetricCell(_expandedPanel, "GPU", 222, 48, 10f);
+            _videoFanValue = AddMetricCell(_expandedPanel, "Video Fan", 304, 48, 9f);
 
             string[] ids = { "quiet", "balanced", "performance", "g_mode" };
             string[] labels = { "Quiet", "Balanced", "Perf", "G-Mode" };
@@ -2631,7 +2631,7 @@ namespace ThermSwitchG15
                     FlatStyle = FlatStyle.Flat,
                     Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
                     Size = new Size(92, 34),
-                    Location = new Point(14 + (i * 99), 136),
+                    Location = new Point(14 + (i * 99), 118),
                     BackColor = Win11Theme.BgButton,
                     ForeColor = Win11Theme.TextPrimary,
                     Cursor = Cursors.Hand,
@@ -2811,7 +2811,7 @@ namespace ThermSwitchG15
             }
         }
 
-        private Label AddMetricCell(Control parent, string caption, int x, int y)
+        private Label AddMetricCell(Control parent, string caption, int x, int y, float valueFontPt)
         {
             var cap = new Label
             {
@@ -2824,9 +2824,9 @@ namespace ThermSwitchG15
             var val = new Label
             {
                 Text = "--",
-                Font = new Font("Consolas", 11.5f, FontStyle.Bold),
+                Font = new Font("Consolas", valueFontPt, FontStyle.Bold),
                 ForeColor = Win11Theme.TextPrimary,
-                Location = new Point(x, y + 20),
+                Location = new Point(x, y + 19),
                 AutoSize = true
             };
             parent.Controls.Add(cap);

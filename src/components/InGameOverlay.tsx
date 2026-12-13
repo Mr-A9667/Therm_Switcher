@@ -208,28 +208,28 @@ export function InGameOverlay({
       </div>
 
       {/* 4 exact BIOS ACPI sensor readouts: CPU °C, CPU Fan RPM, GPU °C, Video Fan RPM */}
-      <div className="grid grid-cols-[minmax(0,0.85fr)_minmax(0,1.25fr)_minmax(0,0.85fr)_minmax(0,1.25fr)] divide-x divide-[#1E293B] border-y border-[#1E293B] py-3">
+      <div className="grid grid-cols-[minmax(0,0.75fr)_minmax(0,1.35fr)_minmax(0,0.75fr)_minmax(0,1.35fr)] divide-x divide-[#1E293B] border-y border-[#1E293B] py-2.5">
         <div className="pr-3">
           <p className="text-[11px] text-[#94A3B8]">CPU</p>
-          <p className="mt-1 font-mono text-sm font-semibold text-[#F8FAFC] tabular-nums">
+          <p className="mt-1 font-mono text-[13px] font-semibold text-[#F8FAFC] tabular-nums">
             {sensors.cpuTempC}°C
           </p>
         </div>
         <div className="px-3">
           <p className="text-[11px] text-[#94A3B8]">CPU Fan</p>
-          <p className="mt-1 font-mono text-sm font-semibold text-[#F8FAFC] tabular-nums whitespace-nowrap">
+          <p className="mt-1 font-mono text-xs font-semibold text-[#F8FAFC] tabular-nums whitespace-nowrap">
             {formatRpm(sensors.cpuFanRpm)}
           </p>
         </div>
         <div className="px-3">
           <p className="text-[11px] text-[#94A3B8]">GPU</p>
-          <p className="mt-1 font-mono text-sm font-semibold text-[#F8FAFC] tabular-nums">
+          <p className="mt-1 font-mono text-[13px] font-semibold text-[#F8FAFC] tabular-nums">
             {sensors.gpuTempC}°C
           </p>
         </div>
         <div className="pl-3">
           <p className="text-[11px] text-[#94A3B8]">Video Fan</p>
-          <p className="mt-1 font-mono text-sm font-semibold text-[#F8FAFC] tabular-nums whitespace-nowrap">
+          <p className="mt-1 font-mono text-xs font-semibold text-[#F8FAFC] tabular-nums whitespace-nowrap">
             {formatRpm(sensors.videoFanRpm)}
           </p>
         </div>
