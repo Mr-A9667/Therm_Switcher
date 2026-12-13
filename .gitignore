@@ -1,6 +1,3 @@
-package.json
-.env.example
-metadata.json
 public/assets/aistudio/
 node_modules/
 build/
