@@ -2,13 +2,13 @@
 
 > [!IMPORTANT]
 > **Looking to install or update ThermSwitch on your laptop?**
-> Download **`ThermSwitch-DellG15-5511-Win11.zip`** from the [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases) page — do **not** clone `main`, as this branch holds the web Configurator source code. Upgrading over an existing install updates all files in place and keeps your saved `apps.json` rules intact.
+> Download [**`ThermSwitch-DellG15-5511-Win11.zip`**](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) directly (or view all versions on [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases)) — do **not** clone `main`, as this branch holds the web Configurator source code. Upgrading over an existing install updates all files in place and keeps your saved `apps.json` rules intact.
 
 A lightweight, standalone Windows 11 thermal profile switcher, per-app automation watcher, and focus-free in-game overlay built specifically for the **Dell G15 5511** — with **zero Alienware Command Center (AWCC) bloat**, **zero kernel drivers**, and **zero telemetry**.
 
 ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi` → `AWCCWmiMethodFunction`) so your laptop uses Dell's native stock Embedded Controller (EC) thermal & fan curves safely while switching automatically per app, temperature, lock state, hotkey, or power source.
 
-> **Latest Release:** [`v1.5.0`](https://github.com/Mr-A9667/Therm_Switcher/releases) · **Download:** `ThermSwitch-DellG15-5511-Win11.zip` · **Target:** Dell G15 5511 (`Windows 11`) · **Idle Footprint:** ~8–11 MB RAM, 0.0% idle CPU · **Anti-Cheat Safe:** No `WinRing0`, no direct EC pokes
+> **Latest Release:** [`v1.5.0`](https://github.com/Mr-A9667/Therm_Switcher/releases/latest) · **Direct Download:** [`ThermSwitch-DellG15-5511-Win11.zip`](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) · **Target:** Dell G15 5511 (`Windows 11`) · **Idle Footprint:** ~8–11 MB RAM, 0.0% idle CPU · **Anti-Cheat Safe:** No `WinRing0`, no direct EC pokes
 
 ---
 
@@ -18,15 +18,23 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 | :---: | :---: |
 | ![Overview Dashboard](Screenshots/overview.png) | ![App Rules](Screenshots/app-rules.png) |
 
-| Settings & Live Hotkeys | BIOS / G-Mode Health Check |
-| :---: | :---: |
-| ![Settings](Screenshots/Settings.png) | ![BIOS Health Check](Screenshots/health-check.png) |
+| Settings & Live Hotkeys |
+| :---: |
+| ![Settings](Screenshots/Settings.png) |
+
+| BIOS / G-Mode Health Check |
+| :---: |
+| ![BIOS Health Check](Screenshots/health-check.png) |
 
 ### Focus-Free In-Game Overlay & Animated Preset OSD Capsules
 
-| Floating Overlay (`Alt+G`) | Quiet (`Alt+1` · `0xA3`) | Balanced (`Alt+2` · `0xA0`) |
-| :---: | :---: | :---: |
-| ![In-Game Overlay](Screenshots/overlay.png) | ![Quiet OSD](Screenshots/osd-quiet.gif) | ![Balanced OSD](Screenshots/osd-balanced.gif) |
+| Floating Overlay (`Alt+G`) |
+| :---: |
+| ![In-Game Overlay](Screenshots/overlay.png) |
+
+| Quiet (`Alt+1` · `0xA3`) | Balanced (`Alt+2` · `0xA0`) |
+| :---: | :---: |
+| ![Quiet OSD](Screenshots/osd-quiet.gif) | ![Balanced OSD](Screenshots/osd-balanced.gif) |
 
 | Performance (`Alt+3` · `0xA1` / `0xA4`) | G-Mode (`Alt+4` / `F9` · `0xAB`) |
 | :---: | :---: |
@@ -84,7 +92,7 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 
 ## Installation & Updating
 
-1. Download **`ThermSwitch-DellG15-5511-Win11.zip`** from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases) and extract it into one folder (`ThermSwitch-DellG15-5511\`).
+1. Download [**`ThermSwitch-DellG15-5511-Win11.zip`**](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) (or grab it from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases)) and extract it into one folder (`ThermSwitch-DellG15-5511\`).
 2. Double-click **`Install-ThermSwitchG15.bat`** and click **Yes** on the Windows UAC prompt.
 
 The installer stops any running instance, compiles `ThermSwitchG15.cs` natively with `csc.exe`, overwrites the files cleanly in `C:\Program Files\ThermSwitch` (reusing your existing local signing certificate and deleting temp build files so no extra storage is left behind), refreshes the Start Menu shortcut, **Installed Apps** entry, and silent elevated logon task (`--tray`), and preserves your existing `apps.json` rules and settings.

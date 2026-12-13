@@ -1,0 +1,5 @@
+{
+  "name": "ThermSwitch — Standalone Dell G15 5511 Thermal & Overlay Utility",
+  "description": "Standalone, zero-telemetry dark-mode thermal profile switcher, tray monitor, and lightweight in-game overlay for Dell G15 5511.",
+  "requestFramePermissions": []
+}
