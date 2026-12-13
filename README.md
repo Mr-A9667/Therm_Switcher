@@ -22,11 +22,11 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 
 | Floating Overlay (`Alt+G`) | Quiet (`Alt+1` · `0xA3`) | Balanced (`Alt+2` · `0xA0`) |
 | :---: | :---: | :---: |
-| ![In-Game Overlay](Screenshots/overlay.png) | ![Quiet OSD](Screenshots/osd-quiet.png) | ![Balanced OSD](Screenshots/osd-balanced.png) |
+| ![In-Game Overlay](Screenshots/overlay.png) | ![Quiet OSD](Screenshots/osd-quiet.gif) | ![Balanced OSD](Screenshots/osd-balanced.gif) |
 
 | Performance (`Alt+3` · `0xA1`) | G-Mode (`Alt+4` / `F9` · `0xAB`) |
 | :---: | :---: |
-| ![Performance OSD](Screenshots/osd-performance.png) | ![G-Mode OSD](Screenshots/osd-gmode.png) |
+| ![Performance OSD](Screenshots/osd-performance.gif) | ![G-Mode OSD](Screenshots/osd-gmode.gif) |
 
 ---
 
