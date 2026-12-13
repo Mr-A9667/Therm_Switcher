@@ -4,7 +4,7 @@ A lightweight, standalone Windows 11 thermal profile switcher, per-app automatio
 
 ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi` → `AWCCWmiMethodFunction`) so your laptop uses Dell's native stock Embedded Controller (EC) thermal & fan curves safely while switching automatically per app, hotkey, or power state.
 
-> **Latest Release:** [`v1.4.5`](https://github.com/Mr-A9667/Therm_Switcher/releases) · **Target:** Dell G15 5511 (`Windows 11`) · **Idle Footprint:** ~8–11 MB RAM, 0.0% idle CPU · **Anti-Cheat Safe:** No `WinRing0`, no direct EC pokes
+> **Latest Release:** [`v1.4.5`](https://github.com/Mr-A9667/Therm_Switcher/releases) · **Download:** `ThermSwitch-DellG15-5511-Win11.zip` · **Target:** Dell G15 5511 (`Windows 11`) · **Idle Footprint:** ~8–11 MB RAM, 0.0% idle CPU · **Anti-Cheat Safe:** No `WinRing0`, no direct EC pokes
 
 ---
 
@@ -77,14 +77,16 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 
 ## Installation
 
-1. Clone or download the latest package from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases) and extract all files into one folder (`ThermSwitch-DellG15-5511\`).
+> **Important:** Download the pre-built release archive from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases) rather than cloning the repository — `main` contains the web Configurator source, while the Windows installer bundle is packaged in Releases.
+
+1. Download **`ThermSwitch-DellG15-5511-Win11.zip`** from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases) and extract it into one folder (`ThermSwitch-DellG15-5511\`).
 2. Double-click **`Install-ThermSwitchG15.bat`** and click **Yes** on the Windows UAC prompt.
 
 The installer compiles `ThermSwitchG15.cs` natively with `csc.exe`, locks `C:\Program Files\ThermSwitch` ACLs, signs the executable locally, creates a Start Menu shortcut and **Installed Apps** uninstaller entry, registers the silent elevated logon task (`--tray`), and preserves any existing `apps.json` rules.
 
 ---
 
-## Package Files
+## Package Files (`ThermSwitch-DellG15-5511-Win11.zip`)
 
 | File | Description |
 | :--- | :--- |
@@ -119,3 +121,20 @@ C:\Program Files\ThermSwitch\Uninstall-ThermSwitchG15.bat
 ```
 
 The uninstaller stops `ThermSwitchG15.exe`, resets Dell BIOS G-Mode OFF and Balanced (`0xA0` / `0x97`), removes the scheduled login task, deletes the local signing certificates (`My`, `Root`, `TrustedPublisher`), removes `C:\Program Files\ThermSwitch`, and prints a `[VERIFIED]` cleanup summary while keeping your `apps.json` rules intact.
+
+---
+
+## Repository Structure (For Developers)
+
+* **Releases (`ThermSwitch-DellG15-5511-Win11.zip`):** Ready-to-install Windows 11 C# / `.bat` package for end users.
+* **`src/` (Web Configurator):** React + TypeScript configurator UI used to customize default app rules, hotkeys, and timings and generate `ThermSwitch-DellG15-5511-Win11.zip` locally:
+  ```bash
+  npm install
+  npm run dev
+  ```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) for details.
