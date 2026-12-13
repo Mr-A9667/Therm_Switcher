@@ -1,44 +1,117 @@
-# ThermSwitch (Dell G15 5511)
+<div align="center">
+  <img src="Screenshots/thermswitch-logo.png" alt="ThermSwitch Logo" width="84" height="84" />
+  <h1>ThermSwitch</h1>
+  <p><strong>Standalone Dell G15 5511 Thermal Switcher, Floating Overlay &amp; Animated OSD for Windows 11</strong></p>
+  <p>Zero Alienware Command Center (AWCC) bloat · Zero kernel drivers · Zero telemetry</p>
+
+  <p>
+    <a href="https://github.com/Mr-A9667/Therm_Switcher/releases/latest"><img src="https://img.shields.io/github/v/release/Mr-A9667/Therm_Switcher?style=flat-square&color=2563EB&label=Release" alt="Latest Release" /></a>
+    <a href="https://github.com/Mr-A9667/Therm_Switcher/releases"><img src="https://img.shields.io/github/downloads/Mr-A9667/Therm_Switcher/total?style=flat-square&color=0EA5E9&label=Downloads" alt="Total Downloads" /></a>
+    <img src="https://img.shields.io/badge/Target-Dell%20G15%205511-1E293B?style=flat-square" alt="Target Dell G15 5511" />
+    <img src="https://img.shields.io/badge/OS-Windows%2011%20x64-1E293B?style=flat-square" alt="Windows 11 x64" />
+    <img src="https://img.shields.io/badge/Telemetry-Zero%20%2F%20100%25%20Offline-10B981?style=flat-square" alt="Zero Telemetry" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square" alt="MIT License" /></a>
+  </p>
+
+  <p>
+    <a href="#installation--updating"><strong>Download &amp; Install</strong></a> ·
+    <a href="#screenshots">Screenshots</a> ·
+    <a href="#key-features">Features</a> ·
+    <a href="#default-hotkeys">Hotkeys</a> ·
+    <a href="#faq">FAQ</a> ·
+    <a href="#security--community">Security &amp; Contributing</a>
+  </p>
+</div>
 
 > [!IMPORTANT]
 > **Looking to install or update ThermSwitch on your laptop?**
-> Download [**`ThermSwitch-DellG15-5511-Win11.zip`**](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) directly (or view all versions on [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases)) — do **not** clone `main`, as this branch holds the web Configurator source code. Upgrading over an existing install updates all files in place and keeps your saved `apps.json` rules intact.
+> Download [**`ThermSwitch-DellG15-5511-Win11.zip`**](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) directly (or view all versions on [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases)) — do **not** clone `main`, as this branch holds the web Configurator source code. Running the installer over an existing setup updates all files in place and keeps your saved `apps.json` rules intact.
 
-A lightweight, standalone Windows 11 thermal profile switcher, per-app automation watcher, and focus-free in-game overlay built specifically for the **Dell G15 5511** — with **zero Alienware Command Center (AWCC) bloat**, **zero kernel drivers**, and **zero telemetry**.
+ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi` → `AWCCWmiMethodFunction`) so your laptop runs Dell's native stock Embedded Controller (EC) thermal and fan curves safely while switching automatically per app, temperature, lock state, hotkey, or power source.
 
-ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi` → `AWCCWmiMethodFunction`) so your laptop uses Dell's native stock Embedded Controller (EC) thermal & fan curves safely while switching automatically per app, temperature, lock state, hotkey, or power source.
-
-> **Latest Release:** [`v1.5.0`](https://github.com/Mr-A9667/Therm_Switcher/releases/latest) · **Direct Download:** [`ThermSwitch-DellG15-5511-Win11.zip`](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) · **Target:** Dell G15 5511 (`Windows 11`) · **Idle Footprint:** ~8–11 MB RAM, 0.0% idle CPU · **Anti-Cheat Safe:** No `WinRing0`, no direct EC pokes
+| Metric | Specification |
+| :--- | :--- |
+| **Target Hardware** | Dell G15 5511 (and compatible Dell G-Series / Alienware `AWCCWmiMethodFunction` BIOSes) |
+| **Idle Footprint** | ~8–11 MB RAM, 0.0% idle CPU |
+| **Anti-Cheat Safety** | 100% safe — no `WinRing0`, no unsigned kernel drivers, no direct EC pokes |
+| **Network & Privacy** | 100% offline — zero network requests, zero API keys, zero analytics |
 
 ---
 
 ## Screenshots
 
-| Overview Dashboard | App Rules & Anti-Spoofing |
-| :---: | :---: |
-| ![Overview Dashboard](Screenshots/overview.png) | ![App Rules](Screenshots/app-rules.png) |
+<!--
+  Scaled proportionally to native aspect ratios for GitHub's ~880px markdown container
+  with zero upscaling beyond source pixels:
+  - overview.png (1291×867, 1.49:1) & app-rules.png (1292×866, 1.49:1) -> 410px each (matched 275px height)
+  - Settings.png (1290×866, 1.49:1) -> 820px full-width showcase (550px height)
+  - health-check.png (947×130, 7.28:1) -> 820px aligned strip (113px height, below native 947px)
+  - overlay.png (421×171, 2.46:1) -> 420px crisp 1:1 native display
+  - osd-*.gif (278–286px × 66–74px) -> normalized 284px crisp 1:1 2×2 grid
+-->
 
-| Settings & Live Hotkeys |
-| :---: |
-| ![Settings](Screenshots/Settings.png) |
+<div align="center">
+  <table>
+    <tr>
+      <th align="center">Overview Dashboard</th>
+      <th align="center">App Rules &amp; Anti-Spoofing</th>
+    </tr>
+    <tr>
+      <td align="center"><img src="Screenshots/overview.png" alt="Overview Dashboard" width="410" /></td>
+      <td align="center"><img src="Screenshots/app-rules.png" alt="App Rules and Anti-Spoofing" width="410" /></td>
+    </tr>
+  </table>
 
-| BIOS / G-Mode Health Check |
-| :---: |
-| ![BIOS Health Check](Screenshots/health-check.png) |
+  <table>
+    <tr>
+      <th align="center">Settings &amp; Live Hotkeys</th>
+    </tr>
+    <tr>
+      <td align="center"><img src="Screenshots/Settings.png" alt="Settings and Live Hotkeys" width="820" /></td>
+    </tr>
+  </table>
+
+  <table>
+    <tr>
+      <th align="center">BIOS / G-Mode Health Check</th>
+    </tr>
+    <tr>
+      <td align="center"><img src="Screenshots/health-check.png" alt="BIOS and G-Mode Health Check" width="820" /></td>
+    </tr>
+  </table>
+</div>
 
 ### Focus-Free In-Game Overlay & Animated Preset OSD Capsules
 
-| Floating Overlay (`Alt+G`) |
-| :---: |
-| ![In-Game Overlay](Screenshots/overlay.png) |
+<div align="center">
+  <table>
+    <tr>
+      <th align="center">Floating Overlay (<code>Alt+G</code>)</th>
+    </tr>
+    <tr>
+      <td align="center"><img src="Screenshots/overlay.png" alt="Floating In-Game Overlay" width="420" /></td>
+    </tr>
+  </table>
 
-| Quiet (`Alt+1` · `0xA3`) | Balanced (`Alt+2` · `0xA0`) |
-| :---: | :---: |
-| ![Quiet OSD](Screenshots/osd-quiet.gif) | ![Balanced OSD](Screenshots/osd-balanced.gif) |
-
-| Performance (`Alt+3` · `0xA1` / `0xA4`) | G-Mode (`Alt+4` / `F9` · `0xAB`) |
-| :---: | :---: |
-| ![Performance OSD](Screenshots/osd-performance.gif) | ![G-Mode OSD](Screenshots/osd-gmode1.gif) |
+  <table>
+    <tr>
+      <th align="center">Quiet (<code>Alt+1</code> · <code>0xA3</code>)</th>
+      <th align="center">Balanced (<code>Alt+2</code> · <code>0xA0</code>)</th>
+    </tr>
+    <tr>
+      <td align="center"><img src="Screenshots/osd-quiet.gif" alt="Quiet OSD Animation" width="284" /></td>
+      <td align="center"><img src="Screenshots/osd-balanced.gif" alt="Balanced OSD Animation" width="284" /></td>
+    </tr>
+    <tr>
+      <th align="center">Performance (<code>Alt+3</code> · <code>0xA1</code> / <code>0xA4</code>)</th>
+      <th align="center">G-Mode (<code>Alt+4</code> / <code>F9</code> · <code>0xAB</code>)</th>
+    </tr>
+    <tr>
+      <td align="center"><img src="Screenshots/osd-performance.gif" alt="Performance OSD Animation" width="284" /></td>
+      <td align="center"><img src="Screenshots/osd-gmode1.gif" alt="G-Mode OSD Animation" width="284" /></td>
+    </tr>
+  </table>
+</div>
 
 ---
 
@@ -75,7 +148,7 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 * **One-Click BIOS / G-Mode Health Check:** Read-only diagnostic displaying BIOS table mode, active mode register (`0x0C`/`0x0B`), supported mode hex codes, discovered `Fans` & `Sensors` IDs, `GetGMode` status, live temps/RPM, Admin elevation, install-path status, and SHA-256 config integrity.
 * **Anti-Spoofing App Lock:** Optional **Exact Executable Path** and **Authenticode Publisher CN** lock per rule.
 * **Hardened Native Install:**
-  * Compiles cleanly into ACL-locked `C:\Program Files\ThermSwitch` (`SYSTEM` + `Administrators` full, `Users` read/execute).
+  * Compiles locally on your machine from readable C# source (`ThermSwitchG15.cs`) into ACL-locked `C:\Program Files\ThermSwitch` (`SYSTEM` + `Administrators` full, `Users` read/execute).
   * `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` prevents DLL preloading/hijacking.
   * Local Authenticode self-signing (`CN=ThermSwitch Local Code Signing`).
   * Automatic `apps.json.bak` + `.sha256` backup and tamper recovery.
@@ -84,18 +157,19 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 ---
 
 ## Requirements
+
 * **Laptop:** Dell G15 5511 (or compatible Dell G-Series / Alienware `AWCCWmiMethodFunction` ACPI BIOS)
-* **OS:** Windows 11 (x64)
+* **OS:** Windows 11 (`x64`)
 * **Compiler:** Built-in Windows `.NET Framework 4.x` (`csc.exe`) — already included in Windows 11; zero external downloads or SDKs needed
 
 ---
 
 ## Installation & Updating
 
-1. Download [**`ThermSwitch-DellG15-5511-Win11.zip`**](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) (or grab it from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases)) and extract it into one folder (`ThermSwitch-DellG15-5511\`).
+1. Download [**`ThermSwitch-DellG15-5511-Win11.zip`**](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) (or grab a specific release from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases)) and extract it into one folder (`ThermSwitch-DellG15-5511\`).
 2. Double-click **`Install-ThermSwitchG15.bat`** and click **Yes** on the Windows UAC prompt.
 
-The installer stops any running instance, compiles `ThermSwitchG15.cs` natively with `csc.exe`, overwrites the files cleanly in `C:\Program Files\ThermSwitch` (reusing your existing local signing certificate and deleting temp build files so no extra storage is left behind), refreshes the Start Menu shortcut, **Installed Apps** entry, and silent elevated logon task (`--tray`), and preserves your existing `apps.json` rules and settings.
+**Updating over a previous version:** Just run the new `Install-ThermSwitchG15.bat` directly — no clean reinstall required. The installer stops any running instance, compiles `ThermSwitchG15.cs` natively with `csc.exe`, overwrites the files cleanly in `C:\Program Files\ThermSwitch` (reusing your existing local signing certificate and cleaning up temp build files so no extra disk space is left behind), refreshes your Start Menu shortcut, **Installed Apps** entry, and silent elevated logon task (`--tray`), and preserves your existing `apps.json` rules and settings.
 
 ---
 
@@ -137,6 +211,28 @@ The uninstaller stops `ThermSwitchG15.exe`, resets Dell BIOS G-Mode OFF and Bala
 
 ---
 
+## FAQ
+
+<details>
+<summary><strong>Why do both fans ramp up when the CPU hits ~85°C even if the GPU is cool (~30°C)?</strong></summary>
+
+This is completely normal on the Dell G15 5511. The CPU and GPU share linked copper heatpipes, so Dell's Embedded Controller ramps up both blowers based on the hottest chip to clear heat across the entire thermal assembly faster. ThermSwitch only switches Dell's stock BIOS profiles and never overrides Dell's native fan curves.
+</details>
+
+<details>
+<summary><strong>Why does Windows SmartScreen warn when running <code>Install-ThermSwitchG15.bat</code>?</strong></summary>
+
+ThermSwitch is a free, open-source project distributed without a commercial code-signing certificate. Every line of `Install-ThermSwitchG15.bat` and `ThermSwitchG15.cs` is plain-text and inspectable before compiling locally with Windows' built-in `csc.exe`. Always download the ZIP directly from official [GitHub Releases](https://github.com/Mr-A9667/Therm_Switcher/releases).
+</details>
+
+<details>
+<summary><strong>Do I need to uninstall the old version before updating?</strong></summary>
+
+No. Running the new `Install-ThermSwitchG15.bat` replaces the installed files in place in `C:\Program Files\ThermSwitch`, leaves zero duplicate files behind, and keeps your saved `apps.json` app rules and settings intact.
+</details>
+
+---
+
 ## Repository Structure (For Developers)
 
 * **Releases (`ThermSwitch-DellG15-5511-Win11.zip`):** Ready-to-install Windows 11 C# / `.bat` package for end users.
@@ -145,6 +241,22 @@ The uninstaller stops `ThermSwitchG15.exe`, resets Dell BIOS G-Mode OFF and Bala
   npm install
   npm run dev
   ```
+* **Verification Commands:**
+  ```bash
+  npx tsx --test src/utils/*.test.ts   # Run all unit & C# 5.0 syntax tests
+  npm run lint                         # TypeScript type-check
+  npm run build                        # Production Vite build
+  ```
+
+---
+
+## Security & Community
+
+* **Report a Bug:** Open a [Bug Report](https://github.com/Mr-A9667/Therm_Switcher/issues/new?template=bug_report.yml)
+* **Suggest a Feature:** Open a [Feature Request](https://github.com/Mr-A9667/Therm_Switcher/issues/new?template=feature_request.yml)
+* **Security Policy:** See [SECURITY.md](SECURITY.md) for supported versions, privilege scope, and private vulnerability reporting
+* **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, C# 5.0 rules, and PR guidelines
+* **Code of Conduct:** See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ---
 
