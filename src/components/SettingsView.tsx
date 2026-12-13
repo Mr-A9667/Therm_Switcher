@@ -8,12 +8,20 @@ import {
   FAILSAFE_GPU_TEMP_C,
   getWmiHexForPreset,
   GMODE_KEY_OPTIONS,
+  LOCK_QUIET_CPU_MAX_C,
+  LOCK_QUIET_GPU_MAX_C,
+  LOCK_QUIET_WAKE_CPU_C,
+  LOCK_QUIET_WAKE_GPU_C,
   OVERLAY_AUTOTUCK_OPTIONS,
   OVERLAY_CORNER_OPTIONS,
   OVERLAY_HOTKEY_OPTIONS,
   OverlayCorner,
   PRESET_CATALOG,
   PRESET_ORDER,
+  TEMP_AUTOBOOST_COOLDOWN_SECONDS,
+  TEMP_AUTOBOOST_CPU_HYSTERESIS_C,
+  TEMP_AUTOBOOST_GPU_HYSTERESIS_C,
+  TempAutoBoostPreset,
   ThermalPreset,
   ThermalSnapshot,
   WatcherSettings,
@@ -30,6 +38,9 @@ interface SettingsViewProps {
   settings: WatcherSettings;
   activePreset: ThermalPreset;
   sensors: ThermalSnapshot;
+  overlayOpen: boolean;
+  onPreviewOsd: () => void;
+  onToggleOverlay: () => void;
   onUpdateSettings: (patch: Partial<WatcherSettings>) => void;
   onResetDefaults: () => void;
 }
@@ -78,6 +89,9 @@ export function SettingsView({
   settings,
   activePreset,
   sensors,
+  overlayOpen,
+  onPreviewOsd,
+  onToggleOverlay,
   onUpdateSettings,
   onResetDefaults,
 }: SettingsViewProps) {
@@ -576,6 +590,173 @@ export function SettingsView({
             </div>
           </div>
         </div>
+
+        {/* Live OSD Capsule & Overlay Corner Preview Bar */}
+        <div className="flex flex-col gap-3 border-t border-[#1F2937] bg-[#0F1522] px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-[#F8FAFC]">
+              Preview OSD Capsule &amp; Overlay Corner
+            </p>
+            <p className="mt-0.5 text-xs text-[#94A3B8]">
+              Test the animated 1.5s OSD capsule or edge-tucking HUD live at{' '}
+              <span className="font-mono text-[#CBD5E1]">
+                {OVERLAY_CORNER_OPTIONS.find((opt) => opt.id === settings.overlayCorner)?.label ??
+                  settings.overlayCorner}
+              </span>
+              .
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="settings-preview-osd-btn"
+              onClick={onPreviewOsd}
+              className="rounded-md bg-[#2563EB] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#1D4ED8] whitespace-nowrap"
+            >
+              Preview OSD Toast
+            </button>
+            <button
+              type="button"
+              data-testid="settings-toggle-overlay-btn"
+              onClick={onToggleOverlay}
+              className="rounded-md border border-[#334155] bg-[#161E2E] px-3.5 py-2 text-xs font-medium text-[#F8FAFC] transition-colors hover:bg-[#1E293B] whitespace-nowrap"
+            >
+              {overlayOpen ? 'Close Overlay' : 'Preview Overlay'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Optional Temperature-Triggered Stock BIOS Preset Auto-Boost */}
+      <section className="rounded-lg border border-[#1F2937] bg-[#121826]">
+        <div className="border-b border-[#1F2937] px-6 py-4">
+          <h2 className="text-base font-semibold text-[#F8FAFC]">
+            Optional Temperature-Triggered Preset Auto-Boost
+          </h2>
+          <p className="mt-0.5 text-sm text-[#94A3B8]">
+            For unlisted heavy apps or games on AC power—uses only Dell&apos;s stock BIOS presets with hysteresis cool-down and zero custom fan curves.
+          </p>
+        </div>
+
+        <div className="p-6">
+          <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
+            <label className="flex cursor-pointer items-start gap-3">
+              <input
+                id="temp-autoboost-checkbox"
+                type="checkbox"
+                checked={settings.tempAutoBoostEnabled}
+                onChange={(e) =>
+                  onUpdateSettings({ tempAutoBoostEnabled: e.target.checked })
+                }
+                className="mt-0.5 h-4 w-4 rounded accent-[#3B82F6]"
+              />
+              <span>
+                <span className="block text-sm font-medium text-[#F8FAFC]">
+                  Enable temperature-triggered preset auto-boost (AC only)
+                </span>
+                <span className="mt-0.5 block text-xs text-[#94A3B8]">
+                  Switches to the selected stock Dell BIOS preset when sustained load stays hot, and reverts automatically after cooling below CPU {Math.max(40, settings.tempAutoBoostCpuC - TEMP_AUTOBOOST_CPU_HYSTERESIS_C)}°C &amp; GPU {Math.max(40, settings.tempAutoBoostGpuC - TEMP_AUTOBOOST_GPU_HYSTERESIS_C)}°C for {TEMP_AUTOBOOST_COOLDOWN_SECONDS}s.
+                </span>
+              </span>
+            </label>
+
+            <div className="w-full shrink-0 md:w-56">
+              <label htmlFor="temp-autoboost-preset-select" className="block text-xs font-medium text-[#94A3B8]">
+                Boost Target Preset
+              </label>
+              <select
+                id="temp-autoboost-preset-select"
+                value={settings.tempAutoBoostPreset}
+                disabled={!settings.tempAutoBoostEnabled}
+                onChange={(e) =>
+                  onUpdateSettings({ tempAutoBoostPreset: e.target.value as TempAutoBoostPreset })
+                }
+                className="mt-1.5 w-full rounded-md border border-[#334155] bg-[#0B0F17] px-3 py-2 text-sm text-[#F8FAFC] focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+              >
+                <option value="performance">
+                  Performance ({getWmiHexForPreset('performance', settings.wmiTable)})
+                </option>
+                <option value="g_mode">
+                  G-Mode ({getWmiHexForPreset('g_mode', settings.wmiTable)})
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <div className={`mt-6 grid grid-cols-1 gap-6 md:grid-cols-3 ${!settings.tempAutoBoostEnabled ? 'opacity-50' : ''}`}>
+            <div>
+              <div className="flex items-center justify-between gap-2 text-sm">
+                <label htmlFor="temp-autoboost-cpu" className="font-medium text-[#E2E8F0] whitespace-nowrap">
+                  CPU Trigger Temp
+                </label>
+                <span className="font-mono text-xs text-[#CBD5E1] tabular-nums" data-testid="temp-autoboost-cpu-value">
+                  {settings.tempAutoBoostCpuC}°C
+                </span>
+              </div>
+              <input
+                id="temp-autoboost-cpu"
+                type="range"
+                min={70}
+                max={95}
+                step={1}
+                disabled={!settings.tempAutoBoostEnabled}
+                value={settings.tempAutoBoostCpuC}
+                onChange={(e) =>
+                  onUpdateSettings({ tempAutoBoostCpuC: Number(e.target.value) })
+                }
+                className="mt-2 w-full accent-[#3B82F6]"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2 text-sm">
+                <label htmlFor="temp-autoboost-gpu" className="font-medium text-[#E2E8F0] whitespace-nowrap">
+                  GPU Trigger Temp
+                </label>
+                <span className="font-mono text-xs text-[#CBD5E1] tabular-nums" data-testid="temp-autoboost-gpu-value">
+                  {settings.tempAutoBoostGpuC}°C
+                </span>
+              </div>
+              <input
+                id="temp-autoboost-gpu"
+                type="range"
+                min={65}
+                max={85}
+                step={1}
+                disabled={!settings.tempAutoBoostEnabled}
+                value={settings.tempAutoBoostGpuC}
+                onChange={(e) =>
+                  onUpdateSettings({ tempAutoBoostGpuC: Number(e.target.value) })
+                }
+                className="mt-2 w-full accent-[#3B82F6]"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2 text-sm">
+                <label htmlFor="temp-autoboost-hold" className="font-medium text-[#E2E8F0] whitespace-nowrap">
+                  Sustained Hot Hold
+                </label>
+                <span className="font-mono text-xs text-[#CBD5E1] tabular-nums" data-testid="temp-autoboost-hold-value">
+                  {settings.tempAutoBoostHoldSeconds}s
+                </span>
+              </div>
+              <input
+                id="temp-autoboost-hold"
+                type="range"
+                min={3}
+                max={30}
+                step={1}
+                disabled={!settings.tempAutoBoostEnabled}
+                value={settings.tempAutoBoostHoldSeconds}
+                onChange={(e) =>
+                  onUpdateSettings({ tempAutoBoostHoldSeconds: Number(e.target.value) })
+                }
+                className="mt-2 w-full accent-[#3B82F6]"
+              />
+            </div>
+          </div>
+        </div>
       </section>
 
       {/* Process Watcher, AC Power Reaction, Wake Re-Sync & BIOS Fail-Safes */}
@@ -704,26 +885,52 @@ export function SettingsView({
                 />
               </div>
 
-              <div>
-                <label htmlFor="battery-fallback-select" className="block text-sm font-medium text-[#E2E8F0]">
-                  Unplugged / Battery Fallback Profile
-                </label>
-                <select
-                  id="battery-fallback-select"
-                  value={settings.batteryFallbackPreset}
-                  disabled={!settings.instantAcPowerReaction && !settings.skipOnBattery}
-                  onChange={(e) =>
-                    onUpdateSettings({ batteryFallbackPreset: e.target.value as ThermalPreset })
-                  }
-                  className="mt-2 w-full rounded-md border border-[#334155] bg-[#0B0F17] px-3 py-2 text-sm text-[#F8FAFC] focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
-                >
-                  {EXIT_RETURN_PRESETS.map((preset) => (
-                    <option key={preset} value={preset}>
-                      {PRESET_CATALOG[preset].label} ({getWmiHexForPreset(preset, settings.wmiTable)})
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="battery-fallback-select" className="block text-sm font-medium text-[#E2E8F0]">
+                    Unplugged App Fallback
+                  </label>
+                  <select
+                    id="battery-fallback-select"
+                    value={settings.batteryFallbackPreset}
+                    disabled={!settings.instantAcPowerReaction && !settings.skipOnBattery}
+                    onChange={(e) =>
+                      onUpdateSettings({ batteryFallbackPreset: e.target.value as ThermalPreset })
+                    }
+                    className="mt-2 w-full rounded-md border border-[#334155] bg-[#0B0F17] px-3 py-2 text-sm text-[#F8FAFC] focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+                  >
+                    {EXIT_RETURN_PRESETS.map((preset) => (
+                      <option key={preset} value={preset}>
+                        {PRESET_CATALOG[preset].label} ({getWmiHexForPreset(preset, settings.wmiTable)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="battery-idle-select" className="block text-sm font-medium text-[#E2E8F0]">
+                    On-Battery Idle Profile
+                  </label>
+                  <select
+                    id="battery-idle-select"
+                    value={settings.batteryIdlePreset}
+                    disabled={!settings.instantAcPowerReaction}
+                    onChange={(e) =>
+                      onUpdateSettings({ batteryIdlePreset: e.target.value as ThermalPreset })
+                    }
+                    className="mt-2 w-full rounded-md border border-[#334155] bg-[#0B0F17] px-3 py-2 text-sm text-[#F8FAFC] focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+                  >
+                    {EXIT_RETURN_PRESETS.map((preset) => (
+                      <option key={preset} value={preset}>
+                        {PRESET_CATALOG[preset].label} ({getWmiHexForPreset(preset, settings.wmiTable)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
+              <p className="text-xs text-[#94A3B8]">
+                App Fallback drops Performance/G-Mode on unplug; Battery Idle sets your unplugged desktop profile (e.g. Quiet on battery, Balanced on AC).
+              </p>
             </div>
 
             <div className="space-y-3.5">
@@ -761,6 +968,24 @@ export function SettingsView({
                   </span>
                   <span className="mt-0.5 block text-xs text-[#94A3B8]">
                     Re-applies your active BIOS thermal profile when waking from Modern Standby so Dell&apos;s EC stays in sync.
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-3">
+                <input
+                  id="lock-screen-auto-quiet-checkbox"
+                  type="checkbox"
+                  checked={settings.lockScreenAutoQuiet}
+                  onChange={(e) => onUpdateSettings({ lockScreenAutoQuiet: e.target.checked })}
+                  className="mt-0.5 h-4 w-4 rounded accent-[#3B82F6]"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-[#F8FAFC]">
+                    Lock-screen auto-quiet on Win+L (temperature-gated)
+                  </span>
+                  <span className="mt-0.5 block text-xs text-[#94A3B8]">
+                    Drops to Quiet when locked only if cool (≤ {LOCK_QUIET_CPU_MAX_C}°C CPU / ≤ {LOCK_QUIET_GPU_MAX_C}°C GPU). Keeps cooling if hot and immediately restores cooling at {LOCK_QUIET_WAKE_CPU_C}°C CPU / {LOCK_QUIET_WAKE_GPU_C}°C GPU or on unlock.
                   </span>
                 </span>
               </label>

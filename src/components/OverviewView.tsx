@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Layers, Pause, Play, RotateCcw, Square, ArrowRight, AppWindow, Keyboard } from 'lucide-react';
+import { Flame, Layers, Pause, Play, RotateCcw, Square, ArrowRight, AppWindow, Keyboard } from 'lucide-react';
 import {
   AppRule,
   DELL_G15_5511_HARDWARE,
@@ -20,6 +20,12 @@ import {
   getWindowsPowerModeLabel,
   PresetResolution,
 } from '../utils/presetEngine';
+import {
+  buildSparklinePaths,
+  computeThermalGauge,
+  getAppMonogram,
+  PRESET_ACCENTS,
+} from '../utils/presetVisuals';
 import { PresetLabel } from './PresetLabel';
 
 interface OverviewViewProps {
@@ -35,9 +41,15 @@ interface OverviewViewProps {
   pendingExitPreset: ThermalPreset | null;
   displayedPreset: ThermalPreset;
   sensors: ThermalSnapshot;
+  thermalHistory: { cpu: number[]; gpu: number[] };
   resolution: PresetResolution;
   transitions: TransitionEvent[];
   overlayOpen: boolean;
+  simulatedHeatLoad: boolean;
+  tempBoostActive: boolean;
+  tempBoostPendingSeconds: number;
+  tempBoostCooldownSeconds: number;
+  onToggleSimulatedHeat: () => void;
   onToggleOverlay: () => void;
   onToggleGModeKey: () => void;
   onToggleAutoSwitchPaused: () => void;
@@ -64,9 +76,15 @@ export function OverviewView({
   pendingExitPreset,
   displayedPreset,
   sensors,
+  thermalHistory,
   resolution,
   transitions,
   overlayOpen,
+  simulatedHeatLoad,
+  tempBoostActive,
+  tempBoostPendingSeconds,
+  tempBoostCooldownSeconds,
+  onToggleSimulatedHeat,
   onToggleOverlay,
   onToggleGModeKey,
   onToggleAutoSwitchPaused,
@@ -98,73 +116,184 @@ export function OverviewView({
     return PRESET_CATALOG[target].label;
   };
 
+  const activeAccent = PRESET_ACCENTS[displayedPreset];
+  const cpuWarnC = settings.tempAutoBoostEnabled ? settings.tempAutoBoostCpuC : 78;
+  const gpuWarnC = settings.tempAutoBoostEnabled ? settings.tempAutoBoostGpuC : 70;
+  const cpuGauge = computeThermalGauge(sensors.cpuTempC, cpuWarnC, FAILSAFE_CPU_TEMP_C - 5);
+  const gpuGauge = computeThermalGauge(sensors.gpuTempC, gpuWarnC, FAILSAFE_GPU_TEMP_C - 4);
+  const cpuSpark = buildSparklinePaths(thermalHistory.cpu, 72, 24, 30, 100);
+  const gpuSpark = buildSparklinePaths(thermalHistory.gpu, 72, 24, 30, 95);
+
   return (
     <div className="space-y-6">
       {/* Top 4-column Dark Thermal & Exact Fan RPM Summary Strip */}
-      <section aria-label="Dell G15 5511 live thermal overview" className="rounded-lg border border-[#1F2937] bg-[#121826]">
+      <section
+        aria-label="Dell G15 5511 live thermal overview"
+        className="overflow-hidden rounded-lg border border-[#1F2937] bg-[#121826] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]"
+      >
         <div className="grid grid-cols-1 divide-y divide-[#1F2937] sm:grid-cols-2 sm:divide-y-0 sm:divide-x lg:grid-cols-4">
-          <div className="p-5">
-            <p className="text-xs font-medium text-[#94A3B8]">Active Profile</p>
-            <div className="mt-2" data-testid="active-preset-readout">
-              <PresetLabel
-                preset={displayedPreset}
-                wmiTable={settings.wmiTable}
-                showCode
-                size="lg"
-              />
+          <div className="relative overflow-hidden p-5">
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] ${activeAccent.topBarClass}`}
+            />
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-x-0 top-0 h-16 ${activeAccent.glowClass}`}
+            />
+            <div className="relative">
+              <p className="text-xs font-medium text-[#94A3B8]">Active Profile</p>
+              <div className="mt-2" data-testid="active-preset-readout">
+                <PresetLabel
+                  preset={displayedPreset}
+                  wmiTable={settings.wmiTable}
+                  showCode
+                  size="lg"
+                />
+              </div>
+              <p className="mt-1.5 text-xs text-[#94A3B8]">
+                {inLaunchGrace ? (
+                  <span className="font-mono tabular-nums text-[#60A5FA]" data-testid="launch-grace-status">
+                    Switching to {PRESET_CATALOG[resolution.activePreset].label} in {launchGraceRemaining}s
+                  </span>
+                ) : tempBoostActive ? (
+                  <span className="font-mono tabular-nums text-[#FBBF24]" data-testid="temp-boost-status">
+                    {tempBoostCooldownSeconds > 0
+                      ? `Temp Boost · Reverting in ${tempBoostCooldownSeconds}s`
+                      : 'Temp Auto-Boost active'}
+                  </span>
+                ) : tempBoostPendingSeconds > 0 ? (
+                  <span className="font-mono tabular-nums text-[#FBBF24]" data-testid="temp-boost-status">
+                    Temp Auto-Boost in {tempBoostPendingSeconds}s
+                  </span>
+                ) : cooldownRemaining > 0 ? (
+                  <span className="font-mono tabular-nums text-[#FBBF24]">
+                    Restoring {PRESET_CATALOG[cooldownTarget].label} in {cooldownRemaining}s
+                  </span>
+                ) : autoSwitchPaused && !manualOverride ? (
+                  <span className="text-[#FBBF24]">Auto-switch paused</span>
+                ) : manualOverride ? (
+                  'Manual profile · Stock BIOS limits'
+                ) : resolution.isAppActive ? (
+                  resolution.batteryBlocked
+                    ? 'Stepped down on battery'
+                    : `${resolution.matchedRules.length} watched ${resolution.matchedRules.length === 1 ? 'app' : 'apps'} running`
+                ) : settings.syncWindowsPowerMode ? (
+                  `Win Power: ${getWindowsPowerModeLabel(displayedPreset)}`
+                ) : (
+                  'Windows 11 Installed App · No OC'
+                )}
+              </p>
             </div>
-            <p className="mt-1.5 text-xs text-[#94A3B8]">
-              {inLaunchGrace ? (
-                <span className="font-mono tabular-nums text-[#60A5FA]" data-testid="launch-grace-status">
-                  Switching to {PRESET_CATALOG[resolution.activePreset].label} in {launchGraceRemaining}s
-                </span>
-              ) : cooldownRemaining > 0 ? (
-                <span className="font-mono tabular-nums text-[#FBBF24]">
-                  Restoring {PRESET_CATALOG[cooldownTarget].label} in {cooldownRemaining}s
-                </span>
-              ) : autoSwitchPaused && !manualOverride ? (
-                <span className="text-[#FBBF24]">Auto-switch paused</span>
-              ) : manualOverride ? (
-                'Manual profile · Stock BIOS limits'
-              ) : resolution.isAppActive ? (
-                resolution.batteryBlocked
-                  ? 'Stepped down on battery'
-                  : `${resolution.matchedRules.length} watched ${resolution.matchedRules.length === 1 ? 'app' : 'apps'} running`
-              ) : settings.syncWindowsPowerMode ? (
-                `Win Power: ${getWindowsPowerModeLabel(displayedPreset)}`
-              ) : (
-                'Windows 11 Installed App · No OC'
-              )}
-            </p>
           </div>
 
           <div className="p-5">
             <p className="text-xs font-medium text-[#94A3B8]">CPU · i5-11260H</p>
-            <div className="mt-2 flex items-baseline gap-3" data-testid="cpu-metrics-readout">
-              <span className="font-mono text-2xl font-semibold tracking-tight text-[#F8FAFC] tabular-nums">
-                {sensors.cpuTempC}°C
-              </span>
-              <span className="font-mono text-sm text-[#94A3B8] tabular-nums whitespace-nowrap">
-                {formatRpm(sensors.cpuFanRpm)}
-              </span>
+            <div className="mt-2 flex items-center justify-between gap-2" data-testid="cpu-metrics-readout">
+              <div className="flex items-baseline gap-2.5">
+                <span className="font-mono text-2xl font-semibold tracking-tight text-[#F8FAFC] tabular-nums">
+                  {sensors.cpuTempC}°C
+                </span>
+                <span className="font-mono text-sm text-[#94A3B8] tabular-nums whitespace-nowrap">
+                  {formatRpm(sensors.cpuFanRpm)}
+                </span>
+              </div>
+              <svg
+                width="72"
+                height="24"
+                viewBox="0 0 72 24"
+                aria-hidden="true"
+                className="shrink-0 overflow-visible opacity-85"
+              >
+                {cpuSpark.areaPath && (
+                  <path d={cpuSpark.areaPath} fill={cpuGauge.barColorHex} fillOpacity="0.14" />
+                )}
+                {cpuSpark.linePath && (
+                  <path
+                    d={cpuSpark.linePath}
+                    fill="none"
+                    stroke={cpuGauge.strokeColorHex}
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                )}
+              </svg>
             </div>
-            <p className="mt-1.5 text-xs text-[#94A3B8]">
-              CPU temperature & exact BIOS CPU fan RPM
+            <svg
+              width="100%"
+              height="3"
+              aria-hidden="true"
+              className="mt-2.5 block rounded-full"
+              data-testid="cpu-thermal-bar"
+            >
+              <rect x="0" y="0" width="100%" height="3" rx="1.5" fill="#1E293B" />
+              <rect
+                x="0"
+                y="0"
+                width={`${cpuGauge.percent}%`}
+                height="3"
+                rx="1.5"
+                fill={cpuGauge.barColorHex}
+              />
+            </svg>
+            <p className="mt-1.5 text-xs text-[#94A3B8] whitespace-nowrap">
+              CPU temp · Exact BIOS fan RPM
             </p>
           </div>
 
           <div className="p-5">
             <p className="text-xs font-medium text-[#94A3B8]">GPU · RTX 3050 4 GB</p>
-            <div className="mt-2 flex items-baseline gap-3" data-testid="gpu-metrics-readout">
-              <span className="font-mono text-2xl font-semibold tracking-tight text-[#F8FAFC] tabular-nums">
-                {sensors.gpuTempC}°C
-              </span>
-              <span className="font-mono text-sm text-[#94A3B8] tabular-nums whitespace-nowrap">
-                {formatRpm(sensors.videoFanRpm)}
-              </span>
+            <div className="mt-2 flex items-center justify-between gap-2" data-testid="gpu-metrics-readout">
+              <div className="flex items-baseline gap-2.5">
+                <span className="font-mono text-2xl font-semibold tracking-tight text-[#F8FAFC] tabular-nums">
+                  {sensors.gpuTempC}°C
+                </span>
+                <span className="font-mono text-sm text-[#94A3B8] tabular-nums whitespace-nowrap">
+                  {formatRpm(sensors.videoFanRpm)}
+                </span>
+              </div>
+              <svg
+                width="72"
+                height="24"
+                viewBox="0 0 72 24"
+                aria-hidden="true"
+                className="shrink-0 overflow-visible opacity-85"
+              >
+                {gpuSpark.areaPath && (
+                  <path d={gpuSpark.areaPath} fill={gpuGauge.barColorHex} fillOpacity="0.14" />
+                )}
+                {gpuSpark.linePath && (
+                  <path
+                    d={gpuSpark.linePath}
+                    fill="none"
+                    stroke={gpuGauge.strokeColorHex}
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                )}
+              </svg>
             </div>
-            <p className="mt-1.5 text-xs text-[#94A3B8]">
-              GPU temperature & exact BIOS Video fan RPM
+            <svg
+              width="100%"
+              height="3"
+              aria-hidden="true"
+              className="mt-2.5 block rounded-full"
+              data-testid="gpu-thermal-bar"
+            >
+              <rect x="0" y="0" width="100%" height="3" rx="1.5" fill="#1E293B" />
+              <rect
+                x="0"
+                y="0"
+                width={`${gpuGauge.percent}%`}
+                height="3"
+                rx="1.5"
+                fill={gpuGauge.barColorHex}
+              />
+            </svg>
+            <p className="mt-1.5 text-xs text-[#94A3B8] whitespace-nowrap">
+              GPU temp · Exact BIOS fan RPM
             </p>
           </div>
 
@@ -184,7 +313,7 @@ export function OverviewView({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <section
           aria-labelledby="simulator-heading"
-          className="rounded-lg border border-[#1F2937] bg-[#121826] lg:col-span-8"
+          className="rounded-lg border border-[#1F2937] bg-[#121826] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] lg:col-span-8"
         >
           <div className="flex flex-col gap-3 border-b border-[#1F2937] px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
@@ -196,6 +325,22 @@ export function OverviewView({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {settings.tempAutoBoostEnabled && (
+                <button
+                  type="button"
+                  onClick={onToggleSimulatedHeat}
+                  aria-pressed={simulatedHeatLoad}
+                  data-testid="simulate-heat-button"
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    simulatedHeatLoad
+                      ? 'border-[#F59E0B]/60 bg-[#B45309]/25 text-[#FDE68A]'
+                      : 'border-[#334155] bg-[#161E2E] text-[#E2E8F0] hover:border-[#475569] hover:text-white'
+                  }`}
+                >
+                  <Flame className="h-3.5 w-3.5" />
+                  {simulatedHeatLoad ? 'Cool Down' : 'Simulate Heat'}
+                </button>
+              )}
               {settings.enableGModeKey && (
                 <button
                   type="button"
@@ -356,9 +501,15 @@ export function OverviewView({
             <span>
               {inLaunchGrace
                 ? `Launch grace: waiting ${launchGraceRemaining}s before switching to ${PRESET_CATALOG[resolution.activePreset].label} (cancels if app closes early).`
-                : cooldownRemaining > 0
-                  ? `All watched apps closed. Holding ${PRESET_CATALOG[displayedPreset].label} for ${cooldownRemaining}s before switching to ${PRESET_CATALOG[cooldownTarget].label}.`
-                  : resolution.reason}
+                : tempBoostActive
+                  ? tempBoostCooldownSeconds > 0
+                    ? `Temp Auto-Boost cooling down: reverting to ${PRESET_CATALOG[resolution.activePreset].label} in ${tempBoostCooldownSeconds}s.`
+                    : `Temp Auto-Boost active: sustained heat above ${settings.tempAutoBoostCpuC}°C CPU / ${settings.tempAutoBoostGpuC}°C GPU boosted to ${PRESET_CATALOG[settings.tempAutoBoostPreset].label}.`
+                  : tempBoostPendingSeconds > 0
+                    ? `Sustained heat detected (${sensors.cpuTempC}°C CPU / ${sensors.gpuTempC}°C GPU): boosting to ${PRESET_CATALOG[settings.tempAutoBoostPreset].label} in ${tempBoostPendingSeconds}s.`
+                    : cooldownRemaining > 0
+                      ? `All watched apps closed. Holding ${PRESET_CATALOG[displayedPreset].label} for ${cooldownRemaining}s before switching to ${PRESET_CATALOG[cooldownTarget].label}.`
+                      : resolution.reason}
             </span>
             <span className="font-mono text-xs text-[#64748B] tabular-nums">
               BIOS ACPI: {getWmiHexForPreset(displayedPreset, settings.wmiTable)}
@@ -366,6 +517,9 @@ export function OverviewView({
                 ? ` · Win Power: ${getWindowsPowerModeLabel(displayedPreset)}`
                 : ''}
               {settings.biosFailSafeGuard ? ` · Fail-Safe ${FAILSAFE_CPU_TEMP_C}°C/${FAILSAFE_GPU_TEMP_C}°C` : ''}
+              {settings.tempAutoBoostEnabled
+                ? ` · Temp Boost ${settings.tempAutoBoostCpuC}°C/${settings.tempAutoBoostGpuC}°C → ${PRESET_CATALOG[settings.tempAutoBoostPreset].label}`
+                : ''}
             </span>
           </div>
 
@@ -407,12 +561,22 @@ export function OverviewView({
                         }`}
                       >
                         <td className="py-3 pl-6 pr-3 font-medium text-[#F1F5F9]">
-                          {rule.name}
-                          {isRunning && (
-                            <span className="ml-2 text-xs font-normal text-[#60A5FA]">
-                              · Running
+                          <div className="flex items-center gap-2.5">
+                            <span
+                              aria-hidden="true"
+                              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[#263246] bg-[#161E2E] font-mono text-[11px] font-semibold text-[#94A3B8]"
+                            >
+                              {getAppMonogram(rule.name, rule.executable)}
                             </span>
-                          )}
+                            <span>
+                              {rule.name}
+                              {isRunning && (
+                                <span className="ml-2 text-xs font-normal text-[#60A5FA]">
+                                  · Running
+                                </span>
+                              )}
+                            </span>
+                          </div>
                         </td>
                         <td className="px-3 py-3 font-mono text-xs text-[#94A3B8]">
                           {rule.executable}
@@ -464,7 +628,7 @@ export function OverviewView({
         {/* Right column: System Tray Hover Preview + Switch Log + Installed Windows 11 Boundary */}
         <div className="space-y-6 lg:col-span-4">
           {/* Interactive Minimized System Tray Hover Preview */}
-          <section className="rounded-lg border border-[#1F2937] bg-[#121826] p-5">
+          <section className="rounded-lg border border-[#1F2937] bg-[#121826] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-[#F8FAFC]">
                 Minimized System Tray Hover
@@ -513,7 +677,7 @@ export function OverviewView({
           {/* Local Switch Log */}
           <section
             aria-labelledby="transitions-heading"
-            className="rounded-lg border border-[#1F2937] bg-[#121826]"
+            className="rounded-lg border border-[#1F2937] bg-[#121826] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]"
           >
             <div className="flex items-center justify-between border-b border-[#1F2937] px-5 py-4">
               <h2 id="transitions-heading" className="text-sm font-semibold text-[#F8FAFC]">
@@ -555,7 +719,7 @@ export function OverviewView({
           </section>
 
           {/* Installed Windows 11 App Boundary */}
-          <section className="rounded-lg border border-[#1F2937] bg-[#121826] p-5">
+          <section className="rounded-lg border border-[#1F2937] bg-[#121826] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]">
             <h2 className="text-sm font-semibold text-[#F8FAFC]">
               Hardened Windows 11 App · BIOS-Safe
             </h2>

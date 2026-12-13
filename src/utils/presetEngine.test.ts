@@ -14,6 +14,8 @@ import {
   shouldStartLaunchGrace,
   verifyExecutableIdentity,
   buildBiosHealthCheckReport,
+  evaluateTempAutoBoost,
+  evaluateLockScreenAutoQuiet,
 } from './presetEngine';
 import { AppRule, DEFAULT_SETTINGS, PRESET_ORDER } from '../types';
 
@@ -315,3 +317,279 @@ test('buildBiosHealthCheckReport reports read-only Dell G15 5511 BIOS WMI, SetGM
   assert.match(report.securityLine, /Program Files Self-Check ON/);
   assert.match(report.securityLine, /SHA-256 ON/);
 });
+
+test('batteryIdlePreset provides dedicated unplugged idle profile distinct from batteryFallbackPreset', () => {
+  // Idle on battery with batteryIdlePreset = quiet, batteryFallbackPreset = balanced, idlePreset = balanced
+  const batteryIdle = resolveActivePreset({
+    runningExecutables: [],
+    rules: sampleRules,
+    settings: {
+      ...DEFAULT_SETTINGS,
+      idlePreset: 'balanced',
+      batteryIdlePreset: 'quiet',
+      batteryFallbackPreset: 'balanced',
+      instantAcPowerReaction: true,
+    },
+    onBattery: true,
+    currentSensors: { cpuTempC: 45, gpuTempC: 40 },
+  });
+  assert.equal(batteryIdle.activePreset, 'quiet');
+  assert.match(batteryIdle.reason, /Active battery idle profile: Quiet/i);
+
+  // When a watched heavy app launches on battery, batteryFallbackPreset governs the app fallback
+  const batteryApp = resolveActivePreset({
+    runningExecutables: ['Cyberpunk2077.exe'],
+    rules: sampleRules,
+    settings: {
+      ...DEFAULT_SETTINGS,
+      idlePreset: 'quiet',
+      batteryIdlePreset: 'quiet',
+      batteryFallbackPreset: 'balanced',
+      instantAcPowerReaction: true,
+    },
+    onBattery: true,
+    currentSensors: { cpuTempC: 50, gpuTempC: 45 },
+  });
+  assert.equal(batteryApp.activePreset, 'balanced');
+  assert.equal(batteryApp.batteryBlocked, true);
+
+  // On AC power with no apps running, regular idlePreset governs
+  const acIdle = resolveActivePreset({
+    runningExecutables: [],
+    rules: sampleRules,
+    settings: {
+      ...DEFAULT_SETTINGS,
+      idlePreset: 'balanced',
+      batteryIdlePreset: 'quiet',
+      batteryFallbackPreset: 'quiet',
+      instantAcPowerReaction: true,
+    },
+    onBattery: false,
+    currentSensors: { cpuTempC: 45, gpuTempC: 40 },
+  });
+  assert.equal(acIdle.activePreset, 'balanced');
+});
+
+test('evaluateTempAutoBoost requires sustained hold before boosting and hysteresis cool-down before reverting', () => {
+  const baseParams = {
+    enabled: true,
+    boostPreset: 'performance' as const,
+    cpuThresholdC: 85,
+    gpuThresholdC: 75,
+    holdSeconds: 5,
+    cooldownSeconds: 15,
+    nowMs: 100000,
+    currentPreset: 'balanced' as const,
+    watchedAppActive: false,
+    onBattery: false,
+    batteryGuardActive: true,
+    autoSwitchPaused: false,
+    manualGModeHold: false,
+    prevState: { active: false, hotSinceMs: null, coolSinceMs: null },
+  };
+
+  // 1. Mild temperature: no boost, no timer started
+  const mild = evaluateTempAutoBoost({
+    ...baseParams,
+    sensors: { cpuTempC: 70, gpuTempC: 60 },
+  });
+  assert.equal(mild.action, 'none');
+  assert.equal(mild.state.active, false);
+  assert.equal(mild.state.hotSinceMs, null);
+
+  // 2. Temperature spike above CPU threshold: timer starts, but does not boost immediately
+  const spike1 = evaluateTempAutoBoost({
+    ...baseParams,
+    sensors: { cpuTempC: 86, gpuTempC: 60 },
+    nowMs: 100000,
+  });
+  assert.equal(spike1.action, 'none');
+  assert.equal(spike1.state.active, false);
+  assert.equal(spike1.state.hotSinceMs, 100000);
+
+  // 3. 2 seconds later (still within 5s hold window): still holding
+  const spike2 = evaluateTempAutoBoost({
+    ...baseParams,
+    sensors: { cpuTempC: 87, gpuTempC: 62 },
+    nowMs: 102000,
+    prevState: spike1.state,
+  });
+  assert.equal(spike2.action, 'none');
+  assert.equal(spike2.state.active, false);
+  assert.equal(spike2.state.hotSinceMs, 100000);
+
+  // 4. 5 seconds sustained hot: triggers boost to Performance!
+  const boosted = evaluateTempAutoBoost({
+    ...baseParams,
+    sensors: { cpuTempC: 88, gpuTempC: 65 },
+    nowMs: 105000,
+    prevState: spike2.state,
+  });
+  assert.equal(boosted.action, 'boost');
+  assert.equal(boosted.targetPreset, 'performance');
+  assert.equal(boosted.state.active, true);
+
+  // 5. While boosted, temperatures drop slightly to 80°C (above cool target 85 - 12 = 73°C): holds boost
+  const warmHold = evaluateTempAutoBoost({
+    ...baseParams,
+    currentPreset: 'performance' as const,
+    sensors: { cpuTempC: 80, gpuTempC: 70 },
+    nowMs: 110000,
+    prevState: boosted.state,
+  });
+  assert.equal(warmHold.action, 'none');
+  assert.equal(warmHold.state.active, true);
+  assert.equal(warmHold.state.coolSinceMs, null);
+
+  // 6. Temperatures cool below hysteresis targets (CPU <= 73°C and GPU <= 65°C): cool timer begins
+  const cooled1 = evaluateTempAutoBoost({
+    ...baseParams,
+    currentPreset: 'performance' as const,
+    sensors: { cpuTempC: 70, gpuTempC: 62 },
+    nowMs: 120000,
+    prevState: warmHold.state,
+  });
+  assert.equal(cooled1.action, 'none');
+  assert.equal(cooled1.state.active, true);
+  assert.equal(cooled1.state.coolSinceMs, 120000);
+
+  // 7. 10s into 15s cooldown: still active
+  const cooled2 = evaluateTempAutoBoost({
+    ...baseParams,
+    currentPreset: 'performance' as const,
+    sensors: { cpuTempC: 69, gpuTempC: 60 },
+    nowMs: 130000,
+    prevState: cooled1.state,
+  });
+  assert.equal(cooled2.action, 'none');
+  assert.equal(cooled2.state.active, true);
+
+  // 8. 15s of sustained cool temperatures: auto-reverts!
+  const reverted = evaluateTempAutoBoost({
+    ...baseParams,
+    currentPreset: 'performance' as const,
+    sensors: { cpuTempC: 68, gpuTempC: 58 },
+    nowMs: 135000,
+    prevState: cooled2.state,
+  });
+  assert.equal(reverted.action, 'revert');
+  assert.equal(reverted.state.active, false);
+
+  // 9. Safety guards: battery power or watched app cancels boost immediately
+  const onBat = evaluateTempAutoBoost({
+    ...baseParams,
+    onBattery: true,
+    batteryGuardActive: true,
+    sensors: { cpuTempC: 90, gpuTempC: 80 },
+    prevState: boosted.state,
+  });
+  assert.equal(onBat.state.active, false);
+
+  const watchedApp = evaluateTempAutoBoost({
+    ...baseParams,
+    watchedAppActive: true,
+    sensors: { cpuTempC: 90, gpuTempC: 80 },
+    prevState: boosted.state,
+  });
+  assert.equal(watchedApp.state.active, false);
+});
+
+test('evaluateLockScreenAutoQuiet only quiets when cool, keeps cooling when locked hot, wakes cooling on heat spikes, and restores on unlock', () => {
+  const base = {
+    enabled: true,
+    isLocked: true,
+    lockQuietActive: false,
+    currentPreset: 'balanced' as const,
+    presetBeforeLock: 'balanced' as const,
+    watchedAppActive: false,
+    autoSwitchPaused: false,
+    manualGModeHold: false,
+    tempAutoBoostActive: false,
+  };
+
+  // 1. Locked right after gaming while CPU is still hot (78°C): MUST keep active cooling
+  const lockedHot = evaluateLockScreenAutoQuiet({
+    ...base,
+    sensors: { cpuTempC: 78, gpuTempC: 64 },
+  });
+  assert.equal(lockedHot.action, 'none');
+  assert.equal(lockedHot.nextLockQuietActive, false);
+
+  // 2. Locked with cool CPU but hot GPU (62°C > 58°C): MUST keep active cooling
+  const lockedGpuWarm = evaluateLockScreenAutoQuiet({
+    ...base,
+    sensors: { cpuTempC: 60, gpuTempC: 62 },
+  });
+  assert.equal(lockedGpuWarm.action, 'none');
+  assert.equal(lockedGpuWarm.nextLockQuietActive, false);
+
+  // 3. Invalid/unavailable CPU telemetry (0°C): never blindly throttle to Quiet
+  const invalidSensors = evaluateLockScreenAutoQuiet({
+    ...base,
+    sensors: { cpuTempC: 0, gpuTempC: 0 },
+  });
+  assert.equal(invalidSensors.action, 'none');
+  assert.equal(invalidSensors.nextLockQuietActive, false);
+
+  // 4. Temps cool down (CPU 58°C <= 65°C, GPU 49°C <= 58°C): safely enters Quiet
+  const cooledDown = evaluateLockScreenAutoQuiet({
+    ...base,
+    sensors: { cpuTempC: 58, gpuTempC: 49 },
+  });
+  assert.equal(cooledDown.action, 'enter_quiet');
+  assert.equal(cooledDown.targetPreset, 'quiet');
+  assert.equal(cooledDown.nextLockQuietActive, true);
+
+  // 5. Sleeping dGPU (0°C) with cool CPU (52°C): enters Quiet cleanly
+  const sleepingDgpu = evaluateLockScreenAutoQuiet({
+    ...base,
+    sensors: { cpuTempC: 52, gpuTempC: 0 },
+  });
+  assert.equal(sleepingDgpu.action, 'enter_quiet');
+  assert.equal(sleepingDgpu.targetPreset, 'quiet');
+
+  // 6. While locked in Quiet, mild bump to 70°C stays in Quiet (hysteresis prevents flapping)
+  const mildBump = evaluateLockScreenAutoQuiet({
+    ...base,
+    lockQuietActive: true,
+    currentPreset: 'quiet',
+    sensors: { cpuTempC: 70, gpuTempC: 55 },
+  });
+  assert.equal(mildBump.action, 'none');
+  assert.equal(mildBump.nextLockQuietActive, true);
+
+  // 7. While locked in Quiet, background task heats CPU to 75°C: IMMEDIATELY restores cooling!
+  const heatSpikeWhileLocked = evaluateLockScreenAutoQuiet({
+    ...base,
+    lockQuietActive: true,
+    currentPreset: 'quiet',
+    sensors: { cpuTempC: 75, gpuTempC: 56 },
+  });
+  assert.equal(heatSpikeWhileLocked.action, 'restore_cooling');
+  assert.equal(heatSpikeWhileLocked.targetPreset, 'balanced');
+  assert.equal(heatSpikeWhileLocked.nextLockQuietActive, false);
+
+  // 8. Unlocking Windows while lock-quiet is active restores the pre-lock profile
+  const unlocked = evaluateLockScreenAutoQuiet({
+    ...base,
+    isLocked: false,
+    lockQuietActive: true,
+    currentPreset: 'quiet',
+    presetBeforeLock: 'balanced',
+    sensors: { cpuTempC: 48, gpuTempC: 40 },
+  });
+  assert.equal(unlocked.action, 'restore_unlock');
+  assert.equal(unlocked.targetPreset, 'balanced');
+  assert.equal(unlocked.nextLockQuietActive, false);
+
+  // 9. Watched app running (e.g. Blender render locked): never drops to Quiet
+  const renderLocked = evaluateLockScreenAutoQuiet({
+    ...base,
+    watchedAppActive: true,
+    currentPreset: 'performance',
+    sensors: { cpuTempC: 55, gpuTempC: 45 },
+  });
+  assert.equal(renderLocked.action, 'none');
+  assert.equal(renderLocked.nextLockQuietActive, false);
+});
+

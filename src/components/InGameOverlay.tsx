@@ -9,6 +9,7 @@ import {
   ThermalSnapshot,
 } from '../types';
 import { formatRpm } from '../utils/presetEngine';
+import { PRESET_ACCENTS } from '../utils/presetVisuals';
 import { ThermSwitchLogo } from './ThermSwitchLogo';
 
 interface InGameOverlayProps {
@@ -129,6 +130,8 @@ export function InGameOverlay({
     });
   };
 
+  const activeAccent = PRESET_ACCENTS[activePreset];
+
   // Ultra-slim Samsung Edge Panel style handle (zero text/values, expands on hover or click)
   if (isTucked) {
     return (
@@ -144,11 +147,7 @@ export function InGameOverlay({
       >
         <span
           aria-hidden="true"
-          className={`block h-16 w-[5px] rounded-full transition-all duration-150 ${
-            activePreset === 'g_mode'
-              ? 'bg-[#F59E0B]/80 shadow-[0_0_8px_rgba(245,158,11,0.45)] group-hover:w-[7px] group-hover:bg-[#F59E0B]'
-              : 'bg-[#94A3B8]/65 shadow-[0_0_8px_rgba(59,130,246,0.3)] group-hover:w-[7px] group-hover:bg-[#60A5FA]'
-          }`}
+          className={`block h-16 w-[5px] rounded-full transition-all duration-150 ${activeAccent.tuckHandleClass}`}
         />
       </button>
     );
@@ -163,9 +162,17 @@ export function InGameOverlay({
       data-pinned={isPinned ? 'true' : 'false'}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
-      className={`fixed ${EXPANDED_CORNER_CLASSES[corner]} z-50 w-[424px] max-w-[calc(100vw-2rem)] rounded-lg border border-[#334155] bg-[#0E131E] p-4 text-[#F1F5F9] shadow-2xl`}
+      className={`fixed ${EXPANDED_CORNER_CLASSES[corner]} z-50 w-[424px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-lg border border-[#334155] bg-[#0E131E] p-4 text-[#F1F5F9] shadow-[0_24px_56px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.06)]`}
     >
-      <div className="flex items-center justify-between gap-2 pb-3">
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] ${activeAccent.topBarClass}`}
+      />
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-x-0 top-0 h-14 ${activeAccent.glowClass}`}
+      />
+      <div className="relative flex items-center justify-between gap-2 pb-3">
         <div className="flex min-w-0 items-center gap-2">
           <ThermSwitchLogo className="h-4 w-4 shrink-0" />
           <span className="truncate text-xs font-medium text-[#94A3B8] tabular-nums">
@@ -251,7 +258,7 @@ export function InGameOverlay({
               aria-pressed={active}
               className={`rounded-md border px-2 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
                 active
-                  ? 'border-[#3B82F6] bg-[#2563EB] text-white'
+                  ? PRESET_ACCENTS[preset].overlayActiveBtnClass
                   : 'border-[#334155] bg-[#161E2E] text-[#CBD5E1] hover:border-[#475569] hover:text-white'
               }`}
             >

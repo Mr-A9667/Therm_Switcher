@@ -8,6 +8,7 @@ import {
   PRESET_ORDER,
   ThermalPreset,
 } from '../types';
+import { getAppMonogram } from '../utils/presetVisuals';
 
 interface GameRulesViewProps {
   rules: AppRule[];
@@ -52,7 +53,7 @@ export function GameRulesView({
   }, [rules, searchQuery, presetFilter]);
 
   return (
-    <section className="rounded-lg border border-[#1F2937] bg-[#121826]">
+    <section className="rounded-lg border border-[#1F2937] bg-[#121826] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]">
       {/* Toolbar */}
       <div className="flex flex-col gap-4 border-b border-[#1F2937] px-6 py-5 sm:flex-row sm:items-center sm:justify-between">
         <div>
@@ -187,7 +188,17 @@ export function GameRulesView({
                       />
                     </button>
                   </td>
-                  <td className="px-3 py-3 font-medium text-[#F1F5F9]">{rule.name}</td>
+                  <td className="px-3 py-3 font-medium text-[#F1F5F9]">
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        aria-hidden="true"
+                        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[#263246] bg-[#161E2E] font-mono text-[11px] font-semibold text-[#94A3B8]"
+                      >
+                        {getAppMonogram(rule.name, rule.executable)}
+                      </span>
+                      <span>{rule.name}</span>
+                    </div>
+                  </td>
                   <td className="px-3 py-3 font-mono text-xs text-[#94A3B8]">
                     <div>{rule.executable}</div>
                     {rule.matchPath && (
