@@ -38,7 +38,7 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 
 | Performance (`Alt+3` · `0xA1` / `0xA4`) | G-Mode (`Alt+4` / `F9` · `0xAB`) |
 | :---: | :---: |
-| ![Performance OSD](Screenshots/osd-performance.gif) | ![G-Mode OSD](Screenshots/osd-gmode.gif) |
+| ![Performance OSD](Screenshots/osd-performance.gif) | ![G-Mode OSD](Screenshots/osd-gmode1.gif) |
 
 ---
 
