@@ -139,7 +139,7 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(cs.includes('public static bool ApplyProfile(string preset, uint modeCode, bool leavingGMode)'));
   assert.ok(cs.includes('private void PostUiAsync(Action action)'));
   assert.ok(cs.includes('PostUiAsync,\n                OnRawHardwareKeyFromHook'));
-  assert.ok(cs.includes('bool biosOk = DellBiosAcpi.ApplyProfileVerified('));
+  assert.ok(cs.includes('biosOk = DellBiosAcpi.ApplyProfileVerified('));
   assert.ok(cs.includes('BIOS Switch Failed'));
   assert.ok(cs.includes('leavingGMode || GetGMode() == 1'));
   assert.ok(cs.includes('Thread.Sleep(45)'));
@@ -149,7 +149,53 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(cs.includes('G-Mode Blocked (Battery)'));
   assert.ok(cs.includes('OnHardwareKeyDetectedFromHook'));
   assert.ok(cs.includes('RunBiosHealthCheckFromUi'));
+  assert.ok(cs.includes('RunBiosHealthCheckAsync'));
   assert.ok(cs.includes('public static string RunHealthCheck('));
+  assert.ok(cs.includes('private static ManagementObject _cachedWmiObj = null;'));
+  assert.ok(cs.includes('private static bool _lastInvokeTransportFault = false;'));
+  assert.ok(cs.includes('if (_lastInvokeTransportFault && wmiTry == 0) continue;'));
+  assert.ok(cs.includes('public static void ResetWmiCache()'));
+  assert.ok(cs.includes('public static void DisposeCache()'));
+  assert.ok(cs.includes('private string _pendingPreset = null;'));
+  assert.ok(cs.includes('private string EffectivePreset'));
+  assert.ok(cs.includes('UpdateSensorPollingCadence()'));
+  assert.ok(cs.includes('SyncTempBoostControlState()'));
+  assert.ok(cs.includes('Math.Max(40, _tempAutoBoostCpuC - TempBoostCpuHysteresisC)'));
+  assert.ok(cs.includes('EvaluateTempAutoBoostOnSensors'));
+  assert.ok(cs.includes('_batteryIdlePreset'));
+  assert.ok(cs.includes('_tempAutoBoostEnabled'));
+
+  // 6 UI Polish Upgrades: Mica backdrop, top accent glow, live CPU/GPU thermal meter strips, animated capsule OSD, real .exe icons, live sidebar hardware footer
+  assert.ok(cs.includes('DWMWA_SYSTEMBACKDROP_TYPE = 38'));
+  assert.ok(cs.includes('DWMSBT_MAINWINDOW = 2'));
+  assert.ok(cs.includes('DWMWA_BORDER_COLOR = 34'));
+  assert.ok(cs.includes('Win11Theme.ApplyMicaBackdrop(Handle)'));
+  assert.ok(cs.includes('public Color TopAccentColor { get; set; }'));
+  assert.ok(cs.includes('sealed class ThermalMeterStrip : Control'));
+  assert.ok(cs.includes('_cpuMeter.PushSample('));
+  assert.ok(cs.includes('_gpuMeter.PushSample('));
+  assert.ok(cs.includes('static class AppIconCache'));
+  assert.ok(cs.includes('Icon.ExtractAssociatedIcon'));
+  assert.ok(cs.includes('AppIconCache.DisposeAll()'));
+  assert.ok(cs.includes('private readonly System.Windows.Forms.Timer _animTimer;'));
+  assert.ok(cs.includes('public void ShowToast(string title, string detail, bool isGMode, string presetKey)'));
+  assert.ok(cs.includes('_sidePowerLabel.Text ='));
+  assert.ok(cs.includes('_sideBoostLabel.Text ='));
+
+  // Temperature-gated Lock-Screen Auto-Quiet (Win+L) & Settings Preview OSD button
+  assert.ok(cs.includes('SystemEvents.SessionSwitch += OnSessionSwitch;'));
+  assert.ok(cs.includes('SystemEvents.SessionSwitch -= OnSessionSwitch;'));
+  assert.ok(cs.includes('SessionSwitchReason.SessionLock'));
+  assert.ok(cs.includes('SessionSwitchReason.SessionUnlock'));
+  assert.ok(cs.includes('LockQuietCpuMaxC = 65'));
+  assert.ok(cs.includes('LockQuietGpuMaxC = 58'));
+  assert.ok(cs.includes('LockQuietWakeCpuC = 75'));
+  assert.ok(cs.includes('LockQuietWakeGpuC = 68'));
+  assert.ok(cs.includes('EvaluateLockScreenAutoQuiet'));
+  assert.ok(cs.includes('public void PreviewOsdFromUi(string corner)'));
+  assert.ok(cs.includes('public void PreviewOverlayFromUi(string corner)'));
+  assert.ok(cs.includes('"Preview OSD Toast"'));
+  assert.ok(cs.includes('"lockScreenAutoQuiet"'));
 
   // Security hardening: exact path + Authenticode publisher lock, SHA-256 apps.json.bak recovery, startup path self-check
   assert.ok(cs.includes('SetDefaultDllDirectories'));
@@ -261,9 +307,18 @@ test('All-in-one single-folder ZIP package contains all 6 Windows 11 files with 
   assert.equal(appsJson.settings.enableGModeKey, true);
   assert.equal(appsJson.settings.configIntegrityBackup, true);
   assert.equal(appsJson.settings.verifyInstallPathOnStartup, true);
+  assert.equal(appsJson.settings.batteryIdlePreset, 'quiet');
+  assert.equal(appsJson.settings.tempAutoBoostEnabled, false);
+  assert.equal(appsJson.settings.lockScreenAutoQuiet, true);
   const resolveRule = appsJson.apps.find((a: { executable: string }) => a.executable === 'Resolve.exe');
   assert.equal(resolveRule.requireExactPath, true);
   assert.equal(resolveRule.expectedPublisher, 'Blackmagic Design Pty Ltd');
+
+  const readme = files.get(`${PACKAGE_FOLDER_NAME}/README.txt`)!;
+  assert.ok(readme.includes('ThermSwitch v1.5.0'));
+  assert.ok(readme.includes('Battery Idle:'));
+  assert.ok(readme.includes('Temp Auto-Boost:'));
+  assert.ok(readme.includes('Lock-Screen Quiet:'));
 
   const uninstaller = files.get(`${PACKAGE_FOLDER_NAME}/Uninstall-ThermSwitchG15.bat`)!;
   assert.ok(uninstaller.includes('SetGMode(0)'));
@@ -290,7 +345,7 @@ test('Self-contained Windows 11 Installer auto-elevates via UAC, generates Therm
   assert.ok(batchHeader.includes('/win32icon:"%INSTALL_DIR%\\ThermSwitch.ico"'));
   assert.ok(batchHeader.includes('/win32manifest:"%BUILD_MANIFEST%"'));
   assert.ok(batchHeader.includes("level=''requireAdministrator''"));
-  assert.ok(batchHeader.includes('"1.4.5"'));
+  assert.ok(batchHeader.includes('"1.5.0"'));
   assert.ok(batchHeader.includes('%ProgramFiles%\\ThermSwitch'));
   assert.ok(batchHeader.includes('/reference:System.Core.dll'));
   assert.ok(batchHeader.includes('*S-1-5-18:(OI)(CI)F'));
@@ -366,6 +421,8 @@ test('PowerShell companion respects config path lock, Launch Grace Delay, folder
   assert.ok(ps.includes('$LaunchGraceDelaySeconds = 7'));
   assert.ok(ps.includes('-SkipLaunchGrace'));
   assert.ok(ps.includes("$BatteryFallbackPreset = 'quiet'"));
+  assert.ok(ps.includes("$BatteryIdlePreset = 'quiet'"));
+  assert.ok(ps.includes('$cfg.settings.batteryIdlePreset'));
   assert.ok(ps.includes('Test-IsOverheating'));
   assert.ok(ps.includes('SetGMode'));
   assert.ok(ps.includes('-lt 65000'));

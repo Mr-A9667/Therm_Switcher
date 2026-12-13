@@ -40,6 +40,8 @@ export interface AppRule {
   enabled: boolean;
 }
 
+export type TempAutoBoostPreset = 'performance' | 'g_mode';
+
 export interface WatcherSettings {
   idlePreset: ThermalPreset;
   autoRevertOnExit: boolean;
@@ -54,9 +56,16 @@ export interface WatcherSettings {
   skipOnBattery: boolean;
   instantAcPowerReaction: boolean;
   batteryFallbackPreset: ThermalPreset;
+  batteryIdlePreset: ThermalPreset;
   resyncOnWake: boolean;
+  lockScreenAutoQuiet: boolean;
   syncWindowsPowerMode: boolean;
   biosFailSafeGuard: boolean;
+  tempAutoBoostEnabled: boolean;
+  tempAutoBoostPreset: TempAutoBoostPreset;
+  tempAutoBoostCpuC: number;
+  tempAutoBoostGpuC: number;
+  tempAutoBoostHoldSeconds: number;
   startMinimizedToTray: boolean;
   autoStartAtLogin: boolean;
   trayQuickAddRunningApps: boolean;
@@ -105,6 +114,13 @@ export interface PresetDescriptor {
 
 export const FAILSAFE_CPU_TEMP_C = 95;
 export const FAILSAFE_GPU_TEMP_C = 85;
+export const TEMP_AUTOBOOST_CPU_HYSTERESIS_C = 12;
+export const TEMP_AUTOBOOST_GPU_HYSTERESIS_C = 10;
+export const TEMP_AUTOBOOST_COOLDOWN_SECONDS = 15;
+export const LOCK_QUIET_CPU_MAX_C = 65;
+export const LOCK_QUIET_GPU_MAX_C = 58;
+export const LOCK_QUIET_WAKE_CPU_C = 75;
+export const LOCK_QUIET_WAKE_GPU_C = 68;
 
 export const PRESET_CATALOG: Record<ThermalPreset, PresetDescriptor> = {
   quiet: {
@@ -208,9 +224,16 @@ export const DEFAULT_SETTINGS: WatcherSettings = {
   skipOnBattery: true,
   instantAcPowerReaction: true,
   batteryFallbackPreset: 'balanced',
+  batteryIdlePreset: 'quiet',
   resyncOnWake: true,
+  lockScreenAutoQuiet: true,
   syncWindowsPowerMode: true,
   biosFailSafeGuard: true,
+  tempAutoBoostEnabled: false,
+  tempAutoBoostPreset: 'performance',
+  tempAutoBoostCpuC: 85,
+  tempAutoBoostGpuC: 75,
+  tempAutoBoostHoldSeconds: 10,
   startMinimizedToTray: true,
   autoStartAtLogin: true,
   trayQuickAddRunningApps: true,

@@ -13,10 +13,10 @@ interface PresetLabelProps {
 }
 
 const PRESET_TEXT_COLORS: Record<ThermalPreset, string> = {
-  quiet: 'text-[#94A3B8]',
-  balanced: 'text-[#4ADE80]',
+  quiet: 'text-[#34D399]',
+  balanced: 'text-[#60A5FA]',
   performance: 'text-[#FBBF24]',
-  g_mode: 'text-[#60A5FA]',
+  g_mode: 'text-[#FDE047]',
 };
 
 export function PresetLabel({

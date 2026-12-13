@@ -5,9 +5,17 @@ import {
   ExitReturnChoice,
   FAILSAFE_CPU_TEMP_C,
   FAILSAFE_GPU_TEMP_C,
+  LOCK_QUIET_CPU_MAX_C,
+  LOCK_QUIET_GPU_MAX_C,
+  LOCK_QUIET_WAKE_CPU_C,
+  LOCK_QUIET_WAKE_GPU_C,
   OverlayCorner,
   PRESET_CATALOG,
   SEED_APP_RULES,
+  TEMP_AUTOBOOST_COOLDOWN_SECONDS,
+  TEMP_AUTOBOOST_CPU_HYSTERESIS_C,
+  TEMP_AUTOBOOST_GPU_HYSTERESIS_C,
+  TempAutoBoostPreset,
   ThermalPreset,
   ThermalSnapshot,
   WatcherSettings,
@@ -213,6 +221,128 @@ export function applyThermalFailSafe(
   return { preset: requestedPreset, triggered: false };
 }
 
+export interface TempAutoBoostState {
+  active: boolean;
+  hotSinceMs: number | null;
+  coolSinceMs: number | null;
+}
+
+export interface TempAutoBoostDecision {
+  state: TempAutoBoostState;
+  action: 'none' | 'boost' | 'revert';
+  targetPreset: ThermalPreset | null;
+}
+
+/**
+ * Pure state machine for optional temperature-triggered stock BIOS preset auto-boost.
+ * Uses sustained hold time before boosting and hysteresis cool-down before reverting,
+ * without touching custom fan curves or EC registers.
+ */
+export function evaluateTempAutoBoost(params: {
+  enabled: boolean;
+  boostPreset: TempAutoBoostPreset;
+  cpuThresholdC: number;
+  gpuThresholdC: number;
+  holdSeconds: number;
+  cooldownSeconds?: number;
+  sensors: Pick<ThermalSnapshot, 'cpuTempC' | 'gpuTempC'>;
+  nowMs: number;
+  currentPreset: ThermalPreset;
+  watchedAppActive: boolean;
+  onBattery: boolean;
+  batteryGuardActive: boolean;
+  autoSwitchPaused: boolean;
+  manualGModeHold: boolean;
+  prevState: TempAutoBoostState;
+}): TempAutoBoostDecision {
+  const {
+    enabled,
+    boostPreset,
+    cpuThresholdC,
+    gpuThresholdC,
+    holdSeconds,
+    cooldownSeconds = TEMP_AUTOBOOST_COOLDOWN_SECONDS,
+    sensors,
+    nowMs,
+    currentPreset,
+    watchedAppActive,
+    onBattery,
+    batteryGuardActive,
+    autoSwitchPaused,
+    manualGModeHold,
+    prevState,
+  } = params;
+
+  const cleared: TempAutoBoostState = { active: false, hotSinceMs: null, coolSinceMs: null };
+
+  if (!enabled || autoSwitchPaused || manualGModeHold || (onBattery && batteryGuardActive)) {
+    return { state: cleared, action: 'none', targetPreset: null };
+  }
+
+  // Never interfere when a watched app rule is already active
+  if (watchedAppActive) {
+    return { state: cleared, action: 'none', targetPreset: null };
+  }
+
+  const isHot =
+    (sensors.cpuTempC > 0 && sensors.cpuTempC >= cpuThresholdC) ||
+    (sensors.gpuTempC > 0 && sensors.gpuTempC >= gpuThresholdC);
+
+  const coolCpuTarget = Math.max(40, cpuThresholdC - TEMP_AUTOBOOST_CPU_HYSTERESIS_C);
+  const coolGpuTarget = Math.max(40, gpuThresholdC - TEMP_AUTOBOOST_GPU_HYSTERESIS_C);
+  const isCool =
+    sensors.cpuTempC <= coolCpuTarget && sensors.gpuTempC <= coolGpuTarget;
+
+  if (!prevState.active) {
+    // Already at or above the boost preset rank — nothing to boost
+    if (PRESET_CATALOG[currentPreset].rank >= PRESET_CATALOG[boostPreset].rank) {
+      return { state: cleared, action: 'none', targetPreset: null };
+    }
+    if (!isHot) {
+      return { state: cleared, action: 'none', targetPreset: null };
+    }
+    const hotSince = prevState.hotSinceMs ?? nowMs;
+    const holdMs = Math.max(1, holdSeconds) * 1000;
+    if (nowMs - hotSince >= holdMs) {
+      return {
+        state: { active: true, hotSinceMs: hotSince, coolSinceMs: null },
+        action: 'boost',
+        targetPreset: boostPreset,
+      };
+    }
+    return {
+      state: { active: false, hotSinceMs: hotSince, coolSinceMs: null },
+      action: 'none',
+      targetPreset: null,
+    };
+  }
+
+  // Currently boosted: wait until BOTH CPU and GPU stay below hysteresis cool targets for cooldownSeconds
+  if (!isCool) {
+    return {
+      state: { active: true, hotSinceMs: prevState.hotSinceMs, coolSinceMs: null },
+      action: 'none',
+      targetPreset: null,
+    };
+  }
+
+  const coolSince = prevState.coolSinceMs ?? nowMs;
+  const coolMs = Math.max(1, cooldownSeconds) * 1000;
+  if (nowMs - coolSince >= coolMs) {
+    return {
+      state: cleared,
+      action: 'revert',
+      targetPreset: null,
+    };
+  }
+
+  return {
+    state: { active: true, hotSinceMs: prevState.hotSinceMs, coolSinceMs: coolSince },
+    action: 'none',
+    targetPreset: null,
+  };
+}
+
 /**
  * Pure 4-profile resolution state machine for any watched Windows 11 app or game,
  * including instant AC charger unplug/plug reaction and BIOS thermal fail-safe.
@@ -345,9 +475,10 @@ export function resolveActivePreset(params: {
   );
 
   if (matchedRules.length === 0) {
+    const batteryIdle = settings.batteryIdlePreset ?? batteryFallback;
     const idleCandidate =
-      onBattery && settings.instantAcPowerReaction && PRESET_CATALOG[fallbackIdle].rank > PRESET_CATALOG[batteryFallback].rank
-        ? batteryFallback
+      onBattery && settings.instantAcPowerReaction
+        ? batteryIdle
         : fallbackIdle;
     const guarded = applyThermalFailSafe(idleCandidate, currentSensors, settings.biosFailSafeGuard);
     return {
@@ -358,7 +489,9 @@ export function resolveActivePreset(params: {
       failSafeTriggered: guarded.triggered,
       reason: guarded.triggered
         ? `Thermal fail-safe blocked Quiet while hot; holding ${PRESET_CATALOG[guarded.preset].label}.`
-        : `No watched apps running. Active return profile: ${PRESET_CATALOG[guarded.preset].label}.`,
+        : onBattery && settings.instantAcPowerReaction
+          ? `On battery power (idle). Active battery idle profile: ${PRESET_CATALOG[guarded.preset].label}.`
+          : `No watched apps running. Active return profile: ${PRESET_CATALOG[guarded.preset].label}.`,
     };
   }
 
@@ -527,6 +660,105 @@ export function estimateFootprint(settings: WatcherSettings): {
   };
 }
 
+export interface LockScreenQuietDecision {
+  action: 'none' | 'enter_quiet' | 'restore_cooling' | 'restore_unlock';
+  nextLockQuietActive: boolean;
+  targetPreset?: ThermalPreset;
+  reason?: string;
+}
+
+/**
+ * Temperature-gated Lock-Screen Auto-Quiet (Win+L).
+ * - Only drops to Quiet while locked when CPU <= 65°C and GPU <= 58°C (or sleeping <= 0°C).
+ * - If locked while hot (e.g., right after closing a game), keeps active cooling running
+ *   until temperatures drop below the cool threshold.
+ * - If background load heats the laptop while locked (CPU >= 75°C or GPU >= 68°C),
+ *   immediately restores active cooling even while the screen remains locked.
+ */
+export function evaluateLockScreenAutoQuiet(params: {
+  enabled: boolean;
+  isLocked: boolean;
+  lockQuietActive: boolean;
+  currentPreset: ThermalPreset;
+  presetBeforeLock: ThermalPreset;
+  fallbackCoolingPreset?: ThermalPreset;
+  sensors: Pick<ThermalSnapshot, 'cpuTempC' | 'gpuTempC'>;
+  watchedAppActive: boolean;
+  autoSwitchPaused: boolean;
+  manualGModeHold: boolean;
+  tempAutoBoostActive: boolean;
+}): LockScreenQuietDecision {
+  const {
+    enabled,
+    isLocked,
+    lockQuietActive,
+    currentPreset,
+    presetBeforeLock,
+    fallbackCoolingPreset = 'balanced',
+    sensors,
+    watchedAppActive,
+    autoSwitchPaused,
+    manualGModeHold,
+    tempAutoBoostActive,
+  } = params;
+
+  const restorePreset: ThermalPreset =
+    presetBeforeLock !== 'quiet' ? presetBeforeLock : fallbackCoolingPreset;
+
+  if (!enabled || !isLocked) {
+    if (lockQuietActive) {
+      return {
+        action: 'restore_unlock',
+        nextLockQuietActive: false,
+        targetPreset: presetBeforeLock,
+        reason: isLocked
+          ? 'Lock-Screen Auto-Quiet disabled; restored previous profile.'
+          : 'Windows session unlocked; restored pre-lock thermal profile.',
+      };
+    }
+    return { action: 'none', nextLockQuietActive: false };
+  }
+
+  if (watchedAppActive || autoSwitchPaused || manualGModeHold || tempAutoBoostActive) {
+    return { action: 'none', nextLockQuietActive: false };
+  }
+
+  const cpu = sensors.cpuTempC;
+  const gpu = sensors.gpuTempC;
+
+  // Wake cooling immediately if background workload heats the laptop while locked
+  const isWarmWake =
+    (cpu > 0 && cpu >= LOCK_QUIET_WAKE_CPU_C) ||
+    (gpu > 0 && gpu >= LOCK_QUIET_WAKE_GPU_C);
+
+  if (lockQuietActive) {
+    if (isWarmWake) {
+      return {
+        action: 'restore_cooling',
+        nextLockQuietActive: false,
+        targetPreset: restorePreset,
+        reason: `Temps rose while locked (${cpu}°C CPU / ${gpu}°C GPU); restored ${PRESET_CATALOG[restorePreset].label} cooling.`,
+      };
+    }
+    return { action: 'none', nextLockQuietActive: true };
+  }
+
+  // Require valid CPU telemetry > 0 and both sensors cool before stepping down to Quiet
+  const cpuIsCool = cpu > 0 && cpu <= LOCK_QUIET_CPU_MAX_C;
+  const gpuIsCool = gpu <= 0 || gpu <= LOCK_QUIET_GPU_MAX_C;
+
+  if (cpuIsCool && gpuIsCool && currentPreset !== 'quiet') {
+    return {
+      action: 'enter_quiet',
+      nextLockQuietActive: true,
+      targetPreset: 'quiet',
+      reason: `Screen locked while cool (${cpu}°C CPU / ${gpu}°C GPU); switched to Quiet.`,
+    };
+  }
+
+  return { action: 'none', nextLockQuietActive: false };
+}
+
 function sanitizePreset(value: unknown, fallback: ThermalPreset): ThermalPreset {
   if (value === 'quiet' || value === 'balanced' || value === 'performance' || value === 'g_mode') {
     return value;
@@ -586,6 +818,33 @@ export function loadStoredConfig(): AppConfig {
       s.batteryFallbackPreset === 'quiet' || s.batteryFallbackPreset === 'balanced'
         ? s.batteryFallbackPreset
         : DEFAULT_SETTINGS.batteryFallbackPreset;
+    const batteryIdle =
+      s.batteryIdlePreset === 'quiet' || s.batteryIdlePreset === 'balanced'
+        ? s.batteryIdlePreset
+        : DEFAULT_SETTINGS.batteryIdlePreset;
+    const tempBoostPreset: TempAutoBoostPreset =
+      s.tempAutoBoostPreset === 'g_mode' ? 'g_mode' : 'performance';
+    const tempBoostCpuC =
+      typeof s.tempAutoBoostCpuC === 'number' &&
+      Number.isFinite(s.tempAutoBoostCpuC) &&
+      s.tempAutoBoostCpuC >= 70 &&
+      s.tempAutoBoostCpuC <= 95
+        ? Math.round(s.tempAutoBoostCpuC)
+        : DEFAULT_SETTINGS.tempAutoBoostCpuC;
+    const tempBoostGpuC =
+      typeof s.tempAutoBoostGpuC === 'number' &&
+      Number.isFinite(s.tempAutoBoostGpuC) &&
+      s.tempAutoBoostGpuC >= 65 &&
+      s.tempAutoBoostGpuC <= 85
+        ? Math.round(s.tempAutoBoostGpuC)
+        : DEFAULT_SETTINGS.tempAutoBoostGpuC;
+    const tempBoostHoldSec =
+      typeof s.tempAutoBoostHoldSeconds === 'number' &&
+      Number.isFinite(s.tempAutoBoostHoldSeconds) &&
+      s.tempAutoBoostHoldSeconds >= 3 &&
+      s.tempAutoBoostHoldSeconds <= 30
+        ? Math.round(s.tempAutoBoostHoldSeconds)
+        : DEFAULT_SETTINGS.tempAutoBoostHoldSeconds;
     const autoTuckSec =
       typeof s.overlayAutoTuckSeconds === 'number' &&
       s.overlayAutoTuckSeconds >= 0 &&
@@ -615,6 +874,19 @@ export function loadStoredConfig(): AppConfig {
       idlePreset: sanitizePreset(s.idlePreset, DEFAULT_SETTINGS.idlePreset),
       defaultAppPreset: sanitizePreset(s.defaultAppPreset, DEFAULT_SETTINGS.defaultAppPreset),
       batteryFallbackPreset: batteryFallback,
+      batteryIdlePreset: batteryIdle,
+      tempAutoBoostEnabled:
+        typeof s.tempAutoBoostEnabled === 'boolean'
+          ? s.tempAutoBoostEnabled
+          : DEFAULT_SETTINGS.tempAutoBoostEnabled,
+      tempAutoBoostPreset: tempBoostPreset,
+      tempAutoBoostCpuC: tempBoostCpuC,
+      tempAutoBoostGpuC: tempBoostGpuC,
+      tempAutoBoostHoldSeconds: tempBoostHoldSec,
+      lockScreenAutoQuiet:
+        typeof s.lockScreenAutoQuiet === 'boolean'
+          ? s.lockScreenAutoQuiet
+          : DEFAULT_SETTINGS.lockScreenAutoQuiet,
       overlayHotkey: parsedOverlayHotkey ?? DEFAULT_SETTINGS.overlayHotkey,
       overlayCorner: sanitizeOverlayCorner(s.overlayCorner),
       overlayAutoTuckSeconds: autoTuckSec,

@@ -105,6 +105,18 @@ export function ExportView({ config }: ExportViewProps) {
               <span>
                 Unplug → {PRESET_CATALOG[config.settings.batteryFallbackPreset].label}
               </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Battery Idle: {PRESET_CATALOG[config.settings.batteryIdlePreset].label}
+              </span>
+              {config.settings.tempAutoBoostEnabled && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Temp Boost: {config.settings.tempAutoBoostCpuC}°C/{config.settings.tempAutoBoostGpuC}°C → {PRESET_CATALOG[config.settings.tempAutoBoostPreset].label}
+                  </span>
+                </>
+              )}
               {config.settings.launchGraceDelaySeconds > 0 && (
                 <>
                   <span aria-hidden="true">·</span>

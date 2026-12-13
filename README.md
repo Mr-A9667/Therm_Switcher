@@ -1,10 +1,14 @@
 # ThermSwitch (Dell G15 5511)
 
+> [!IMPORTANT]
+> **Looking to install or update ThermSwitch on your laptop?**
+> Download **`ThermSwitch-DellG15-5511-Win11.zip`** from the [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases) page — do **not** clone `main`, as this branch holds the web Configurator source code. Upgrading over an existing install updates all files in place and keeps your saved `apps.json` rules intact.
+
 A lightweight, standalone Windows 11 thermal profile switcher, per-app automation watcher, and focus-free in-game overlay built specifically for the **Dell G15 5511** — with **zero Alienware Command Center (AWCC) bloat**, **zero kernel drivers**, and **zero telemetry**.
 
-ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi` → `AWCCWmiMethodFunction`) so your laptop uses Dell's native stock Embedded Controller (EC) thermal & fan curves safely while switching automatically per app, hotkey, or power state.
+ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi` → `AWCCWmiMethodFunction`) so your laptop uses Dell's native stock Embedded Controller (EC) thermal & fan curves safely while switching automatically per app, temperature, lock state, hotkey, or power source.
 
-> **Latest Release:** [`v1.4.5`](https://github.com/Mr-A9667/Therm_Switcher/releases) · **Download:** `ThermSwitch-DellG15-5511-Win11.zip` · **Target:** Dell G15 5511 (`Windows 11`) · **Idle Footprint:** ~8–11 MB RAM, 0.0% idle CPU · **Anti-Cheat Safe:** No `WinRing0`, no direct EC pokes
+> **Latest Release:** [`v1.5.0`](https://github.com/Mr-A9667/Therm_Switcher/releases) · **Download:** `ThermSwitch-DellG15-5511-Win11.zip` · **Target:** Dell G15 5511 (`Windows 11`) · **Idle Footprint:** ~8–11 MB RAM, 0.0% idle CPU · **Anti-Cheat Safe:** No `WinRing0`, no direct EC pokes
 
 ---
 
@@ -18,42 +22,45 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 | :---: | :---: |
 | ![Settings](Screenshots/Settings.png) | ![BIOS Health Check](Screenshots/health-check.png) |
 
-### Focus-Free In-Game Overlay & Preset OSD Toasts
+### Focus-Free In-Game Overlay & Animated Preset OSD Capsules
 
 | Floating Overlay (`Alt+G`) | Quiet (`Alt+1` · `0xA3`) | Balanced (`Alt+2` · `0xA0`) |
 | :---: | :---: | :---: |
-| ![In-Game Overlay](Screenshots/overlay.png) | ![Quiet OSD](Screenshots/osd-quiet.png) | ![Balanced OSD](Screenshots/osd-balanced.png) |
+| ![In-Game Overlay](Screenshots/overlay.png) | ![Quiet OSD](Screenshots/osd-quiet.gif) | ![Balanced OSD](Screenshots/osd-balanced.gif) |
 
-| Performance (`Alt+3` · `0xA1`) | G-Mode (`Alt+4` / `F9` · `0xAB`) |
+| Performance (`Alt+3` · `0xA1` / `0xA4`) | G-Mode (`Alt+4` / `F9` · `0xAB`) |
 | :---: | :---: |
-| ![Performance OSD](Screenshots/osd-performance.png) | ![G-Mode OSD](Screenshots/osd-gmode.png) |
+| ![Performance OSD](Screenshots/osd-performance.gif) | ![G-Mode OSD](Screenshots/osd-gmode.gif) |
 
 ---
 
 ## Key Features
 
-### Direct Dell BIOS ACPI Thermal Profiles
+### Direct Dell BIOS ACPI Thermal Profiles & Fast WMI Engine
 * **4 Native Stock Presets:**
   * **Quiet** (`0xA3` USTT / `0x96` Legacy) — `Alt+1`
   * **Balanced** (`0xA0` USTT / `0x97` Legacy) — `Alt+2`
   * **Performance** (auto-probed `0xA4` → `0xA1` → `0x99` → `0x98`, resolving cleanly to `0xA1` on G15 5511 BIOSes exposing `0xA0–0xA3`) — `Alt+3`
   * **G-Mode** (`0xAB` via `Thermal_Control` + `SetGMode(1/0)`) — `Alt+4`, `F9`, or hardware `Dell G-Key`
-* **Auto-Discovered BIOS Tables:** Reads `Thermal_Information(0x02)` / `(0x03)` descriptor counts, verifies active profile changes via both `0x0C` and `0x0B`, and leaves Dell's stock EC temperature-dependent fan curves intact.
-* **Exact Live Telemetry:** Displays real CPU/GPU temperatures (`°C`) and exact BIOS fan speeds (`RPM`) with zero estimated percentages.
+* **Cached WMI Fast Path & Non-Blocking I/O:** Reuses the Dell BIOS ACPI handle with automatic transport-fault recovery, sleep/wake cache reset, background sensor polling, and non-blocking profile writes so rapid toggles never stall the UI or lose your previous profile.
+* **Auto-Discovered BIOS Tables:** Reads `Thermal_Information(0x02)` / `(0x03)` descriptor counts, verifies active profile changes via both `0x0C` and `0x0B`, and leaves Dell's stock EC temperature-dependent fan curves untouched.
+* **Exact Live Telemetry & Thermal Gauges:** Displays real CPU/GPU temperatures (`°C`), color-coded live thermal meter strips, and exact BIOS fan speeds (`RPM`) with zero estimated percentages.
 
-### Per-App Automation & Power Resilience
-* **Flexible Rule Matching:** Add any app via **Browse `.exe`**, currently open apps, or installed Windows applications with independent **On Launch** and **On Exit** presets (`Default Idle`, `Quiet`, `Balanced`, or `Keep Current`).
-* **Launch Grace & Exit Cooldown:** Prevents unwanted fan spikes during game launchers/splash screens (`Launch Grace Delay`) or brief app restarts (`Exit Cooldown Delay`).
-* **Overlap Protection:** Keeps the highest thermal rank active when multiple watched apps are open together.
-* **Instant AC Unplug Reaction:** Automatically drops `Performance` / `G-Mode` to your battery fallback profile on unplug and restores cleanly on AC reconnect.
-* **Sleep / Wake Resync & Windows Power Mode Sync:** Re-applies the active profile after Sleep/Wake and optionally syncs Windows 11 Power Mode (`Best Power Efficiency` / `Balanced` / `Best Performance`).
-* **BIOS Thermal Fail-Safe:** Blocks `Quiet` mode and holds `Balanced` if CPU reaches `>= 95°C` or GPU reaches `>= 85°C`.
+### Smart Automation, Thermal Protection & Power Resilience
+* **Flexible Per-App Rule Matching:** Add any app via **Browse `.exe`**, currently open apps, or installed Windows applications with native `.exe` icons and independent **On Launch** / **On Exit** presets (`Default Idle`, `Quiet`, `Balanced`, or `Keep Current`).
+* **Temperature-Gated Lock-Screen Auto-Quiet (`Win+L`):** Steps down to **Quiet** when Windows is locked *only* if temperatures are cool (`≤ 65°C` CPU and `≤ 58°C` GPU). If locked while still hot after gaming—or if background load heats the laptop to `75°C` CPU / `68°C` GPU while locked—active cooling stays on or wakes immediately, and unlocking restores your pre-lock profile.
+* **Optional Temperature-Triggered Preset Auto-Boost (AC Only):** Automatically boosts unlisted heavy apps or games to stock Dell **Performance** or **G-Mode** after sustained high temperatures, then reverts cleanly after hysteresis cool-down—with adaptive 2s/5s sensor polling and zero custom fan curves.
+* **Dedicated AC Idle & On-Battery Idle Profiles:** Run separate desktop idle profiles on AC (e.g., `Balanced`) vs. Battery (e.g., `Quiet`), plus instant `Performance`/`G-Mode` drop-down on AC unplug and automatic restore when plugged back in.
+* **Launch Grace, Exit Cooldown & Overlap Protection:** Prevents fan spikes on brief launchers/updaters (`Launch Grace Delay`), smooths quick app restarts (`Exit Cooldown Delay`), and holds the highest active thermal rank while multiple watched apps run.
+* **Sleep / Wake Resync & Windows Power Mode Sync:** Re-applies your active BIOS profile after Modern Standby / Sleep and optionally syncs Windows 11 Power Mode (`Best Power Efficiency` / `Balanced` / `Best Performance`).
+* **BIOS Thermal Fail-Safe:** Blocks `Quiet` mode and restores `Balanced` if CPU reaches `>= 95°C` or GPU reaches `>= 85°C`.
 
-### Focus-Free In-Game Overlay & Anytime Hotkeys
+### Windows 11 Native Polish, Focus-Free Overlay & Anytime Hotkeys
+* **Native Windows 11 Dark UI:** DWM Mica backdrop, profile-tinted accent glow on the active card, live thermal meter strips, native app icons, and a compact sidebar status footer showing live power state, active BIOS hex, and Temp Auto-Boost / Fail-Safe status.
 * **Global Hotkeys Anywhere:** `Alt+G` toggles the overlay, `Alt+1..4` switch thermal presets anytime (even while the overlay is hidden or tucked), and `F9` / `Dell G-Key` (`VK_F17` + `AWCCWmiEvent`) toggles **G-Mode**.
 * **Focus-Free (`WS_EX_NOACTIVATE`):** Check temps/RPM or switch modes without minimizing or alt-tabbing fullscreen games.
 * **Slim Edge Handle Auto-Tuck:** Automatically collapses to a slim `9px` edge pill in your chosen screen corner after inactivity.
-* **1.5s Focus-Free OSD Toast:** Shows non-intrusive profile confirmations whenever presets or G-Mode are triggered while the overlay is hidden or tucked.
+* **Animated 1.5s Focus-Free OSD Capsule & Live Settings Preview:** Glassmorphic profile-colored toast with a draining progress bar whenever presets or G-Mode switch, plus **Preview OSD Toast** and **Toggle Overlay** buttons right inside Settings to test any screen corner live.
 * **Live Hotkey Picker & Hardware Key Detector:** Rebind overlay and G-Mode keys live and inspect raw `HOOK` / `ACPI` key events in real time.
 
 ### Security Hardening & Diagnostics
@@ -75,14 +82,12 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 
 ---
 
-## Installation
-
-> **Important:** Download the pre-built release archive from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases) rather than cloning the repository — `main` contains the web Configurator source, while the Windows installer bundle is packaged in Releases.
+## Installation & Updating
 
 1. Download **`ThermSwitch-DellG15-5511-Win11.zip`** from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases) and extract it into one folder (`ThermSwitch-DellG15-5511\`).
 2. Double-click **`Install-ThermSwitchG15.bat`** and click **Yes** on the Windows UAC prompt.
 
-The installer compiles `ThermSwitchG15.cs` natively with `csc.exe`, locks `C:\Program Files\ThermSwitch` ACLs, signs the executable locally, creates a Start Menu shortcut and **Installed Apps** uninstaller entry, registers the silent elevated logon task (`--tray`), and preserves any existing `apps.json` rules.
+The installer stops any running instance, compiles `ThermSwitchG15.cs` natively with `csc.exe`, overwrites the files cleanly in `C:\Program Files\ThermSwitch` (reusing your existing local signing certificate and deleting temp build files so no extra storage is left behind), refreshes the Start Menu shortcut, **Installed Apps** entry, and silent elevated logon task (`--tray`), and preserves your existing `apps.json` rules and settings.
 
 ---
 
@@ -90,7 +95,7 @@ The installer compiles `ThermSwitchG15.cs` natively with `csc.exe`, locks `C:\Pr
 
 | File | Description |
 | :--- | :--- |
-| `Install-ThermSwitchG15.bat` | Self-elevating 1-click native Windows 11 compiler & installer |
+| `Install-ThermSwitchG15.bat` | Self-elevating 1-click native Windows 11 compiler & in-place installer/updater |
 | `ThermSwitchG15.cs` | Complete standalone C# WinForms tray, overlay, hotkey & BIOS WMI app |
 | `apps.json` | Watched apps & settings configuration |
 | `Uninstall-ThermSwitchG15.bat` | Stops app, resets BIOS (`G-Mode OFF`, `Balanced 0xA0/0x97`), removes task/certs/files |

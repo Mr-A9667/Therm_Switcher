@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AppWindow,
+  Battery,
   Download,
   Menu,
+  Plug,
   Plus,
   SlidersHorizontal,
   X,
@@ -14,22 +16,28 @@ import {
   DEFAULT_SETTINGS,
   DELL_G15_5511_HARDWARE,
   ExitReturnChoice,
+  FAILSAFE_CPU_TEMP_C,
+  FAILSAFE_GPU_TEMP_C,
   getWmiHexForPreset,
   PRESET_CATALOG,
   SEED_APP_RULES,
+  TEMP_AUTOBOOST_COOLDOWN_SECONDS,
   ThermalPreset,
   TransitionEvent,
   WatcherSettings,
 } from './types';
 import {
   computeThermalSnapshot,
+  evaluateTempAutoBoost,
   loadStoredConfig,
   resolveActivePreset,
   resolveExitTargetPreset,
   saveStoredConfig,
   shouldStartLaunchGrace,
+  TempAutoBoostState,
 } from './utils/presetEngine';
 import { matchesKeyboardEvent } from './utils/hotkeyParser';
+import { PRESET_ACCENTS } from './utils/presetVisuals';
 import { OverviewView } from './components/OverviewView';
 import { GameRulesView } from './components/GameRulesView';
 import { SettingsView } from './components/SettingsView';
@@ -89,14 +97,32 @@ export default function App() {
   const [launchGraceHeldPreset, setLaunchGraceHeldPreset] = useState<ThermalPreset | null>(null);
   const [transitions, setTransitions] = useState<TransitionEvent[]>([]);
   const [osdToast, setOsdToast] = useState<{
+    id: number;
     title: string;
     detail: string;
     isGMode: boolean;
+    preset: ThermalPreset;
   } | null>(null);
+  const [simulatedHeatLoad, setSimulatedHeatLoad] = useState(false);
+  const [tempBoostState, setTempBoostState] = useState<TempAutoBoostState>({
+    active: false,
+    hotSinceMs: null,
+    coolSinceMs: null,
+  });
+  const [tempBoostClockMs, setTempBoostClockMs] = useState(() => Date.now());
+  const [thermalHistory, setThermalHistory] = useState<{ cpu: number[]; gpu: number[] }>(() => {
+    const initial = computeThermalSnapshot(config.settings.idlePreset, false);
+    const offsets = [-1, 0, 1, 0, -1, 0, 0, 1, 0, -1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0];
+    return {
+      cpu: offsets.map((d) => initial.cpuTempC + d),
+      gpu: offsets.map((d) => initial.gpuTempC + (d > 0 ? 1 : d < 0 ? -1 : 0)),
+    };
+  });
 
   // Remembers profile state prior to pressing Dell F9 G-Mode hotkey
   const preGModeManualRef = useRef<ThermalPreset | null | undefined>(undefined);
   const osdTimerRef = useRef<number | null>(null);
+  const osdSeqRef = useRef(0);
 
   useEffect(() => {
     saveStoredConfig(config);
@@ -110,16 +136,20 @@ export default function App() {
     };
   }, []);
 
-  const triggerOsdToast = useCallback((title: string, detail: string, isGMode: boolean) => {
-    if (osdTimerRef.current !== null) {
-      window.clearTimeout(osdTimerRef.current);
-    }
-    setOsdToast({ title, detail, isGMode });
-    osdTimerRef.current = window.setTimeout(() => {
-      setOsdToast(null);
-      osdTimerRef.current = null;
-    }, 1500);
-  }, []);
+  const triggerOsdToast = useCallback(
+    (title: string, detail: string, isGMode: boolean, preset: ThermalPreset = isGMode ? 'g_mode' : 'balanced') => {
+      if (osdTimerRef.current !== null) {
+        window.clearTimeout(osdTimerRef.current);
+      }
+      osdSeqRef.current += 1;
+      setOsdToast({ id: osdSeqRef.current, title, detail, isGMode, preset });
+      osdTimerRef.current = window.setTimeout(() => {
+        setOsdToast(null);
+        osdTimerRef.current = null;
+      }, 1500);
+    },
+    []
+  );
 
   const resolution = useMemo(
     () =>
@@ -160,16 +190,180 @@ export default function App() {
     !resolution.isAppActive &&
     manualOverride === null;
 
-  const displayedPreset: ThermalPreset = inLaunchGrace
+  const baseDisplayedPreset: ThermalPreset = inLaunchGrace
     ? launchGraceHeldPreset
     : inCooldown
       ? cooldownHeldPreset
       : resolution.activePreset;
 
-  const sensors = useMemo(
-    () => computeThermalSnapshot(displayedPreset, runningExecutables.length > 0),
-    [displayedPreset, runningExecutables.length]
-  );
+  const tempBoostEligible =
+    config.settings.tempAutoBoostEnabled &&
+    !autoSwitchPaused &&
+    manualOverride === null &&
+    !resolution.isAppActive &&
+    !inLaunchGrace &&
+    !inCooldown &&
+    !(onBattery && (config.settings.skipOnBattery || config.settings.instantAcPowerReaction));
+
+  const tempBoostActive = tempBoostEligible && tempBoostState.active;
+
+  const displayedPreset: ThermalPreset = tempBoostActive
+    ? config.settings.tempAutoBoostPreset
+    : baseDisplayedPreset;
+
+  const sensors = useMemo(() => {
+    const underLoad =
+      runningExecutables.length > 0 ||
+      (simulatedHeatLoad && config.settings.tempAutoBoostEnabled && !resolution.isAppActive);
+    const base = computeThermalSnapshot(displayedPreset, underLoad);
+    if (simulatedHeatLoad && config.settings.tempAutoBoostEnabled && !resolution.isAppActive) {
+      return {
+        ...base,
+        cpuTempC: Math.max(88, config.settings.tempAutoBoostCpuC + 3),
+        gpuTempC: Math.max(78, config.settings.tempAutoBoostGpuC + 3),
+      };
+    }
+    return base;
+  }, [
+    displayedPreset,
+    runningExecutables.length,
+    simulatedHeatLoad,
+    config.settings.tempAutoBoostEnabled,
+    config.settings.tempAutoBoostCpuC,
+    config.settings.tempAutoBoostGpuC,
+    resolution.isAppActive,
+  ]);
+
+  // Append live thermal samples whenever sensors shift + gentle 2.5s heartbeat for sparklines
+  useEffect(() => {
+    setThermalHistory((prev) => ({
+      cpu: [...prev.cpu.slice(-19), sensors.cpuTempC],
+      gpu: [...prev.gpu.slice(-19), sensors.gpuTempC],
+    }));
+    const timer = window.setInterval(() => {
+      setThermalHistory((prev) => ({
+        cpu: [...prev.cpu.slice(-19), sensors.cpuTempC],
+        gpu: [...prev.gpu.slice(-19), sensors.gpuTempC],
+      }));
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [sensors.cpuTempC, sensors.gpuTempC]);
+
+  const tempBoostPendingSeconds =
+    tempBoostEligible && !tempBoostState.active && tempBoostState.hotSinceMs !== null
+      ? Math.max(
+          1,
+          Math.ceil(
+            config.settings.tempAutoBoostHoldSeconds -
+              (tempBoostClockMs - tempBoostState.hotSinceMs) / 1000
+          )
+        )
+      : 0;
+
+  const tempBoostCooldownSeconds =
+    tempBoostActive && tempBoostState.coolSinceMs !== null
+      ? Math.max(
+          1,
+          Math.ceil(
+            TEMP_AUTOBOOST_COOLDOWN_SECONDS -
+              (tempBoostClockMs - tempBoostState.coolSinceMs) / 1000
+          )
+        )
+      : 0;
+
+  const resetTempBoostPreview = useCallback(() => {
+    setSimulatedHeatLoad(false);
+    setTempBoostState({ active: false, hotSinceMs: null, coolSinceMs: null });
+  }, []);
+
+  // Live Temp Auto-Boost simulator tick using the same pure state machine as Windows 11
+  useEffect(() => {
+    if (!config.settings.tempAutoBoostEnabled) {
+      if (simulatedHeatLoad || tempBoostState.active || tempBoostState.hotSinceMs !== null) {
+        resetTempBoostPreview();
+      }
+      return;
+    }
+
+    const needsTick =
+      simulatedHeatLoad ||
+      tempBoostState.active ||
+      tempBoostState.hotSinceMs !== null ||
+      tempBoostState.coolSinceMs !== null;
+    if (!needsTick) return;
+
+    const runStep = () => {
+      const nowMs = Date.now();
+      setTempBoostClockMs(nowMs);
+      setTempBoostState((prev) => {
+        const decision = evaluateTempAutoBoost({
+          enabled: config.settings.tempAutoBoostEnabled,
+          boostPreset: config.settings.tempAutoBoostPreset,
+          cpuThresholdC: config.settings.tempAutoBoostCpuC,
+          gpuThresholdC: config.settings.tempAutoBoostGpuC,
+          holdSeconds: config.settings.tempAutoBoostHoldSeconds,
+          sensors,
+          nowMs,
+          currentPreset: prev.active ? config.settings.tempAutoBoostPreset : baseDisplayedPreset,
+          watchedAppActive: resolution.isAppActive,
+          onBattery,
+          batteryGuardActive: config.settings.skipOnBattery || config.settings.instantAcPowerReaction,
+          autoSwitchPaused,
+          manualGModeHold: manualOverride !== null,
+          prevState: prev,
+        });
+
+        return decision.state;
+      });
+    };
+
+    runStep();
+    const timer = window.setInterval(runStep, 500);
+    return () => window.clearInterval(timer);
+  }, [
+    config.settings.tempAutoBoostEnabled,
+    config.settings.tempAutoBoostPreset,
+    config.settings.tempAutoBoostCpuC,
+    config.settings.tempAutoBoostGpuC,
+    config.settings.tempAutoBoostHoldSeconds,
+    config.settings.skipOnBattery,
+    config.settings.instantAcPowerReaction,
+    simulatedHeatLoad,
+    tempBoostState.active,
+    tempBoostState.hotSinceMs,
+    tempBoostState.coolSinceMs,
+    sensors,
+    baseDisplayedPreset,
+    resolution.isAppActive,
+    onBattery,
+    autoSwitchPaused,
+    manualOverride,
+    resetTempBoostPreview,
+  ]);
+
+  const prevTempBoostActiveRef = useRef(false);
+  useEffect(() => {
+    const wasActive = prevTempBoostActiveRef.current;
+    prevTempBoostActiveRef.current = tempBoostActive;
+    if (!wasActive && tempBoostActive && config.settings.showGModeOsdToast && !overlayOpen) {
+      const boostLabel = PRESET_CATALOG[config.settings.tempAutoBoostPreset].label;
+      triggerOsdToast(
+        `Temp Auto-Boost: ${boostLabel}`,
+        `BIOS ${getWmiHexForPreset(config.settings.tempAutoBoostPreset, config.settings.wmiTable)} · Sustained ${sensors.cpuTempC}°C/${sensors.gpuTempC}°C`,
+        config.settings.tempAutoBoostPreset === 'g_mode',
+        config.settings.tempAutoBoostPreset
+      );
+    }
+  }, [
+    tempBoostActive,
+    config.settings.showGModeOsdToast,
+    config.settings.tempAutoBoostPreset,
+    config.settings.wmiTable,
+    overlayOpen,
+    sensors.cpuTempC,
+    sensors.gpuTempC,
+    triggerOsdToast,
+  ]);
 
   const cancelLaunchGrace = useCallback(() => {
     setLaunchGraceRemaining(0);
@@ -181,26 +375,33 @@ export default function App() {
     setCooldownRemaining(0);
     setCooldownHeldPreset(null);
     setPendingExitPreset(null);
+    resetTempBoostPreview();
+
+    const idleFallback: ThermalPreset =
+      onBattery && config.settings.instantAcPowerReaction
+        ? config.settings.batteryIdlePreset
+        : config.settings.idlePreset;
 
     if (displayedPreset === 'g_mode') {
-      let restoredTarget: ThermalPreset = config.settings.idlePreset;
+      let restoredTarget: ThermalPreset = idleFallback;
       if (manualOverride === 'g_mode') {
         const restoreManual = preGModeManualRef.current ?? null;
         preGModeManualRef.current = undefined;
         setManualOverride(restoreManual);
-        restoredTarget = restoreManual ?? config.settings.idlePreset;
+        restoredTarget = restoreManual ?? idleFallback;
       } else {
         // G-Mode is active from a running app rule; toggle off to idle return profile
         preGModeManualRef.current = null;
-        setManualOverride(config.settings.idlePreset);
-        restoredTarget = config.settings.idlePreset;
+        setManualOverride(idleFallback);
+        restoredTarget = idleFallback;
       }
 
       if (config.settings.showGModeOsdToast && !overlayOpen) {
         triggerOsdToast(
           'G-Mode OFF',
           `Restored ${PRESET_CATALOG[restoredTarget].label} (${getWmiHexForPreset(restoredTarget, config.settings.wmiTable)})`,
-          false
+          false,
+          restoredTarget
         );
       }
     } else {
@@ -209,7 +410,8 @@ export default function App() {
           triggerOsdToast(
             'G-Mode Blocked (Battery)',
             'Plug in AC power to enable Dell G15 G-Mode',
-            false
+            false,
+            displayedPreset
           );
         }
         return;
@@ -221,16 +423,19 @@ export default function App() {
         triggerOsdToast(
           'G-Mode ON',
           `BIOS ${getWmiHexForPreset('g_mode', config.settings.wmiTable)} · Stock Max Cooling`,
-          true
+          true,
+          'g_mode'
         );
       }
     }
   }, [
     cancelLaunchGrace,
+    resetTempBoostPreview,
     displayedPreset,
     manualOverride,
     onBattery,
     config.settings.idlePreset,
+    config.settings.batteryIdlePreset,
     config.settings.skipOnBattery,
     config.settings.instantAcPowerReaction,
     config.settings.showGModeOsdToast,
@@ -280,9 +485,11 @@ export default function App() {
   useEffect(() => {
     const previous = prevPresetRef.current;
     if (previous !== displayedPreset) {
-      const reason = inCooldown
-        ? `Holding ${PRESET_CATALOG[displayedPreset].label} during exit cooldown.`
-        : resolution.reason;
+      const reason = tempBoostActive
+        ? `Temp Auto-Boost: sustained heat above ${config.settings.tempAutoBoostCpuC}°C CPU / ${config.settings.tempAutoBoostGpuC}°C GPU.`
+        : inCooldown
+          ? `Holding ${PRESET_CATALOG[displayedPreset].label} during exit cooldown.`
+          : resolution.reason;
 
       setTransitions((curr) => [
         {
@@ -296,7 +503,14 @@ export default function App() {
       ]);
       prevPresetRef.current = displayedPreset;
     }
-  }, [displayedPreset, inCooldown, resolution.reason]);
+  }, [
+    displayedPreset,
+    inCooldown,
+    tempBoostActive,
+    config.settings.tempAutoBoostCpuC,
+    config.settings.tempAutoBoostGpuC,
+    resolution.reason,
+  ]);
 
   useEffect(() => {
     if (cooldownRemaining <= 0) {
@@ -420,6 +634,7 @@ export default function App() {
         setLaunchGraceRemaining(config.settings.launchGraceDelaySeconds);
       }
 
+      resetTempBoostPreview();
       setCooldownRemaining(0);
       setCooldownHeldPreset(null);
       setPendingExitPreset(null);
@@ -460,7 +675,20 @@ export default function App() {
     setCooldownRemaining(0);
     setCooldownHeldPreset(null);
     setPendingExitPreset(null);
+    resetTempBoostPreview();
     setManualOverride(preset);
+    if (preset !== null && config.settings.showGModeOsdToast && !overlayOpen) {
+      const label = PRESET_CATALOG[preset].label;
+      const hex = getWmiHexForPreset(preset, config.settings.wmiTable);
+      triggerOsdToast(
+        preset === 'g_mode' ? 'G-Mode ON' : `Profile: ${label}`,
+        preset === 'g_mode'
+          ? `BIOS ${hex} · Stock Max Cooling`
+          : `Dell G15 5511 · BIOS ${hex}`,
+        preset === 'g_mode',
+        preset
+      );
+    }
   };
 
   const handleToggleAutoSwitchPaused = () => {
@@ -470,6 +698,7 @@ export default function App() {
     setPendingExitPreset(null);
     if (!autoSwitchPaused) {
       setPausedHeldPreset(displayedPreset);
+      resetTempBoostPreview();
       setManualOverride(null);
       setAutoSwitchPaused(true);
     } else {
@@ -547,6 +776,7 @@ export default function App() {
     setCooldownRemaining(0);
     setCooldownHeldPreset(null);
     setPendingExitPreset(null);
+    resetTempBoostPreview();
     setManualOverride(null);
     setAutoSwitchPaused(false);
     setPausedHeldPreset(DEFAULT_SETTINGS.idlePreset);
@@ -569,6 +799,34 @@ export default function App() {
     setModalOpen(true);
   };
 
+  const handlePreviewOsd = useCallback(() => {
+    if (overlayOpen) {
+      setOverlayOpen(false);
+    }
+    const label = PRESET_CATALOG[displayedPreset].label;
+    const hex = getWmiHexForPreset(displayedPreset, config.settings.wmiTable);
+    const cornerLabel =
+      config.settings.overlayCorner === 'top-left'
+        ? 'Top Left'
+        : config.settings.overlayCorner === 'bottom-left'
+          ? 'Bottom Left'
+          : config.settings.overlayCorner === 'bottom-right'
+            ? 'Bottom Right'
+            : 'Top Right';
+    triggerOsdToast(
+      displayedPreset === 'g_mode' ? 'G-Mode ON' : `Profile: ${label}`,
+      `BIOS ${hex} · ${cornerLabel} OSD Preview`,
+      displayedPreset === 'g_mode',
+      displayedPreset
+    );
+  }, [
+    overlayOpen,
+    displayedPreset,
+    config.settings.wmiTable,
+    config.settings.overlayCorner,
+    triggerOsdToast,
+  ]);
+
   const currentNav = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
 
   const handleNavClick = (tab: NavSection) => {
@@ -577,11 +835,12 @@ export default function App() {
   };
 
   const handleSetOnBattery = (nextOnBattery: boolean) => {
-    if (nextOnBattery && config.settings.instantAcPowerReaction) {
+    if (nextOnBattery && (config.settings.skipOnBattery || config.settings.instantAcPowerReaction)) {
       cancelLaunchGrace();
       setCooldownRemaining(0);
       setCooldownHeldPreset(null);
       setPendingExitPreset(null);
+      resetTempBoostPreview();
     }
     setOnBattery(nextOnBattery);
   };
@@ -620,10 +879,32 @@ export default function App() {
           })}
         </nav>
 
-        <div className="border-t border-[#1F2937] px-6 py-4 text-xs text-[#64748B]">
-          <p className="font-medium text-[#CBD5E1]">{DELL_G15_5511_HARDWARE.model}</p>
-          <p className="mt-1 leading-relaxed">
-            Windows 11 · Zero telemetry
+        <div
+          className="border-t border-[#1F2937] px-5 py-4 text-xs"
+          data-testid="sidebar-hardware-footer"
+        >
+          <p className="font-medium text-[#E2E8F0]">{DELL_G15_5511_HARDWARE.model}</p>
+          <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[#94A3B8]">
+            {onBattery ? (
+              <Battery className="h-3.5 w-3.5 shrink-0 text-[#FBBF24]" />
+            ) : (
+              <Plug className="h-3.5 w-3.5 shrink-0 text-[#60A5FA]" />
+            )}
+            <span className={onBattery ? 'text-[#FDE68A]' : 'text-[#CBD5E1]'}>
+              {onBattery ? 'On Battery' : 'AC Power'}
+            </span>
+            <span aria-hidden="true" className="text-[#334155]">·</span>
+            <span className="truncate font-mono text-[#94A3B8]">
+              {PRESET_CATALOG[displayedPreset].label}{' '}
+              {getWmiHexForPreset(displayedPreset, config.settings.wmiTable)}
+            </span>
+          </div>
+          <p className="mt-1 font-mono text-[11px] text-[#64748B] tabular-nums">
+            {config.settings.tempAutoBoostEnabled
+              ? tempBoostActive
+                ? `Temp Boost active · ${PRESET_CATALOG[config.settings.tempAutoBoostPreset].label}`
+                : `Temp Boost armed · ${config.settings.tempAutoBoostCpuC}°C/${config.settings.tempAutoBoostGpuC}°C`
+              : `Fail-Safe ${FAILSAFE_CPU_TEMP_C}°C/${FAILSAFE_GPU_TEMP_C}°C · Win 11`}
           </p>
         </div>
       </aside>
@@ -761,9 +1042,22 @@ export default function App() {
               pendingExitPreset={pendingExitPreset}
               displayedPreset={displayedPreset}
               sensors={sensors}
+              thermalHistory={thermalHistory}
               resolution={resolution}
               transitions={transitions}
               overlayOpen={overlayOpen}
+              simulatedHeatLoad={simulatedHeatLoad}
+              tempBoostActive={tempBoostActive}
+              tempBoostPendingSeconds={tempBoostPendingSeconds}
+              tempBoostCooldownSeconds={tempBoostCooldownSeconds}
+              onToggleSimulatedHeat={() => {
+                if (manualOverride !== null) setManualOverride(null);
+                if (autoSwitchPaused) setAutoSwitchPaused(false);
+                if (onBattery && (config.settings.skipOnBattery || config.settings.instantAcPowerReaction)) {
+                  setOnBattery(false);
+                }
+                setSimulatedHeatLoad((prev) => !prev);
+              }}
               onToggleOverlay={() => setOverlayOpen((prev) => !prev)}
               onToggleGModeKey={handleToggleGModeKey}
               onToggleAutoSwitchPaused={handleToggleAutoSwitchPaused}
@@ -801,6 +1095,9 @@ export default function App() {
               settings={config.settings}
               activePreset={displayedPreset}
               sensors={sensors}
+              overlayOpen={overlayOpen}
+              onPreviewOsd={handlePreviewOsd}
+              onToggleOverlay={() => setOverlayOpen((prev) => !prev)}
               onUpdateSettings={handleUpdateSettings}
               onResetDefaults={handleResetDefaults}
             />
@@ -822,14 +1119,15 @@ export default function App() {
         onClose={() => setOverlayOpen(false)}
       />
 
-      {/* 1.5s Focus-Free G-Mode OSD Edge Toast Preview */}
+      {/* 1.5s Focus-Free Animated OSD Capsule Preview */}
       {osdToast && !overlayOpen && (
         <div
+          key={osdToast.id}
           role="status"
           aria-live="polite"
           data-testid="gmode-osd-toast"
-          className={`pointer-events-none fixed z-50 rounded-md border bg-[#0E131E]/95 px-4 py-2.5 shadow-2xl backdrop-blur-sm ${
-            osdToast.isGMode ? 'border-[#F59E0B]/70' : 'border-[#334155]'
+          className={`animate-osd-capsule pointer-events-none fixed z-50 min-w-[252px] overflow-hidden rounded-2xl border bg-[#0E131E]/95 shadow-[0_18px_42px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-md ${
+            PRESET_ACCENTS[osdToast.preset].osdBorderClass
           } ${
             config.settings.overlayCorner === 'top-left'
               ? 'top-20 left-4'
@@ -840,17 +1138,30 @@ export default function App() {
                   : 'top-20 right-4'
           }`}
         >
-          <div className="flex items-center gap-2">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                osdToast.isGMode ? 'bg-[#F59E0B]' : 'bg-[#60A5FA]'
+          <div className="flex items-center gap-3 px-4 py-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#151D2E]">
+              <ThermSwitchLogo className="h-4.5 w-4.5" />
+            </div>
+            <div className="min-w-0">
+              <p
+                className={`truncate text-xs font-semibold tracking-wide ${
+                  PRESET_ACCENTS[osdToast.preset].osdTitleClass
+                }`}
+              >
+                {osdToast.title}
+              </p>
+              <p className="mt-0.5 truncate font-mono text-[11px] text-[#94A3B8]">
+                {osdToast.detail}
+              </p>
+            </div>
+          </div>
+          <div className="h-[2px] w-full bg-[#1E293B]">
+            <div
+              className={`animate-osd-drain h-full w-full ${
+                PRESET_ACCENTS[osdToast.preset].osdBarClass
               }`}
             />
-            <span className="text-xs font-semibold tracking-wide text-[#F8FAFC]">
-              {osdToast.title}
-            </span>
           </div>
-          <p className="mt-0.5 font-mono text-[11px] text-[#94A3B8]">{osdToast.detail}</p>
         </div>
       )}
 
