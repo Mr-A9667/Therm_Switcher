@@ -1,0 +1,47 @@
+name: Feature Request
+description: Suggest a new feature or improvement for ThermSwitch
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea that would make ThermSwitch better while keeping it lightweight, standalone, and zero-telemetry? Share it below!
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature Area
+      options:
+        - Thermal Automation & Rules
+        - Hotkeys / Floating Overlay / OSD
+        - Tray Menu & Dashboard UI
+        - Installer / Updater
+        - Web Configurator
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or use case does this solve?
+      placeholder: "Describe the workflow or pain point you're running into..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      placeholder: "Describe how you'd like this feature to work..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context (Optional)
+      placeholder: "Any mockups, examples, or related settings..."
+    validations:
+      required: false

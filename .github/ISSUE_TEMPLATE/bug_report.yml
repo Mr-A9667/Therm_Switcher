@@ -1,0 +1,72 @@
+name: Bug Report
+description: Report a bug in the ThermSwitch Windows utility, installer, or web configurator
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please fill out the details below so we can reproduce and fix it quickly.
+        > If you found a **security vulnerability**, please do not open a public issue — report it privately via [SECURITY.md](https://github.com/Mr-A9667/Therm_Switcher/blob/main/SECURITY.md).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Windows 11 Desktop Utility (ThermSwitchG15.exe)
+        - Windows Installer / Uninstaller (.bat)
+        - BIOS / WMI / G-Mode Switching
+        - Floating Overlay or Animated OSD
+        - Web Configurator / ZIP Export
+        - Documentation
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ThermSwitch Version
+      description: Which version are you running?
+      placeholder: "e.g. v1.5.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Laptop Model, BIOS & Windows Version
+      description: Helps narrow down Dell WMI or Windows build differences.
+      placeholder: "e.g. Dell G15 5511 (i7-11800H / RTX 3060), BIOS 1.xx.x, Windows 11 24H2"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Clear description of the bug and what you expected to happen instead.
+      placeholder: "Describe the issue..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps to trigger the problem.
+      placeholder: |
+        1. Open ThermSwitch...
+        2. Trigger...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: BIOS Health Check Output / Screenshots (Optional)
+      description: Paste any BIOS / G-Mode Health Check output, error text, or drag-and-drop screenshots here.
+      render: text
+    validations:
+      required: false
