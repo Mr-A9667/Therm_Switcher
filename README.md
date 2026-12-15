@@ -231,6 +231,18 @@ ThermSwitch is a free, open-source project distributed without a commercial code
 No. Running the new `Install-ThermSwitchG15.bat` replaces the installed files in place in `C:\Program Files\ThermSwitch`, leaves zero duplicate files behind, and keeps your saved `apps.json` app rules and settings intact.
 </details>
 
+<details>
+<summary><strong>Why do CPU/GPU temperatures update slower or read slightly lower than GPU-Z / HWiNFO?</strong></summary>
+
+ThermSwitch reads temperatures directly from Dell's **BIOS Embedded Controller (EC)** via ACPI WMI rather than using kernel drivers (`WinRing0` / MSR / SMU) to poll raw silicon die sensors. The BIOS EC intentionally smooths and averages temperatures so fans don't spike on brief 1-second load bursts, which means readings can lag slightly behind live die spikes shown in GPU-Z or HWiNFO. On older Dell laptops with Legacy EC firmware (such as the Dell G5 SE), this EC lag and offset is noticeably larger. The trade-off is **zero kernel drivers** (no anti-cheat conflicts) and readings that match what Dell's own fan curve reacts to.
+</details>
+
+<details>
+<summary><strong>Does ThermSwitch support other Dell laptops like the Dell G5 SE?</strong></summary>
+
+No — **ThermSwitch is built and tested specifically for the Dell G15 5511**, and is not a multi-model utility. While someone has tested it on an older Dell G5 SE (`5505`) and basic BIOS profile switching worked, other models use different EC thermal tables, missing modes (for example, no `Quiet` mode), and slower/different BIOS EC sensor reporting, so behavior outside the Dell G15 5511 is unsupported.
+</details>
+
 ---
 
 ## Repository Structure (For Developers)
