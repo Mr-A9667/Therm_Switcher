@@ -425,6 +425,7 @@ test('PowerShell companion respects config path lock, Launch Grace Delay, folder
   assert.ok(ps.includes('$cfg.settings.batteryIdlePreset'));
   assert.ok(ps.includes('Test-IsOverheating'));
   assert.ok(ps.includes('SetGMode'));
+  assert.ok(ps.includes('-Encoding UTF8'));
   assert.ok(ps.includes('-lt 65000'));
 
   const psLocked = generatePowerShellScript({
@@ -433,3 +434,28 @@ test('PowerShell companion respects config path lock, Launch Grace Delay, folder
   });
   assert.ok(psLocked.includes("Join-Path $env:ProgramData 'ThermSwitch\\apps.json'"));
 });
+
+test('C# app includes assembly metadata, cached G-Mode support probing, UTF-8 no-BOM config I/O, and rotating diagnostic log', () => {
+  const cs = generateCSharpTrayApp(baseConfig);
+  assert.ok(cs.includes('using System.Reflection;'));
+  assert.ok(cs.includes('using System.Globalization;'));
+  assert.ok(cs.includes('[assembly: AssemblyTitle("ThermSwitch")]'));
+  assert.ok(cs.includes('[assembly: AssemblyVersion("1.5.0.0")]'));
+  assert.ok(cs.includes('[assembly: AssemblyFileVersion("1.5.0.0")]'));
+  assert.ok(cs.includes('Dell G15 5511 \\u00B7 v1.5.0'));
+  assert.ok(cs.includes('"BIOS OK | v1.5.0 | "'));
+  assert.ok(cs.includes('IsMethodNotImplementedException'));
+  assert.ok(cs.includes('private static int _getGModeSupport = -1;'));
+  assert.ok(cs.includes('private static int _setGModeSupport = -1;'));
+  assert.ok(cs.includes('if (_setGModeSupport == 0) return false;'));
+  assert.ok(cs.includes('if (_getGModeSupport == 0) return -1;'));
+  assert.ok(cs.includes('if (!rawOk && !_lastInvokeTransportFault)'));
+  assert.ok(cs.includes('private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);'));
+  assert.ok(cs.includes('File.ReadAllText(_appsJsonPath, Utf8NoBom)'));
+  assert.ok(cs.includes('File.WriteAllText(tmpPath, serialized, Utf8NoBom)'));
+  assert.ok(cs.includes('private const long MaxDiagLogBytes = 65536;'));
+  assert.ok(cs.includes('Path.Combine(configDir, "thermswitch.log")'));
+  assert.ok(cs.includes('CultureInfo.InvariantCulture'));
+  assert.ok(cs.includes('AppendDiagLog("BIOS switch -> "'));
+});
+

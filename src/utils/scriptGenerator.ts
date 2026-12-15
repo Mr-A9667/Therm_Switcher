@@ -232,8 +232,10 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
 using System.Management;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -243,6 +245,12 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
+
+[assembly: AssemblyTitle("ThermSwitch")]
+[assembly: AssemblyDescription("Standalone Dell G15 5511 Thermal Switcher, Floating Overlay and Animated OSD")]
+[assembly: AssemblyProduct("ThermSwitch")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 namespace ThermSwitchG15
 {
@@ -2252,6 +2260,8 @@ namespace ThermSwitchG15
         public static uint ActiveModeQueryOp = 0x0Bu;
         public static bool SupportsCurrentModeQuery = false;
         private static bool _capabilitiesProbed = false;
+        private static int _getGModeSupport = -1; // -1 = unknown, 0 = not implemented, 1 = supported
+        private static int _setGModeSupport = -1; // -1 = unknown, 0 = not implemented, 1 = supported
         private static readonly object _wmiLock = new object();
         private static ManagementObject _cachedWmiObj = null;
         private static bool _lastInvokeTransportFault = false;
@@ -2305,6 +2315,24 @@ namespace ThermSwitchG15
         public static void DisposeCache()
         {
             ResetWmiCache();
+        }
+
+        private static bool IsMethodNotImplementedException(Exception ex)
+        {
+            if (ex == null) return false;
+            var mex = ex as ManagementException;
+            if (mex != null)
+            {
+                if (mex.ErrorCode == ManagementStatus.InvalidMethod ||
+                    mex.ErrorCode == ManagementStatus.NotSupported ||
+                    mex.ErrorCode == ManagementStatus.MethodDisabled)
+                {
+                    return true;
+                }
+            }
+            string msg = ex.Message ?? "";
+            return msg.IndexOf("not implemented", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   msg.IndexOf("invalid method", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static bool InvokeAllowlistedRaw(ManagementObject obj, string methodName, uint arg2, out uint result)
@@ -2364,6 +2392,13 @@ namespace ThermSwitchG15
             }
             catch (Exception ex)
             {
+                if (IsMethodNotImplementedException(ex))
+                {
+                    if (string.Equals(methodName, "GetGMode", StringComparison.Ordinal)) _getGModeSupport = 0;
+                    else if (string.Equals(methodName, "SetGMode", StringComparison.Ordinal)) _setGModeSupport = 0;
+                    _lastInvokeTransportFault = false;
+                    return false;
+                }
                 _lastInvokeTransportFault = true;
                 InvalidateWmiCacheLocked();
                 LastWriteError = methodName + ": " + ex.Message;
@@ -2446,6 +2481,11 @@ namespace ThermSwitchG15
             lock (_wmiLock)
             {
                 if (_capabilitiesProbed && !forceReprobe) return;
+                if (forceReprobe)
+                {
+                    _getGModeSupport = -1;
+                    _setGModeSupport = -1;
+                }
                 for (int wmiTry = 0; wmiTry < 2; wmiTry++)
                 {
                     try
@@ -2519,6 +2559,19 @@ namespace ThermSwitchG15
                         uint queryOp;
                         SupportsCurrentModeQuery = TryQueryCurrentModeCode(obj, out currMode, out queryOp);
                         if (SupportsCurrentModeQuery) ActiveModeQueryOp = queryOp;
+
+                        if (_getGModeSupport < 0)
+                        {
+                            uint gmProbe;
+                            if (InvokeQueryUint(obj, "GetGMode", 0u, out gmProbe))
+                            {
+                                _getGModeSupport = 1;
+                            }
+                            else if (!_lastInvokeTransportFault)
+                            {
+                                _getGModeSupport = 0;
+                            }
+                        }
 
                         if (thermalMap != null && SupportedModeCodes.Count > 0)
                         {
@@ -2598,6 +2651,7 @@ namespace ThermSwitchG15
         {
             lock (_wmiLock)
             {
+                if (_setGModeSupport == 0) return false;
                 for (int wmiTry = 0; wmiTry < 2; wmiTry++)
                 {
                     try
@@ -2606,16 +2660,38 @@ namespace ThermSwitchG15
                         if (obj == null) return false;
                         uint res;
                         bool rawOk = InvokeAllowlistedRaw(obj, "SetGMode", enabled ? 1u : 0u, out res);
+                        if (_setGModeSupport == 0) return false;
                         if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        if (rawOk && res == 0u) return true;
-                        uint verify;
-                        if (InvokeQueryUint(obj, "GetGMode", 0u, out verify))
+                        if (!rawOk && !_lastInvokeTransportFault)
                         {
-                            if ((enabled && verify == 1u) || (!enabled && verify == 0u)) return true;
+                            _setGModeSupport = 0;
+                            return false;
                         }
-                        else if (_lastInvokeTransportFault && wmiTry == 0)
+                        if (rawOk && res == 0u)
                         {
-                            continue;
+                            _setGModeSupport = 1;
+                            return true;
+                        }
+                        if (_getGModeSupport != 0)
+                        {
+                            uint verify;
+                            if (InvokeQueryUint(obj, "GetGMode", 0u, out verify))
+                            {
+                                _getGModeSupport = 1;
+                                if ((enabled && verify == 1u) || (!enabled && verify == 0u))
+                                {
+                                    _setGModeSupport = 1;
+                                    return true;
+                                }
+                            }
+                            else if (_lastInvokeTransportFault && wmiTry == 0)
+                            {
+                                continue;
+                            }
+                            else if (!_lastInvokeTransportFault)
+                            {
+                                _getGModeSupport = 0;
+                            }
                         }
                         if (rawOk && !enabled && res != 0u) LastWriteError = "SetGMode(0) status 0x" + res.ToString("X");
                         return false;
@@ -2634,6 +2710,7 @@ namespace ThermSwitchG15
         {
             lock (_wmiLock)
             {
+                if (_getGModeSupport == 0) return -1;
                 for (int wmiTry = 0; wmiTry < 2; wmiTry++)
                 {
                     try
@@ -2643,9 +2720,12 @@ namespace ThermSwitchG15
                         uint res;
                         if (InvokeQueryUint(obj, "GetGMode", 0u, out res))
                         {
+                            _getGModeSupport = 1;
                             return (res == 1u) ? 1 : 0;
                         }
+                        if (_getGModeSupport == 0) return -1;
                         if (_lastInvokeTransportFault && wmiTry == 0) continue;
+                        if (!_lastInvokeTransportFault) _getGModeSupport = 0;
                         return -1;
                     }
                     catch
@@ -2721,17 +2801,22 @@ namespace ThermSwitchG15
                 {
                     uint gCode = (candidates != null && candidates.Length > 0) ? candidates[0] : 0xABu;
                     bool tOk = SetThermalProfile(gCode);
-                    Thread.Sleep(45);
-                    bool gOk = SetGMode(true);
+                    bool gOk = false;
+                    if (_setGModeSupport != 0)
+                    {
+                        Thread.Sleep(45);
+                        gOk = SetGMode(true);
+                    }
                     if (gOk || tOk)
                     {
+                        if (tOk) LastWriteError = "";
                         appliedCode = gCode;
                         return true;
                     }
                 }
                 else
                 {
-                    if (leavingGMode || GetGMode() == 1)
+                    if (_setGModeSupport != 0 && (leavingGMode || GetGMode() == 1))
                     {
                         SetGMode(false);
                         Thread.Sleep(45);
@@ -2810,9 +2895,20 @@ namespace ThermSwitchG15
                         var obj = GetOrOpenWmiObjectLocked(wmiTry > 0);
                         if (obj == null) break;
                         wmiFound = true;
-                        uint gRes;
-                        if (InvokeQueryUint(obj, "GetGMode", 0u, out gRes)) gModeState = (gRes == 1u) ? 1 : 0;
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
+                        if (_getGModeSupport != 0)
+                        {
+                            uint gRes;
+                            if (InvokeQueryUint(obj, "GetGMode", 0u, out gRes))
+                            {
+                                _getGModeSupport = 1;
+                                gModeState = (gRes == 1u) ? 1 : 0;
+                            }
+                            else if (!_lastInvokeTransportFault)
+                            {
+                                _getGModeSupport = 0;
+                            }
+                            if (_lastInvokeTransportFault && wmiTry == 0) continue;
+                        }
                         uint cRes;
                         uint qOp;
                         if (TryQueryCurrentModeCode(obj, out cRes, out qOp))
@@ -2849,7 +2945,7 @@ namespace ThermSwitchG15
             {
                 return "WMI Missing: Run as Administrator on Dell G15 5511 (" + adminText + " | " + pathText + " | " + cfgText + ")";
             }
-            return "BIOS OK | " + tableName + " | Active: " + activeHexText + " | Modes: " + supportedText +
+            return "BIOS OK | v1.5.0 | " + tableName + " | Active: " + activeHexText + " | Modes: " + supportedText +
                    " | Fans: " + fansText + " | Sensors: " + sensorsText + " | G-Mode: " + gText +
                    " | CPU " + sensors.CpuTempC + "C/" + sensors.CpuFanRpm + "RPM" +
                    " | GPU " + sensors.GpuTempC + "C/" + sensors.VideoFanRpm + "RPM | " +
@@ -3693,7 +3789,7 @@ namespace ThermSwitchG15
             };
             var sideModelLabel = new Label
             {
-                Text = "Dell G15 5511",
+                Text = "Dell G15 5511 \\u00B7 v1.5.0",
                 Font = new Font("Segoe UI", 8.25f, FontStyle.Bold),
                 ForeColor = Win11Theme.TextPrimary,
                 Location = new Point(16, 10),
@@ -5910,7 +6006,11 @@ ${ruleEntries}
         private readonly System.Windows.Forms.Timer _launchGraceTimer;
         private readonly System.Windows.Forms.Timer _cooldownTimer;
         private readonly System.Windows.Forms.Timer _configReloadDebounce;
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+        private const long MaxDiagLogBytes = 65536;
+        private readonly object _diagLogLock = new object();
         private readonly string _appsJsonPath;
+        private readonly string _diagLogPath;
         private readonly EventWaitHandle _showMainEvent;
         private readonly ToolStripMenuItem _pauseMenuItem;
         private readonly ToolStripMenuItem _overlayMenuItem;
@@ -5953,6 +6053,8 @@ ${ruleEntries}
             string configDir = Path.Combine(Environment.GetFolderPath(baseFolder), "ThermSwitch");
             Directory.CreateDirectory(configDir);
             _appsJsonPath = Path.Combine(configDir, "apps.json");
+            _diagLogPath = Path.Combine(configDir, "thermswitch.log");
+            AppendDiagLog("Startup v1.5.0 (tray=" + startInTray + ", admin=" + SecuritySelfCheck.IsAdministrator() + ", pathOk=" + _installPathVerified + ")");
 
             _overlay = new DarkGameOverlay(preset =>
             {
@@ -6786,14 +6888,14 @@ ${watcherSetup}
                 {
                     try
                     {
-                        string prevJson = File.ReadAllText(_appsJsonPath);
+                        string prevJson = File.ReadAllText(_appsJsonPath, Utf8NoBom);
                         if (!string.IsNullOrEmpty(prevJson) && prevJson.Length <= MaxConfigBytes)
                         {
                             var prevObj = serializer.DeserializeObject(prevJson) as Dictionary<string, object>;
                             if (prevObj != null)
                             {
-                                File.WriteAllText(bakPath, prevJson);
-                                File.WriteAllText(bakHashPath, SecuritySelfCheck.ComputeSha256Hex(prevJson));
+                                File.WriteAllText(bakPath, prevJson, Utf8NoBom);
+                                File.WriteAllText(bakHashPath, SecuritySelfCheck.ComputeSha256Hex(prevJson), Utf8NoBom);
                             }
                         }
                     }
@@ -6801,7 +6903,7 @@ ${watcherSetup}
                 }
 
                 string tmpPath = _appsJsonPath + ".tmp";
-                File.WriteAllText(tmpPath, serialized);
+                File.WriteAllText(tmpPath, serialized, Utf8NoBom);
                 if (File.Exists(_appsJsonPath))
                 {
                     File.Replace(tmpPath, _appsJsonPath, null);
@@ -6814,11 +6916,11 @@ ${watcherSetup}
                 if (_configIntegrityBackup)
                 {
                     string nextHash = SecuritySelfCheck.ComputeSha256Hex(serialized);
-                    File.WriteAllText(hashPath, nextHash);
+                    File.WriteAllText(hashPath, nextHash, Utf8NoBom);
                     if (!File.Exists(bakPath))
                     {
-                        File.WriteAllText(bakPath, serialized);
-                        File.WriteAllText(bakHashPath, nextHash);
+                        File.WriteAllText(bakPath, serialized, Utf8NoBom);
+                        File.WriteAllText(bakHashPath, nextHash, Utf8NoBom);
                     }
                 }
             }
@@ -6849,10 +6951,10 @@ ${watcherSetup}
                 var info = new FileInfo(jsonPath);
                 if (info.Length <= 0 || info.Length > MaxConfigBytes) return null;
 
-                string json = File.ReadAllText(jsonPath);
+                string json = File.ReadAllText(jsonPath, Utf8NoBom);
                 if (enforceHash && File.Exists(hashPath))
                 {
-                    string expectedHash = File.ReadAllText(hashPath).Trim().ToLowerInvariant();
+                    string expectedHash = File.ReadAllText(hashPath, Utf8NoBom).Trim().ToLowerInvariant();
                     string actualHash = SecuritySelfCheck.ComputeSha256Hex(json);
                     if (expectedHash.Length == 64 && !string.Equals(expectedHash, actualHash, StringComparison.OrdinalIgnoreCase))
                     {
@@ -6886,10 +6988,11 @@ ${watcherSetup}
                     {
                         try
                         {
-                            string recoveredJson = File.ReadAllText(bakPath);
-                            File.WriteAllText(_appsJsonPath, recoveredJson);
-                            File.WriteAllText(hashPath, SecuritySelfCheck.ComputeSha256Hex(recoveredJson));
+                            string recoveredJson = File.ReadAllText(bakPath, Utf8NoBom);
+                            File.WriteAllText(_appsJsonPath, recoveredJson, Utf8NoBom);
+                            File.WriteAllText(hashPath, SecuritySelfCheck.ComputeSha256Hex(recoveredJson), Utf8NoBom);
                             _configRecoveredFromBackup = true;
+                            AppendDiagLog("Recovered apps.json from verified backup");
                         }
                         catch { }
                     }
@@ -6900,13 +7003,13 @@ ${watcherSetup}
                 {
                     try
                     {
-                        string currentJson = File.ReadAllText(_appsJsonPath);
+                        string currentJson = File.ReadAllText(_appsJsonPath, Utf8NoBom);
                         string h = SecuritySelfCheck.ComputeSha256Hex(currentJson);
-                        File.WriteAllText(hashPath, h);
+                        File.WriteAllText(hashPath, h, Utf8NoBom);
                         if (!File.Exists(bakPath))
                         {
-                            File.WriteAllText(bakPath, currentJson);
-                            File.WriteAllText(bakHashPath, h);
+                            File.WriteAllText(bakPath, currentJson, Utf8NoBom);
+                            File.WriteAllText(bakHashPath, h, Utf8NoBom);
                         }
                     }
                     catch { }
@@ -7579,6 +7682,33 @@ ${watcherSetup}
             return ApplyPreset(preset, forceBiosWrite, showOsdIfHidden, null);
         }
 
+        private void AppendDiagLog(string message)
+        {
+            if (string.IsNullOrEmpty(_diagLogPath) || string.IsNullOrEmpty(message)) return;
+            lock (_diagLogLock)
+            {
+                try
+                {
+                    if (File.Exists(_diagLogPath))
+                    {
+                        var info = new FileInfo(_diagLogPath);
+                        if (info.Length > MaxDiagLogBytes)
+                        {
+                            string[] existing = File.ReadAllLines(_diagLogPath, Utf8NoBom);
+                            int keep = Math.Min(200, existing.Length);
+                            int start = existing.Length - keep;
+                            var trimmed = new string[keep];
+                            Array.Copy(existing, start, trimmed, 0, keep);
+                            File.WriteAllLines(_diagLogPath, trimmed, Utf8NoBom);
+                        }
+                    }
+                    string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " | " + message + Environment.NewLine;
+                    File.AppendAllText(_diagLogPath, line, Utf8NoBom);
+                }
+                catch { }
+            }
+        }
+
         private bool ApplyPreset(string preset, bool forceBiosWrite, bool showOsdIfHidden, Action<bool> onCompleted)
         {
             if (_biosFailSafeGuard && preset == "quiet" &&
@@ -7625,6 +7755,7 @@ ${watcherSetup}
                         _lastBiosError = string.IsNullOrEmpty(biosErr)
                             ? ("BIOS rejected " + preset + " switch")
                             : biosErr;
+                        AppendDiagLog("BIOS switch FAILED -> " + preset + ": " + _lastBiosError);
                         if (showOsdIfHidden && _showGModeOsdToast)
                         {
                             _osdToast.ShowToast(
@@ -7640,6 +7771,7 @@ ${watcherSetup}
                     _lastBiosError = "";
                     _dellThermalCodes[preset] = appliedCode;
                     _activePreset = preset;
+                    AppendDiagLog("BIOS switch -> " + preset + " (0x" + appliedCode.ToString("X2") + ")");
                     UpdateTrayMenuChecks();
                     if (_syncWindowsPowerMode) WindowsPowerOverlay.Sync(preset);
                     if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);
@@ -8093,7 +8225,7 @@ $ExternalConfigPath = Join-Path ${settings.lockConfigToProgramData ? '$env:Progr
 if (Test-Path $ExternalConfigPath) {
     try {
         if ((Get-Item $ExternalConfigPath).Length -le 131072) {
-            $cfg = Get-Content -Path $ExternalConfigPath -Raw | ConvertFrom-Json
+            $cfg = Get-Content -Path $ExternalConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($cfg.settings) {
                 if ($cfg.settings.idlePreset) { $DefaultExitPreset = $cfg.settings.idlePreset }
                 if ($null -ne $cfg.settings.autoRevertOnExit) { $AutoRevertOnExit = [bool]$cfg.settings.autoRevertOnExit }
