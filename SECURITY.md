@@ -42,6 +42,7 @@ ThermSwitch is designed to be minimal, auditable, and strictly local:
 - **Inspectable Source & Local Compilation:** The release installer embeds plain-text C# source (`ThermSwitchG15.cs`) and compiles `ThermSwitchG15.exe` locally on your machine using Windows' built-in `.NET Framework 4.x` compiler (`csc.exe`). You can inspect every line of the installer and generated source before running it.
 - **Least-Scope Elevation:** Administrator privileges are required only to invoke Dell's local BIOS WMI thermal interface (`root\WMI` / `AWCCWmiMethodFunction`), read local temperature/power metrics, and register the optional Windows Task Scheduler logon task.
 - **Local Configuration Only:** App rules and preferences are stored locally in `apps.json` (Windows utility) or browser `localStorage` (web configurator) and never leave your device.
+- **Local Tamper Hardening (Not a Third-Party Audit):** Installing into ACL-locked `C:\Program Files\ThermSwitch` and signing locally (`CN=ThermSwitch Local Code Signing`) helps protect the compiled binary from unprivileged on-disk tampering, while `apps.json.sha256` / `.bak` guards config integrity. These measures are **not** a substitute for a commercial EV certificate or an independent security audit; trust rests on inspecting the un-obfuscated source before compiling locally.
 - **Clean Removal:** Running `Uninstall-ThermSwitchG15.bat` stops the utility, removes the scheduled startup task, and cleans up installed program files.
 
 ---

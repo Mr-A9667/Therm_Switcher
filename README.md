@@ -31,9 +31,9 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 
 | Metric | Specification |
 | :--- | :--- |
-| **Target Hardware** | Dell G15 5511 (and compatible Dell G-Series / Alienware `AWCCWmiMethodFunction` BIOSes) |
+| **Target Hardware** | **Dell G15 5511** (`AWCCWmiMethodFunction` ACPI BIOS; other Dell models unsupported) |
 | **Idle Footprint** | ~8–11 MB RAM, 0.0% idle CPU |
-| **Anti-Cheat Safety** | 100% safe — no `WinRing0`, no unsigned kernel drivers, no direct EC pokes |
+| **Anti-Cheat Safety** | Kernel-free — no `WinRing0`, unsigned drivers, direct EC pokes, or game-memory access (not guaranteed with every anti-cheat policy) |
 | **Network & Privacy** | 100% offline — zero network requests, zero API keys, zero analytics |
 
 ---
@@ -158,7 +158,7 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 
 ## Requirements
 
-* **Laptop:** Dell G15 5511 (or compatible Dell G-Series / Alienware `AWCCWmiMethodFunction` ACPI BIOS)
+* **Laptop:** **Dell G15 5511** (official support is limited to the 5511's `AWCCWmiMethodFunction` ACPI BIOS; other models are unsupported)
 * **OS:** Windows 11 (`x64`)
 * **Compiler:** Built-in Windows `.NET Framework 4.x` (`csc.exe`) — already included in Windows 11; zero external downloads or SDKs needed
 
@@ -234,13 +234,25 @@ No. Running the new `Install-ThermSwitchG15.bat` replaces the installed files in
 <details>
 <summary><strong>Why do CPU/GPU temperatures update slower or read slightly lower than GPU-Z / HWiNFO?</strong></summary>
 
-ThermSwitch reads temperatures directly from Dell's **BIOS Embedded Controller (EC)** via ACPI WMI rather than using kernel drivers (`WinRing0` / MSR / SMU) to poll raw silicon die sensors. The BIOS EC intentionally smooths and averages temperatures so fans don't spike on brief 1-second load bursts, which means readings can lag slightly behind live die spikes shown in GPU-Z or HWiNFO. On older Dell laptops with Legacy EC firmware (such as the Dell G5 SE), this EC lag and offset is noticeably larger. The trade-off is **zero kernel drivers** (no anti-cheat conflicts) and readings that match what Dell's own fan curve reacts to.
+ThermSwitch reads temperatures directly from Dell's **BIOS Embedded Controller (EC)** via ACPI WMI rather than using kernel drivers (`WinRing0` / MSR / SMU) to poll raw silicon die sensors. The BIOS EC intentionally smooths and averages temperatures so fans don't spike on brief 1-second load bursts, which means readings can lag slightly behind live die spikes shown in GPU-Z or HWiNFO. On older Dell laptops with Legacy EC firmware (such as the Dell G5 SE), this EC lag and offset is noticeably larger. The trade-off is **zero kernel drivers** (avoiding kernel-driver anti-cheat conflicts) and readings that match what Dell's own fan curve reacts to.
 </details>
 
 <details>
 <summary><strong>Does ThermSwitch support other Dell laptops like the Dell G5 SE?</strong></summary>
 
 No — **ThermSwitch is built and tested specifically for the Dell G15 5511**, and is not a multi-model utility. While someone has tested it on an older Dell G5 SE (`5505`) and basic BIOS profile switching worked, other models use different EC thermal tables, missing modes (for example, no `Quiet` mode), and slower/different BIOS EC sensor reporting, so behavior outside the Dell G15 5511 is unsupported.
+</details>
+
+<details>
+<summary><strong>What happens if ThermSwitch crashes or is force-closed while a profile is active?</strong></summary>
+
+Your laptop stays protected by **Dell's stock BIOS/EC thermal hardware curves** — ThermSwitch never overrides fan tables, thermal throttling, or power limits. On a normal exit, ThermSwitch automatically reverts `G-Mode` back to `Balanced` (`0xA0`). If the process is force-killed unexpectedly, the last selected factory profile remains active (with Dell's native EC fan ramps still enforcing safe temperatures) until you reopen ThermSwitch, press the hardware G-Key, or reboot.
+</details>
+
+<details>
+<summary><strong>How does ThermSwitch handle differences across Dell G15 5511 BIOS versions?</strong></summary>
+
+Instead of firing blind writes, `DiscoverCapabilities()` queries Dell's `Thermal_Information` ACPI table at startup to detect whether the BIOS uses newer **USTT** (`0xA0–0xAB`) or **Legacy** (`0x96–0xAB`) codes, probes `GetGMode` / `SetGMode` support once (`Thermal_Control`-only BIOSes skip unsupported `SetGMode` calls), and reads back the active register (`0x0C`/`0x0B`) when supported to verify switches. You can inspect your exact BIOS table and live WMI status anytime using the read-only **BIOS / G-Mode Health Check** in Settings.
 </details>
 
 ---
