@@ -409,20 +409,19 @@ test('All-in-one single-folder ZIP package contains all 6 Windows 11 files with 
 
 test('Self-contained Windows 11 Installer auto-elevates via UAC, generates ThermSwitch.ico, uses SID ACLs, and extracts valid source files', () => {
   const installer = generateWindowsInstallerBatchFile(baseConfig);
-  const payloadStart = installer.indexOf(':::BEGIN ThermSwitchG15.cs:::');
-  assert.ok(payloadStart > 0, 'Installer must contain embedded ThermSwitchG15.cs marker');
-
-  const batchHeader = installer.slice(0, payloadStart);
+  const batchHeader = installer.slice(0, installer.indexOf('\r\nThermSwitchG15.cs '));
+  assert.ok(batchHeader.includes(':::TS1\r\nengine.ps1 '));
   assert.equal(/[^\x00-\x7F]/.test(installer), false, 'Install-ThermSwitchG15.bat must be pure 7-bit ASCII');
   assert.equal(/\^\s*$/m.test(batchHeader), false, 'Batch header must not use fragile ^ line continuations');
 
-  assert.ok(batchHeader.includes('Start-Process -FilePath $env:SELF_BAT -Verb RunAs'));
+  assert.ok(batchHeader.includes("$info.Verb='runas'"));
+  assert.ok(batchHeader.includes('$child.WaitForExit()'));
   assert.ok(batchHeader.includes('ThermSwitch.ico'));
-  assert.ok(batchHeader.includes('/win32icon:"%STAGE_ICO%"'));
-  assert.ok(batchHeader.includes('/win32manifest:"%BUILD_MANIFEST%"'));
+  assert.ok(batchHeader.includes('/win32icon:ThermSwitch.ico'));
+  assert.ok(batchHeader.includes('/win32manifest:ThermSwitchG15.manifest'));
   assert.ok(batchHeader.includes("level=''requireAdministrator''"));
   assert.ok(batchHeader.includes('"1.5.0"'));
-  assert.ok(batchHeader.includes('%ProgramFiles%\\ThermSwitch'));
+  assert.ok(batchHeader.includes("Get-SetupRoot 'ProgramFiles'),'ThermSwitch'"));
   assert.ok(batchHeader.includes('/reference:System.Core.dll'));
   assert.ok(batchHeader.includes('*S-1-5-18:(OI)(CI)F'));
   assert.ok(batchHeader.includes('*S-1-5-32-544:(OI)(CI)F'));
@@ -430,32 +429,29 @@ test('Self-contained Windows 11 Installer auto-elevates via UAC, generates Therm
   assertNoCertificateManagement(installer);
   assert.ok(batchHeader.includes('CurrentVersion\\Uninstall\\ThermSwitchG15'));
   assert.ok(batchHeader.includes('DisplayIcon'));
-  assert.ok(batchHeader.includes('Start Menu\\Programs\\ThermSwitch.lnk'));
-  assert.ok(batchHeader.includes('schtasks /Create /F /RL HIGHEST /SC ONLOGON'));
+  assert.ok(batchHeader.includes("Get-SetupRoot 'CommonPrograms'),'ThermSwitch.lnk'"));
+  assert.ok(batchHeader.includes('schtasks.exe" /Create /F /RL HIGHEST /SC ONLOGON'));
   assert.ok(batchHeader.includes('AllowStartIfOnBatteries -DontStopIfGoingOnBatteries'));
   assert.ok(batchHeader.includes('--tray'));
   assert.ok(batchHeader.includes('pause'));
 
+  // Read lengths in bytes, including the nested standalone removal package.
   const extracted = new Map<string, string>();
-  let currentFile: string | null = null;
-  let buffer: string[] = [];
-  for (const line of installer.split(/\r?\n/)) {
-    if (line.startsWith(':::BEGIN ') && line.endsWith(':::')) {
-      currentFile = line.slice(9, line.length - 3);
-      buffer = [];
-    } else if (line === ':::END FILE:::') {
-      if (currentFile) {
-        extracted.set(currentFile, buffer.join('\n') + '\n');
-        currentFile = null;
-      }
-    } else if (currentFile) {
-      buffer.push(line);
-    }
+  const bytes = Buffer.from(installer);
+  let offset = bytes.indexOf(':::TS1\r\n') + 8;
+  while (offset < bytes.length) {
+    const end = bytes.indexOf('\r\n', offset);
+    assert.ok(end > offset);
+    const [name, length] = bytes.toString('ascii', offset, end).split(' ');
+    offset = end + 2;
+    assert.ok(Number(length) > 0 && !extracted.has(name));
+    extracted.set(name, bytes.toString('utf8', offset, offset + Number(length)));
+    offset += Number(length);
   }
-
-  assert.equal(extracted.size, 3, 'Must extract exactly 3 embedded files');
-  assert.equal(extracted.get('ThermSwitchG15.cs'), generateCSharpTrayApp(baseConfig));
-  assert.equal(extracted.get('apps.json'), generateAppsJsonConfig(baseConfig));
+  assert.equal(offset, bytes.length);
+  assert.equal(extracted.size, 5, 'Expected engine, operations and three application files');
+  assert.equal(extracted.get('ThermSwitchG15.cs'), generateCSharpTrayApp(baseConfig).replace(/\r?\n/g, '\r\n'));
+  assert.equal(extracted.get('apps.json'), generateAppsJsonConfig(baseConfig).replace(/\r?\n/g, '\r\n'));
   assert.equal(extracted.get('Uninstall-ThermSwitchG15.bat'), generateWindowsUninstallerBatchFile());
 });
 
@@ -537,20 +533,15 @@ test('C# app includes assembly metadata, cached G-Mode support probing, UTF-8 no
 
 test('Finding 8.1: Installer checks staged compilation before stopping app, supports backup/rollback, and has valid batch labels', () => {
   const installer = generateWindowsInstallerBatchFile(baseConfig);
-  const payloadStart = installer.indexOf(':::BEGIN ThermSwitchG15.cs:::');
-  const batchHeader = installer.slice(0, payloadStart);
-
-  // Uses unique ACL-locked staging directory under %SystemRoot%\Temp, never user-writable %TEMP%\ThermSwitchInstall
-  assert.equal(batchHeader.includes('%TEMP%\\ThermSwitchInstall'), false);
-  assert.equal(batchHeader.includes("$env:TEMP 'thermswitch_local.cer'"), false);
-  assert.ok(batchHeader.includes('%SystemRoot%\\Temp\\ThermSwitchStage_%STAGE_ID%'));
-  assert.ok(batchHeader.includes('icacls "%STAGE_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"'));
+  const batchHeader = installer.slice(0, installer.indexOf('\r\nThermSwitchG15.cs '));
+  assert.ok(batchHeader.includes('ThermSwitchStage_') && batchHeader.includes('[guid]::NewGuid()'));
+  assert.ok(batchHeader.includes('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'));
+  assert.ok(batchHeader.includes('GetSecurityDescriptorSddlForm'));
   assert.ok(batchHeader.includes('ReparsePoint'));
-
-  // Both compiler branches must check exit status and a nonempty output before stopping the app.
-  const compileIdx = batchHeader.lastIndexOf('"%CSC%" /nologo');
-  const afterCompile = batchHeader.indexOf('\n:inst_after_compile');
-  const sizeCheck = batchHeader.indexOf('(Get-Item -LiteralPath $env:STAGE_EXE).Length -le 0');
+  assert.ok(!batchHeader.includes('%TEMP%'));
+  const compileIdx = batchHeader.indexOf('& $compiler @options');
+  const afterCompile = batchHeader.indexOf('if ($LASTEXITCODE -ne 0');
+  const sizeCheck = batchHeader.indexOf('[IO.FileInfo]::new($env:STAGE_EXE).Length -le 0');
   const stopProcIdx = batchHeader.indexOf('Stop-Process -Force');
   const backupIdx = batchHeader.indexOf(':inst_skip_backup');
   const installAtomicIdx = batchHeader.indexOf('Install-Atomic');
@@ -559,16 +550,14 @@ test('Finding 8.1: Installer checks staged compilation before stopping app, supp
   const rollbackFailedIdx = batchHeader.indexOf(':inst_rollback_failed');
 
   assert.ok(compileIdx > 0 && afterCompile > compileIdx && sizeCheck > afterCompile && stopProcIdx > sizeCheck);
-  const checks = batchHeader.slice(afterCompile, stopProcIdx);
-  assert.equal(checks.match(/if %errorlevel% neq 0 goto :inst_build_failed/g)?.length, 2);
-  assert.ok(checks.includes('Test-Path -LiteralPath $env:STAGE_EXE'));
+  assert.ok(batchHeader.slice(afterCompile, sizeCheck).includes('[IO.File]::Exists($env:STAGE_EXE)'));
   assert.ok(backupIdx > stopProcIdx, 'Upgrade backup must happen after stopping existing process');
   assert.ok(installAtomicIdx > backupIdx, 'Atomic replacement must happen after backup');
   assert.ok(rollbackIdx > installAtomicIdx);
   assert.ok(rollbackUpgradeIdx > rollbackIdx);
   assert.ok(rollbackFailedIdx > rollbackUpgradeIdx);
 
-  assert.ok(batchHeader.includes('exit /b 2'));
+  assert.ok(batchHeader.includes('return 2'));
   assert.ok(batchHeader.includes('exit /b 6'));
   assert.ok(batchHeader.includes('if exist "%CONFIG_DIR%\\apps.json" goto :inst_skip_config_copy'));
 

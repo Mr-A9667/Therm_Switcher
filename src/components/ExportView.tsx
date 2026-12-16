@@ -8,9 +8,11 @@ import {
   OVERLAY_CORNER_OPTIONS,
   PRESET_CATALOG,
 } from '../types';
+import { checkInitialConfig } from '../utils/installer/package';
 import { estimateFootprint } from '../utils/presetEngine';
 import {
   generateAllArtifacts,
+  generateAppsJsonConfig,
   GeneratedArtifact,
   generatePackageZipBytes,
   PACKAGE_FOLDER_NAME,
@@ -40,6 +42,11 @@ export function ExportView({ config, onAcknowledge }: ExportViewProps) {
         </button>
       </section>
     );
+  }
+  try {
+    checkInitialConfig(generateAppsJsonConfig(config));
+  } catch (error) {
+    return <p role="alert" className="p-6 text-amber-300">{(error as Error).message}</p>;
   }
   return <PackageExport config={config} />;
 }
@@ -117,6 +124,10 @@ function PackageExport({ config }: { config: AppConfig }) {
               Packages every file together inside one clean folder (<span className="font-mono text-xs text-[#CBD5E1]">{PACKAGE_FOLDER_NAME}\</span>). Extract once and double-click <span className="font-mono text-xs text-[#CBD5E1]">Install-ThermSwitchG15.bat</span> to install the DPI-scaled dark Windows 11 desktop app (fullscreen-ready, Browse <span className="font-mono text-xs text-[#CBD5E1]">.exe</span> + installed app picker, live hotkey picker, direct <span className="font-mono text-xs text-[#CBD5E1]">{config.settings.gModeKeyBinding === 'Dell-GKey' ? 'Dell G-Key' : config.settings.gModeKeyBinding}</span> G-Mode, and slim edge-tuck overlay).
             </p>
             <p className="mt-2 text-sm text-[#CBD5E1]">{unsignedPolicy}</p>
+            <p className="mt-2 text-sm text-[#CBD5E1]">
+              Installation uses the embedded package only. Editing adjacent files has no effect.
+              Change rules here and export again to update the initial configuration.
+            </p>
             <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#64748B] tabular-nums">
               <span>{activeRuleCount} watched apps</span>
               <span aria-hidden="true">·</span>

@@ -166,6 +166,10 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 
 ## Installation & Updating
 
+The installer uses only its embedded application source, initial rules and uninstaller. The other files in the ZIP remain available for inspection and standalone use. Editing them does not change the installation. To customize a new installation, edit the rules in the configurator and export again. Initial `apps.json` must fit in 128 KiB including UTF-8 encoding and Windows line endings.
+
+Use the downloaded batch file unchanged. Saving it with a text editor can invalidate its integrity checks. Run it locally and approve elevation with the same Windows account. If setup detects rules in a different configuration location, it stops without migrating them. Keep the original location when upgrading.
+
 1. Download [**`ThermSwitch-DellG15-5511-Win11.zip`**](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) (or grab a specific release from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases)) and extract it into one folder (`ThermSwitch-DellG15-5511\`).
 2. Double-click **`Install-ThermSwitchG15.bat`** and click **Yes** on the Windows UAC prompt.
 

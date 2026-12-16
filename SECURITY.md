@@ -36,6 +36,12 @@ Instead, report it privately using either option:
 
 ## Security Design & Transparency
 
+The standard installer and uninstaller check a bounded snapshot before and after the elevation request. The elevated process receives the verifier and expected SHA-256 from the original launcher. It reads the package as data, verifies the entire snapshot and each embedded entry, and runs the verified engine from memory. Setup compiles from protected staging. Files beside the batch file are ignored.
+
+These checks detect corruption and changes between reads. A replacement of the entire unsigned launcher before it runs can also replace the verifier and expected hashes. Obtain the original package from a trusted source. Setup requires Windows PowerShell 5.1 and the same account across elevation. Leave organizational security policies in place.
+
+This development increment covers package inputs. The existing post-build installation and removal steps still have limited rollback and no persistent recovery journal. Do not rely on crash recovery in this build.
+
 ThermSwitch is designed to be minimal, auditable, and strictly local:
 
 - **Zero Telemetry & Fully Offline:** Neither the Windows 11 desktop utility nor the web configurator makes outbound network calls, collects analytics, or uses API keys.

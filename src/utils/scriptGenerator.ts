@@ -17,6 +17,7 @@ import {
 } from '../types';
 import { parseHotkey } from './hotkeyParser';
 import { buildZipArchive } from './zipBuilder';
+import { buildLauncher } from './installer/package';
 
 export const PACKAGE_FOLDER_NAME = 'ThermSwitch-DellG15-5511';
 export const PACKAGE_ZIP_FILENAME = 'ThermSwitch-DellG15-5511-Win11.zip';
@@ -147,6 +148,11 @@ export function generatePackageReadme(config: AppConfig): string {
   return `ThermSwitch v1.5.0 for ${DELL_G15_5511_HARDWARE.model} (Windows 11)
 ============================================================
 Hardware: ${DELL_G15_5511_HARDWARE.cpu} | ${DELL_G15_5511_HARDWARE.ram} | ${DELL_G15_5511_HARDWARE.gpu}
+
+Installation uses only the embedded package. Editing adjacent files does not change the installer.
+Regenerate the installer in the configurator to change its initial rules.
+Use the original batch file unchanged. Approve elevation with the same Windows account.
+Development build: interrupted installations do not yet have persistent recovery.
 
 Quick Install:
 1. Extract this entire folder (${PACKAGE_FOLDER_NAME}) to any location.
@@ -9101,125 +9107,26 @@ export function generateWindowsInstallerBatchFile(config: AppConfig): string {
     throw new Error('Automatic self-signing has ended. Acknowledge the unsigned installation policy before exporting.');
   }
 
-  const configDirExpr = config.settings.lockConfigToProgramData
-    ? '%ProgramData%\\ThermSwitch'
-    : '%LOCALAPPDATA%\\ThermSwitch';
-
   const configAclLine = config.settings.lockConfigToProgramData
-    ? `icacls "%CONFIG_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)R" >nul
+    ? `"%TS_SYS%\\icacls.exe" "%CONFIG_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)R" >nul
 if %errorlevel% neq 0 goto :inst_rollback`
     : `rem User-editable config stored in %LOCALAPPDATA%\\ThermSwitch (strict 128 KB validation enforced on load)`;
 
   const autoStartBlock = config.settings.autoStartAtLogin
     ? `echo [5/6] Registering silent elevated Windows 11 login task (--tray, no UAC prompt on boot)...
-schtasks /Create /F /RL HIGHEST /SC ONLOGON /TN "ThermSwitchG15" /TR "\\"%INSTALL_DIR%\\ThermSwitchG15.exe\\" --tray" >nul
+"%TS_SYS%\\schtasks.exe" /Create /F /RL HIGHEST /SC ONLOGON /TN "ThermSwitchG15" /TR "\\"%INSTALL_DIR%\\ThermSwitchG15.exe\\" --tray" >nul
 if %errorlevel% neq 0 goto :inst_rollback
 set "CREATED_TASK=1"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; Set-ScheduledTask -TaskName 'ThermSwitchG15' -Settings $s | Out-Null" >nul 2>&1`
+"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; Set-ScheduledTask -TaskName 'ThermSwitchG15' -Settings $s | Out-Null" >nul 2>&1`
     : `echo [5/6] Login auto-start disabled in settings (skipping scheduled task)...`;
 
-  const embeddedCSharp = generateCSharpTrayApp(config).trimEnd();
-  const embeddedAppsJson = generateAppsJsonConfig(config).trimEnd();
-  const embeddedUninstaller = generateWindowsUninstallerBatchFile().trimEnd();
-
-  return `@echo off
-setlocal
-title ThermSwitch Installer - Dell G15 5511 (Windows 11)
-set "SELF_BAT=%~f0"
-set "SRC_DIR=%~dp0"
-
-net session >nul 2>&1
-if %errorlevel% equ 0 goto :inst_is_admin
-
-echo Requesting Administrator permission (Windows UAC)...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process -FilePath $env:SELF_BAT -Verb RunAs } catch { exit 1 }"
-if %errorlevel% neq 0 goto :inst_uac_failed
-exit /b 0
-
-:inst_uac_failed
-echo.
-echo [ERROR] Administrator permission is required to install into Program Files.
-echo Please click Yes on the Windows Administrator prompt, or right-click this file and choose Run as administrator.
-echo.
-pause
-exit /b 1
-
-:inst_is_admin
-echo ========================================================================
-echo  ThermSwitch Hardened Installer for Dell G15 5511 (Windows 11 Native)
-echo ========================================================================
-echo.
-
-set "CSC=%SystemRoot%\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe"
-if not exist "%CSC%" set "CSC=%SystemRoot%\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe"
-if not exist "%CSC%" goto :inst_no_csc
-
-set "INSTALL_DIR=%ProgramFiles%\\ThermSwitch"
-set "CONFIG_DIR=${configDirExpr}"
-set "START_MENU=%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\ThermSwitch.lnk"
+  const operations = `@echo off
+setlocal DisableDelayedExpansion
 set "UNINSTALL_KEY=HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ThermSwitchG15"
-set "STAGE_DIR="
-set "BACKUP_DIR="
 set "IS_UPGRADE=0"
 set "CREATED_SHORTCUT=0"
 set "CREATED_REG=0"
 set "CREATED_TASK=0"
-
-set "STAGE_ID="
-for /f "usebackq delims=" %%S in (\`powershell -NoProfile -Command "[Guid]::NewGuid().ToString('N')"\`) do set "STAGE_ID=%%S"
-if "%STAGE_ID%"=="" goto :inst_stage_failed
-set "STAGE_DIR=%SystemRoot%\\Temp\\ThermSwitchStage_%STAGE_ID%"
-mkdir "%STAGE_DIR%" >nul 2>&1
-if %errorlevel% neq 0 goto :inst_stage_failed
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $it=Get-Item -LiteralPath $env:STAGE_DIR -Force; if ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Staging reparse point rejected' }"
-if %errorlevel% neq 0 goto :inst_stage_failed
-
-icacls "%STAGE_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" >nul
-if %errorlevel% neq 0 goto :inst_stage_failed
-
-set "BACKUP_DIR=%STAGE_DIR%\\backup"
-mkdir "%BACKUP_DIR%" >nul 2>&1
-if not exist "%BACKUP_DIR%" goto :inst_stage_failed
-
-if exist "%SRC_DIR%ThermSwitchG15.cs" goto :inst_use_local
-
-echo Preparing embedded plain-text source files in locked staging folder...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $lines=[System.IO.File]::ReadAllLines($env:SELF_BAT); $cur=$null; $buf=New-Object System.Collections.Generic.List[string]; $enc=New-Object System.Text.UTF8Encoding($false); $allowed=@('ThermSwitchG15.cs','apps.json','Uninstall-ThermSwitchG15.bat'); foreach($l in $lines){ if($l.StartsWith(':::BEGIN ') -and $l.EndsWith(':::')){ $cand=$l.Substring(9,$l.Length-12); if ($allowed -contains $cand) { $cur=$cand; $buf.Clear() } else { throw ('Unexpected embedded entry: ' + $cand) } } elseif($l -eq ':::END FILE:::'){ if($cur){ [System.IO.File]::WriteAllLines((Join-Path $env:STAGE_DIR $cur),$buf.ToArray(),$enc); $cur=$null } } elseif($cur){ $buf.Add($l) } }"
-if %errorlevel% neq 0 goto :inst_extract_failed
-goto :inst_files_ready
-
-:inst_use_local
-echo Validating and staging packaged files from %SRC_DIR%...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; function Copy-ValidatedFile($src, $dst, $maxBytes, $isJson) { $it=Get-Item -LiteralPath $src -Force; if ($it.PSIsContainer -or ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw ('Rejected unsafe input: ' + $src) }; if ($it.Length -le 0 -or $it.Length -gt $maxBytes) { throw ('Input size out of bounds: ' + $src) }; if ($isJson) { $raw=[System.IO.File]::ReadAllText($src, (New-Object System.Text.UTF8Encoding($false))); $null = $raw | ConvertFrom-Json }; Copy-Item -LiteralPath $src -Destination $dst -Force }; Copy-ValidatedFile (Join-Path $env:SRC_DIR 'ThermSwitchG15.cs') (Join-Path $env:STAGE_DIR 'ThermSwitchG15.cs') 2097152 $false; $srcJson=Join-Path $env:SRC_DIR 'apps.json'; if (Test-Path -LiteralPath $srcJson) { Copy-ValidatedFile $srcJson (Join-Path $env:STAGE_DIR 'apps.json') 131072 $true }; $srcUn=Join-Path $env:SRC_DIR 'Uninstall-ThermSwitchG15.bat'; if (Test-Path -LiteralPath $srcUn) { Copy-ValidatedFile $srcUn (Join-Path $env:STAGE_DIR 'Uninstall-ThermSwitchG15.bat') 131072 $false }"
-if %errorlevel% neq 0 goto :inst_extract_failed
-
-:inst_files_ready
-set "BUILD_CS=%STAGE_DIR%\\ThermSwitchG15.cs"
-set "BUILD_JSON=%STAGE_DIR%\\apps.json"
-set "BUILD_UNINST=%STAGE_DIR%\\Uninstall-ThermSwitchG15.bat"
-set "BUILD_MANIFEST=%STAGE_DIR%\\ThermSwitchG15.manifest"
-set "STAGE_ICO=%STAGE_DIR%\\ThermSwitch.ico"
-set "STAGE_EXE=%STAGE_DIR%\\ThermSwitchG15.exe"
-if not exist "%BUILD_CS%" goto :inst_extract_failed
-
-echo [1/6] Compiling native Windows 11 app inside isolated staging folder...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $m='<?xml version=''1.0'' encoding=''utf-8''?><assembly xmlns=''urn:schemas-microsoft-com:asm.v1'' manifestVersion=''1.0''><assemblyIdentity version=''1.5.0.0'' processorArchitecture=''*'' name=''ThermSwitchG15'' type=''win32''/><trustInfo xmlns=''urn:schemas-microsoft-com:asm.v3''><security><requestedPrivileges><requestedExecutionLevel level=''requireAdministrator'' uiAccess=''false''/></requestedPrivileges></security></trustInfo></assembly>'; $enc=New-Object System.Text.UTF8Encoding($false); [System.IO.File]::WriteAllText($env:BUILD_MANIFEST,$m,$enc)"
-if %errorlevel% neq 0 goto :inst_build_failed
-
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $bmp=New-Object System.Drawing.Bitmap(48,48); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.SmoothingMode='AntiAlias'; $g.Clear([System.Drawing.Color]::Transparent); $bg=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(17,24,39)); $g.FillRectangle($bg,2,2,44,44); $pen=New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(37,99,235),3); $g.DrawRectangle($pen,3,3,41,41); $b1=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(59,130,246)); $g.FillRectangle($b1,12,12,24,6); $g.FillRectangle($b1,12,12,6,24); $b2=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(147,197,253)); $g.FillRectangle($b2,22,30,14,6); $g.FillRectangle($b2,30,22,6,14); $w=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(248,250,252)); $g.FillEllipse($w,20,20,8,8); $g.Dispose(); $ico=[System.Drawing.Icon]::FromHandle($bmp.GetHicon()); $fs=[System.IO.File]::Create($env:STAGE_ICO); $ico.Save($fs); $fs.Close(); $ico.Dispose(); $bmp.Dispose()" >nul 2>&1
-
-if exist "%STAGE_ICO%" goto :inst_compile_with_icon
-"%CSC%" /nologo /target:winexe /optimize+ /win32manifest:"%BUILD_MANIFEST%" /out:"%STAGE_EXE%" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
-goto :inst_after_compile
-
-:inst_compile_with_icon
-"%CSC%" /nologo /target:winexe /optimize+ /win32icon:"%STAGE_ICO%" /win32manifest:"%BUILD_MANIFEST%" /out:"%STAGE_EXE%" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
-
-:inst_after_compile
-if %errorlevel% neq 0 goto :inst_build_failed
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; if (-not (Test-Path -LiteralPath $env:STAGE_EXE)) { exit 1 }; if ((Get-Item -LiteralPath $env:STAGE_EXE).Length -le 0) { exit 1 }"
-if %errorlevel% neq 0 goto :inst_build_failed
-
 echo [2/6] Built an unsigned executable locally. Certificate stores are unchanged.
 echo Windows or organization policy may block unsigned apps. Do not disable security protections.
 
@@ -9227,7 +9134,7 @@ if exist "%INSTALL_DIR%\\ThermSwitchG15.exe" set "IS_UPGRADE=1"
 if "%IS_UPGRADE%"=="1" echo [3/6] Mode: Upgrading existing ThermSwitch installation (backup + transactional replace)...
 if "%IS_UPGRADE%"=="0" echo [3/6] Mode: Fresh ThermSwitch installation...
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath $env:INSTALL_DIR) { $it=Get-Item -LiteralPath $env:INSTALL_DIR -Force; if ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Install directory cannot be a reparse point' } }; $procs=Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue; if ($procs) { $procs | Stop-Process -Force -ErrorAction SilentlyContinue; $deadline=(Get-Date).AddSeconds(6); while ((Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }; if (Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue) { throw 'Timed out waiting for running ThermSwitchG15.exe to exit' } }; $targetExe=Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'; if (Test-Path -LiteralPath $targetExe) { $unlocked=$false; for($i=0; $i -lt 15; $i++){ try { $fs=[System.IO.File]::Open($targetExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); $fs.Close(); $unlocked=$true; break } catch { Start-Sleep -Milliseconds 200 } }; if (-not $unlocked) { throw 'Existing ThermSwitchG15.exe is locked by another process' } }"
+"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath $env:INSTALL_DIR) { $it=Get-Item -LiteralPath $env:INSTALL_DIR -Force; if ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Install directory cannot be a reparse point' } }; $procs=Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue; if ($procs) { $procs | Stop-Process -Force -ErrorAction SilentlyContinue; $deadline=(Get-Date).AddSeconds(6); while ((Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }; if (Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue) { throw 'Timed out waiting for running ThermSwitchG15.exe to exit' } }; $targetExe=Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'; if (Test-Path -LiteralPath $targetExe) { $unlocked=$false; for($i=0; $i -lt 15; $i++){ try { $fs=[System.IO.File]::Open($targetExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); $fs.Close(); $unlocked=$true; break } catch { Start-Sleep -Milliseconds 200 } }; if (-not $unlocked) { throw 'Existing ThermSwitchG15.exe is locked by another process' } }"
 if %errorlevel% neq 0 goto :inst_lock_failed
 
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
@@ -9236,13 +9143,13 @@ if not exist "%CONFIG_DIR%" mkdir "%CONFIG_DIR%"
 if %errorlevel% neq 0 goto :inst_replace_prep_failed
 
 if not "%IS_UPGRADE%"=="1" goto :inst_skip_backup
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; foreach($f in @('ThermSwitchG15.exe','ThermSwitch.ico','Uninstall-ThermSwitchG15.bat')) { $p=Join-Path $env:INSTALL_DIR $f; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $env:BACKUP_DIR $f) -Force } }; if (-not (Test-Path -LiteralPath (Join-Path $env:BACKUP_DIR 'ThermSwitchG15.exe'))) { throw 'Backup verification failed' }"
+"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; foreach($f in @('ThermSwitchG15.exe','ThermSwitch.ico','Uninstall-ThermSwitchG15.bat')) { $p=Join-Path $env:INSTALL_DIR $f; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $env:BACKUP_DIR $f) -Force } }; if (-not (Test-Path -LiteralPath (Join-Path $env:BACKUP_DIR 'ThermSwitchG15.exe'))) { throw 'Backup verification failed' }"
 if %errorlevel% neq 0 goto :inst_replace_prep_failed
 
 :inst_skip_backup
 
 echo [4/6] Installing unsigned executable, locking Program Files ACLs, and preserving configuration...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; function Install-Atomic($src, $dstDir, $name) { if (-not (Test-Path -LiteralPath $src)) { return }; $dst=Join-Path $dstDir $name; $tmp=Join-Path $dstDir ($name + '.new'); Copy-Item -LiteralPath $src -Destination $tmp -Force; Move-Item -LiteralPath $tmp -Destination $dst -Force }; Install-Atomic $env:STAGE_EXE $env:INSTALL_DIR 'ThermSwitchG15.exe'; Install-Atomic $env:STAGE_ICO $env:INSTALL_DIR 'ThermSwitch.ico'; Install-Atomic $env:BUILD_UNINST $env:INSTALL_DIR 'Uninstall-ThermSwitchG15.bat'; if (-not (Test-Path -LiteralPath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'))) { throw 'Installed executable missing after copy' }"
+"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; function Install-Atomic($src, $dstDir, $name) { if (-not (Test-Path -LiteralPath $src)) { return }; $dst=Join-Path $dstDir $name; $tmp=Join-Path $dstDir ($name + '.new'); Copy-Item -LiteralPath $src -Destination $tmp -Force; Move-Item -LiteralPath $tmp -Destination $dst -Force }; Install-Atomic $env:STAGE_EXE $env:INSTALL_DIR 'ThermSwitchG15.exe'; Install-Atomic $env:STAGE_ICO $env:INSTALL_DIR 'ThermSwitch.ico'; Install-Atomic $env:BUILD_UNINST $env:INSTALL_DIR 'Uninstall-ThermSwitchG15.bat'; if (-not (Test-Path -LiteralPath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'))) { throw 'Installed executable missing after copy' }"
 if %errorlevel% neq 0 goto :inst_rollback
 
 if not exist "%BUILD_JSON%" goto :inst_skip_config_copy
@@ -9252,83 +9159,48 @@ if %errorlevel% neq 0 goto :inst_rollback
 
 :inst_skip_config_copy
 
-icacls "%INSTALL_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" >nul
+"%TS_SYS%\\icacls.exe" "%INSTALL_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" >nul
 if %errorlevel% neq 0 goto :inst_rollback
 ${configAclLine}
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:START_MENU); $s.TargetPath=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'); $s.WorkingDirectory=$env:INSTALL_DIR; $s.IconLocation=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe') + ',0'; $s.Save()"
+"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:START_MENU); $s.TargetPath=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'); $s.WorkingDirectory=$env:INSTALL_DIR; $s.IconLocation=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe') + ',0'; $s.Save()"
 if %errorlevel% neq 0 goto :inst_rollback
 set "CREATED_SHORTCUT=1"
 
-reg add "%UNINSTALL_KEY%" /v "DisplayName" /t REG_SZ /d "ThermSwitch (Dell G15 5511)" /f >nul
+"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "DisplayName" /t REG_SZ /d "ThermSwitch (Dell G15 5511)" /f >nul
 if %errorlevel% neq 0 goto :inst_rollback
 set "CREATED_REG=1"
-reg add "%UNINSTALL_KEY%" /v "Publisher" /t REG_SZ /d "ThermSwitch Standalone" /f >nul
+"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "Publisher" /t REG_SZ /d "ThermSwitch Standalone" /f >nul
 if %errorlevel% neq 0 goto :inst_rollback
-reg add "%UNINSTALL_KEY%" /v "DisplayVersion" /t REG_SZ /d "1.5.0" /f >nul
+"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "DisplayVersion" /t REG_SZ /d "1.5.0" /f >nul
 if %errorlevel% neq 0 goto :inst_rollback
-reg add "%UNINSTALL_KEY%" /v "DisplayIcon" /t REG_SZ /d "%INSTALL_DIR%\\ThermSwitchG15.exe,0" /f >nul
+"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "DisplayIcon" /t REG_SZ /d "%INSTALL_DIR%\\ThermSwitchG15.exe,0" /f >nul
 if %errorlevel% neq 0 goto :inst_rollback
-reg add "%UNINSTALL_KEY%" /v "InstallLocation" /t REG_SZ /d "%INSTALL_DIR%" /f >nul
+"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "InstallLocation" /t REG_SZ /d "%INSTALL_DIR%" /f >nul
 if %errorlevel% neq 0 goto :inst_rollback
-reg add "%UNINSTALL_KEY%" /v "UninstallString" /t REG_SZ /d "\\"%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat\\"" /f >nul
+"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "UninstallString" /t REG_SZ /d "\\"%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat\\"" /f >nul
 if %errorlevel% neq 0 goto :inst_rollback
 
 ${autoStartBlock}
 
 echo [6/6] Launching ThermSwitch desktop window (minimizes cleanly to system tray)...
-start "" "%INSTALL_DIR%\\ThermSwitchG15.exe"
-timeout /t 1 /nobreak >nul
-if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
+start "" /D "%INSTALL_DIR%" "%INSTALL_DIR%\\ThermSwitchG15.exe"
+"%TS_SYS%\\timeout.exe" /t 1 /nobreak >nul
 
 echo.
-tasklist /FI "IMAGENAME eq ThermSwitchG15.exe" 2>nul | find /I "ThermSwitchG15.exe" >nul
+"%TS_SYS%\\tasklist.exe" /FI "IMAGENAME eq ThermSwitchG15.exe" 2>nul | "%TS_SYS%\\find.exe" /I "ThermSwitchG15.exe" >nul
 if %errorlevel% equ 0 echo [SUCCESS] ThermSwitchG15.exe is installed and running!
 if %errorlevel% neq 0 echo [DONE] ThermSwitchG15.exe was installed to %INSTALL_DIR%. Launch "ThermSwitch" from the Start Menu.
 echo Installed folder: %INSTALL_DIR%
-echo Config file:      %CONFIG_DIR%\\apps.json
+echo Config file:      "%CONFIG_DIR%\\apps.json"
 echo.
 pause
 endlocal
 exit /b 0
 
-:inst_no_csc
-echo [ERROR] Could not locate built-in Windows .NET Framework 4.x compiler (csc.exe).
-echo Enable ".NET Framework 4.8 Advanced Services" in Windows Features and re-run.
-echo.
-pause
-endlocal
-exit /b 1
-
-:inst_stage_failed
-echo [ERROR] Could not initialize ACL-locked staging directory in %%SystemRoot%%\\Temp.
-if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
-echo.
-pause
-endlocal
-exit /b 1
-
-:inst_extract_failed
-echo [ERROR] Failed to validate or extract installation source files into staging.
-if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
-echo.
-pause
-endlocal
-exit /b 1
-
-:inst_build_failed
-echo.
-echo [ERROR] Native C# compilation failed (existing installation left untouched).
-if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
-echo.
-pause
-endlocal
-exit /b 2
-
 :inst_lock_failed
 echo.
 echo [ERROR] Existing ThermSwitchG15.exe could not be stopped or remains locked (no files overwritten).
-if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
 echo.
 pause
 endlocal
@@ -9337,7 +9209,6 @@ exit /b 4
 :inst_replace_prep_failed
 echo.
 echo [ERROR] Failed to prepare install directories or backup before replacement.
-if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
 echo.
 pause
 endlocal
@@ -9348,8 +9219,8 @@ echo.
 echo [ERROR] Installation step failed. Rolling back changes...
 if "%IS_UPGRADE%"=="1" goto :inst_rollback_upgrade
 
-if "%CREATED_TASK%"=="1" schtasks /Delete /TN "ThermSwitchG15" /F >nul 2>&1
-if "%CREATED_REG%"=="1" reg delete "%UNINSTALL_KEY%" /f >nul 2>&1
+if "%CREATED_TASK%"=="1" "%TS_SYS%\\schtasks.exe" /Delete /TN "ThermSwitchG15" /F >nul 2>&1
+if "%CREATED_REG%"=="1" "%TS_SYS%\\reg.exe" delete "%UNINSTALL_KEY%" /f >nul 2>&1
 if "%CREATED_SHORTCUT%"=="1" if exist "%START_MENU%" del /F /Q "%START_MENU%" >nul 2>&1
 if exist "%INSTALL_DIR%\\ThermSwitchG15.exe" del /F /Q "%INSTALL_DIR%\\ThermSwitchG15.exe" >nul 2>&1
 if exist "%INSTALL_DIR%\\ThermSwitchG15.exe.new" del /F /Q "%INSTALL_DIR%\\ThermSwitchG15.exe.new" >nul 2>&1
@@ -9357,7 +9228,6 @@ if exist "%INSTALL_DIR%\\ThermSwitch.ico" del /F /Q "%INSTALL_DIR%\\ThermSwitch.
 if exist "%INSTALL_DIR%\\ThermSwitch.ico.new" del /F /Q "%INSTALL_DIR%\\ThermSwitch.ico.new" >nul 2>&1
 if exist "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat" del /F /Q "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat" >nul 2>&1
 if exist "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat.new" del /F /Q "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat.new" >nul 2>&1
-if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
 echo [ROLLBACK] Fresh installation rolled back cleanly (user configuration preserved).
 echo.
 pause
@@ -9365,9 +9235,8 @@ endlocal
 exit /b 5
 
 :inst_rollback_upgrade
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; foreach($f in @('ThermSwitchG15.exe','ThermSwitch.ico','Uninstall-ThermSwitchG15.bat')) { $bak=Join-Path $env:BACKUP_DIR $f; if (Test-Path -LiteralPath $bak) { Copy-Item -LiteralPath $bak -Destination (Join-Path $env:INSTALL_DIR $f) -Force } }; Get-ChildItem -LiteralPath $env:INSTALL_DIR -Filter '*.new' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'))) { throw 'Restored executable missing' }"
+"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; foreach($f in @('ThermSwitchG15.exe','ThermSwitch.ico','Uninstall-ThermSwitchG15.bat')) { $bak=Join-Path $env:BACKUP_DIR $f; if (Test-Path -LiteralPath $bak) { Copy-Item -LiteralPath $bak -Destination (Join-Path $env:INSTALL_DIR $f) -Force } }; Get-ChildItem -LiteralPath $env:INSTALL_DIR -Filter '*.new' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'))) { throw 'Restored executable missing' }"
 if %errorlevel% neq 0 goto :inst_rollback_failed
-if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
 echo [ROLLBACK] Previous working installation restored from backup.
 echo.
 pause
@@ -9382,67 +9251,42 @@ pause
 endlocal
 exit /b 6
 
-:::BEGIN ThermSwitchG15.cs:::
-${embeddedCSharp}
-:::END FILE:::
-:::BEGIN apps.json:::
-${embeddedAppsJson}
-:::END FILE:::
-:::BEGIN Uninstall-ThermSwitchG15.bat:::
-${embeddedUninstaller}
-:::END FILE:::
 `;
+  return buildLauncher(operations, {
+    source: generateCSharpTrayApp(config),
+    json: generateAppsJsonConfig(config),
+    uninstall: generateWindowsUninstallerBatchFile(),
+  });
 }
 
 export function generateWindowsUninstallerBatchFile(): string {
-  return `@echo off
-setlocal
-title ThermSwitch Uninstaller - Dell G15 5511
-set "SELF_BAT=%~f0"
-
-net session >nul 2>&1
-if %errorlevel% equ 0 goto :uninst_is_admin
-
-echo Requesting Administrator permission (Windows UAC)...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process -FilePath $env:SELF_BAT -Verb RunAs } catch { exit 1 }"
-if %errorlevel% neq 0 goto :uninst_uac_failed
-exit /b 0
-
-:uninst_uac_failed
-echo.
-echo [ERROR] Administrator permission is required to uninstall ThermSwitch.
-echo.
-pause
-exit /b 1
-
-:uninst_is_admin
-set "INSTALL_DIR=%ProgramFiles%\\ThermSwitch"
-set "START_MENU=%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\ThermSwitch.lnk"
+  return buildLauncher(`@echo off
+setlocal DisableDelayedExpansion
 set "UNINSTALL_KEY=HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ThermSwitchG15"
 
 echo [1/4] Stopping ThermSwitchG15.exe...
-taskkill /F /IM ThermSwitchG15.exe >nul 2>&1
-timeout /t 1 /nobreak >nul
+"%TS_SYS%\\taskkill.exe" /F /IM ThermSwitchG15.exe >nul 2>&1
+"%TS_SYS%\\timeout.exe" /t 1 /nobreak >nul
 
 echo [2/4] Resetting Dell G15 5511 BIOS G-Mode OFF and Balanced (0xA0 / 0x97)...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $wmi = Get-WmiObject -Namespace root\\wmi -Class AWCCWmiMethodFunction -ErrorAction SilentlyContinue | Select-Object -First 1; if ($wmi) { try { $wmi.SetGMode(0) | Out-Null } catch {}; Start-Sleep -Milliseconds 50; try { $r = $wmi.Thermal_Control(0xA001); if ($r.argr -ne 0) { $wmi.Thermal_Control(0x9701) | Out-Null } } catch { try { $wmi.Thermal_Control(0x9701) | Out-Null } catch {} } } } catch {}" >nul 2>&1
+"%TS_PS%" -NoProfile -NonInteractive -Command "try { $wmi = Get-WmiObject -Namespace root\\wmi -Class AWCCWmiMethodFunction -ErrorAction SilentlyContinue | Select-Object -First 1; if ($wmi) { try { $wmi.SetGMode(0) | Out-Null } catch {}; Start-Sleep -Milliseconds 50; try { $r = $wmi.Thermal_Control(0xA001); if ($r.argr -ne 0) { $wmi.Thermal_Control(0x9701) | Out-Null } } catch { try { $wmi.Thermal_Control(0x9701) | Out-Null } catch {} } } } catch {}" >nul 2>&1
 
 echo [3/4] Removing scheduled login task, Start Menu shortcut, and Installed Apps entry...
-schtasks /Delete /TN "ThermSwitchG15" /F >nul 2>&1
+"%TS_SYS%\\schtasks.exe" /Delete /TN "ThermSwitchG15" /F >nul 2>&1
 if exist "%START_MENU%" del /F /Q "%START_MENU%"
-reg delete "%UNINSTALL_KEY%" /f >nul 2>&1
+"%TS_SYS%\\reg.exe" delete "%UNINSTALL_KEY%" /f >nul 2>&1
 
 echo [4/4] Removing installed program folder %INSTALL_DIR%...
 if exist "%INSTALL_DIR%" rmdir /S /Q "%INSTALL_DIR%" >nul 2>&1
 
 echo.
 echo === Cleanup Verification ===
-tasklist /FI "IMAGENAME eq ThermSwitchG15.exe" 2>nul | find /I "ThermSwitchG15.exe" >nul
+"%TS_SYS%\\tasklist.exe" /FI "IMAGENAME eq ThermSwitchG15.exe" 2>nul | "%TS_SYS%\\find.exe" /I "ThermSwitchG15.exe" >nul
 if %errorlevel% neq 0 (echo [VERIFIED] Process stopped) else (echo [WARN] ThermSwitchG15.exe still running)
 
 echo [VERIFIED] Dell G15 BIOS reset requested (G-Mode OFF, Balanced 0xA0)
 
-schtasks /Query /TN "ThermSwitchG15" >nul 2>&1
+"%TS_SYS%\\schtasks.exe" /Query /TN "ThermSwitchG15" >nul 2>&1
 if %errorlevel% neq 0 (echo [VERIFIED] Scheduled login task removed) else (echo [WARN] Scheduled task still exists)
 
 if not exist "%INSTALL_DIR%" (echo [VERIFIED] Program Files folder removed) else (echo [WARN] %INSTALL_DIR% still exists)
@@ -9454,7 +9298,7 @@ echo.
 pause
 endlocal
 exit /b 0
-`;
+`);
 }
 
 export function generatePowerShellScript(config: AppConfig): string {
