@@ -401,7 +401,7 @@ test('All-in-one single-folder ZIP package contains all 6 Windows 11 files with 
   assert.ok(uninstaller.includes('Thermal_Control(0xA001)'));
   assert.ok(uninstaller.includes('Thermal_Control(0x9701)'));
   assertNoCertificateManagement(uninstaller);
-  assert.ok(uninstaller.includes('[VERIFIED] Process stopped'));
+  assert.match(uninstaller, /Stop-InstalledImage \$prepared\s+Set-Step \$prepared Stopped/);
   assert.ok(uninstaller.includes('[VERIFIED] Scheduled login task removed'));
   assert.match(readme, /unsigned/i);
   assert.ok(uninstaller.includes('[VERIFIED] Program Files folder removed'));
@@ -420,20 +420,18 @@ test('Self-contained Windows 11 Installer auto-elevates via UAC, generates Therm
   assert.ok(batchHeader.includes('/win32icon:ThermSwitch.ico'));
   assert.ok(batchHeader.includes('/win32manifest:ThermSwitchG15.manifest'));
   assert.ok(batchHeader.includes("level=''requireAdministrator''"));
-  assert.ok(batchHeader.includes('"1.5.0"'));
+  assert.ok(batchHeader.includes("DisplayVersion='1.5.0'"));
   assert.ok(batchHeader.includes("Get-SetupRoot 'ProgramFiles'),'ThermSwitch'"));
   assert.ok(batchHeader.includes('/reference:System.Core.dll'));
-  assert.ok(batchHeader.includes('*S-1-5-18:(OI)(CI)F'));
-  assert.ok(batchHeader.includes('*S-1-5-32-544:(OI)(CI)F'));
-  assert.ok(batchHeader.includes('*S-1-5-32-545:(OI)(CI)RX'));
+  assert.ok(batchHeader.includes('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)'));
   assertNoCertificateManagement(installer);
-  assert.ok(batchHeader.includes('CurrentVersion\\Uninstall\\ThermSwitchG15'));
+  assert.ok(batchHeader.includes('CurrentVersion\\Uninstall'));
   assert.ok(batchHeader.includes('DisplayIcon'));
   assert.ok(batchHeader.includes("Get-SetupRoot 'CommonPrograms'),'ThermSwitch.lnk'"));
-  assert.ok(batchHeader.includes('schtasks.exe" /Create /F /RL HIGHEST /SC ONLOGON'));
-  assert.ok(batchHeader.includes('AllowStartIfOnBatteries -DontStopIfGoingOnBatteries'));
+  assert.match(batchHeader, /Principal\.RunLevel = 1[\s\S]+Triggers\.Create\(9\)[\s\S]+RegisterTaskDefinition/);
+  assert.match(batchHeader, /DisallowStartIfOnBatteries = \$false[\s\S]+StopIfGoingOnBatteries = \$false/);
   assert.ok(batchHeader.includes('--tray'));
-  assert.ok(batchHeader.includes('pause'));
+  assert.ok(batchHeader.includes('Development build: installation and removal disabled'));
 
   // Read lengths in bytes, including the nested standalone removal package.
   const extracted = new Map<string, string>();
@@ -542,24 +540,24 @@ test('Finding 8.1: Installer checks staged compilation before stopping app, supp
   const compileIdx = batchHeader.indexOf('& $compiler @options');
   const afterCompile = batchHeader.indexOf('if ($LASTEXITCODE -ne 0');
   const sizeCheck = batchHeader.indexOf('[IO.FileInfo]::new($env:STAGE_EXE).Length -le 0');
-  const stopProcIdx = batchHeader.indexOf('Stop-Process -Force');
-  const backupIdx = batchHeader.indexOf(':inst_skip_backup');
-  const installAtomicIdx = batchHeader.indexOf('Install-Atomic');
-  const rollbackIdx = batchHeader.indexOf(':inst_rollback');
-  const rollbackUpgradeIdx = batchHeader.indexOf(':inst_rollback_upgrade');
-  const rollbackFailedIdx = batchHeader.indexOf(':inst_rollback_failed');
-
-  assert.ok(compileIdx > 0 && afterCompile > compileIdx && sizeCheck > afterCompile && stopProcIdx > sizeCheck);
+  const build = batchHeader.indexOf('try { Build-Application $folder }');
+  const backup = batchHeader.indexOf('$prepared = Start-Preparation');
+  const mutate = batchHeader.indexOf('Invoke-InstallTransaction $prepared');
+  assert.ok(compileIdx > 0 && afterCompile > compileIdx && sizeCheck > afterCompile);
   assert.ok(batchHeader.slice(afterCompile, sizeCheck).includes('[IO.File]::Exists($env:STAGE_EXE)'));
-  assert.ok(backupIdx > stopProcIdx, 'Upgrade backup must happen after stopping existing process');
-  assert.ok(installAtomicIdx > backupIdx, 'Atomic replacement must happen after backup');
-  assert.ok(rollbackIdx > installAtomicIdx);
-  assert.ok(rollbackUpgradeIdx > rollbackIdx);
-  assert.ok(rollbackFailedIdx > rollbackUpgradeIdx);
+  assert.ok(build > sizeCheck && backup > build && mutate > backup);
+  assert.match(batchHeader, /Stop-InstalledImage \$tx[\s\S]+Set-Step \$tx Protected[\s\S]+Publish-File \$tx \$key \$sources[\s\S]+Undo-FileChanges \$tx[\s\S]+RecoveryRequired/);
+  assert.ok(batchHeader.includes('[IO.File]::Replace($temp,$path'));
+  assert.ok(batchHeader.includes('Restore-File $tx $key'));
 
   assert.ok(batchHeader.includes('return 2'));
-  assert.ok(batchHeader.includes('exit /b 6'));
-  assert.ok(batchHeader.includes('if exist "%CONFIG_DIR%\\apps.json" goto :inst_skip_config_copy'));
+  assert.ok(batchHeader.includes('return 6'));
+  const seed = batchHeader.slice(batchHeader.indexOf('function Set-ConfigSeed'), batchHeader.indexOf('function Get-IntegrationValue'));
+  assert.match(seed, /if \(\$tx.settings.config\) \{ throw[\s\S]+::new\(\$temp,'CreateNew'[\s\S]+Set-Step \$tx Owned_config[\s\S]+::PublishSeed\(\$stream.SafeFileHandle,\(\$env:CONFIG_DIR\+'\\apps.json'\)\)/);
+  // The zero-initialized FILE_RENAME_INFO must not enable ReplaceIfExists.
+  const publish = batchHeader.slice(batchHeader.indexOf('public static void PublishSeed'), batchHeader.indexOf('public static SafeFileHandle Pin'));
+  assert.match(publish, /new byte\[[^\]]+\][\s\S]+SetFileInformationByHandle\(file, 3, data, data.Length\)/);
+  assert.doesNotMatch(publish, /data\[0\]\s*=/);
 
   // Every goto target in the batch header must correspond to a defined :label
   const definedLabels = new Set(

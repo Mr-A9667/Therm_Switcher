@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,19 +15,20 @@ test('1C.2: both packages acquire the same lock before inspection and prepare be
   for (const batch of [generateWindowsInstallerBatchFile(config), generateWindowsUninstallerBatchFile()]) {
     const engine = batch.slice(batch.indexOf('param([hashtable]$entries)'), batch.indexOf('\r\noperations.cmd '));
     assert.ok(engine.includes(recovery.replace(/\r?\n/g, '\r\n')));
-    assert.match(engine, /Enter-RecoveryLock \$root[\s\S]+Get-RecoveryHistory \$root[\s\S]+return Invoke-Setup[\s\S]+lock\.Dispose/);
-    assert.match(engine, /Start-Preparation \$root[\s\S]+Process\]::Start[\s\S]+Complete-Preparation/);
+    assert.match(engine, /Enter-RecoveryLock \$root[\s\S]+Get-RecoveryHistory \$root[\s\S]+return 90[\s\S]+lock\.Dispose/);
+    assert.match(engine, /Start-Preparation \$root[\s\S]+Invoke-InstallTransaction \$prepared[\s\S]+state -cne 'Committed'/);
+    assert.doesNotMatch(engine.slice(engine.indexOf('function Invoke-LockedSetup')), /Invoke-Setup|Start-Preparation/);
+    assert.doesNotMatch(batch, /taskkill\.exe|Stop-Process|Install-Atomic/i);
     assert.doesNotMatch(engine, /FIXTURE|TEST_ROOT|test-redirection/i);
   }
 });
 
-function probe(t: test.TestContext, body: string) {
+function probe(t: test.TestContext, body: string | string[]) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-recovery-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   // Let transaction folders inherit the sandbox's normal scratch permissions.
   fs.writeFileSync(path.join(dir, 'functions.txt'), recovery.replace(
     'CreateDirectory($folder,(New-RecoveryPolicy))', 'CreateDirectory($folder)'));
-  fs.writeFileSync(path.join(dir, 'case.txt'), body);
   const runner = String.raw`
     $ErrorActionPreference='Stop'
     $root=$env:FIXTURE
@@ -46,10 +47,17 @@ function probe(t: test.TestContext, body: string) {
     . ([scriptblock]::Create([IO.File]::ReadAllText($root+'\case.txt')))
     'OK'
   `;
-  const result = execFileSync(ps, ['-NoProfile','-NonInteractive','-Command',runner], {
-    encoding: 'utf8', env: { ...process.env, FIXTURE: dir }, timeout: 30000,
-  });
-  assert.equal(result.trim(), 'OK');
+  const cases = typeof body === 'string' ? [body] : body;
+  for (const [index, script] of cases.entries()) {
+    fs.writeFileSync(path.join(dir, 'case.txt'), script);
+    const result = spawnSync(ps, ['-NoProfile','-NonInteractive','-Command',runner], {
+      encoding: 'utf8', env: { ...process.env, FIXTURE: dir }, timeout: 30000,
+    });
+    assert.ifError(result.error);
+    const last = index === cases.length - 1;
+    assert.equal(result.status, last ? 0 : 73, 'worker '+index+' '+result.stderr+result.stdout);
+    if (last) assert.equal(result.stdout.trim(), 'OK');
+  }
 }
 
 test('1C.2: reject untrusted owners, public recovery ACLs, redirected directories and unexpected contents', t => probe(t, String.raw`
@@ -98,8 +106,13 @@ test('1C.2: ownership classification, verified backups, interruption and strict 
   Require ($p.record.kind -eq 'Legacy') 'legacy'
   Require ([IO.File]::ReadAllText($p.folder+'\image') -eq 'historical image') 'backup bytes'
   Reject {Get-RecoveryHistory $store} 'Interrupted'
-  Write-Journal $p.folder $p.record 'Returned'
-  $h=Get-RecoveryHistory $store
+  # Recreate the exact prior two generations without exposing a legacy writer.
+  [IO.File]::Move($p.folder+'\journal.json',$p.folder+'\previous.json')
+  [IO.File]::WriteAllText($p.folder+'\journal.json',(Format-Journal $p.record Returned))
+  $legacy=Read-Transaction $p.folder $p.record.id
+  Require ($legacy.state -eq 'Returned') 'legacy state'
+  Reject {Get-RecoveryHistory $store} 'Historical Returned'
+  $h=@(@{state='Committed'; operation='Install'; target=$target})
   Require ((Get-InstallKind $h $target $target $true $true) -eq 'Reinstall') 'reinstall'
   Require ((Get-InstallKind $h $target ('a'*64) $true $true) -eq 'Upgrade') 'upgrade'
   Reject {Get-InstallKind $h ('b'*64) $target $true $true} 'externally'
@@ -136,3 +149,536 @@ test('1C.2: failed preparation preserves the original and partial evidence', t =
   Require ([IO.File]::ReadAllText($root+'\original') -eq 'original') 'original modified'
   Require ([IO.File]::ReadAllText([IO.Directory]::GetDirectories($store)[0]+'\image') -eq 'original') 'evidence lost'
 `));
+
+test('1C.3A: query a real retained handle, simulate PID reuse, unknown identity and same-name processes', t => probe(t, String.raw`
+  Initialize-ProcessApi $root
+  function Stop-VerifiedHandle($handle) { $script:stopped=$handle }
+  $h=[SetupProcess]::Open($PID)
+  try {
+    [SetupProcess]::CheckRequester($h)
+    $path=Get-ProcessImage $h
+    Require ($path -eq [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) 'handle path'
+    Stop-Candidate $h ($root+'\powershell.exe')
+    Require (!$stopped) 'unrelated process selected'
+    Stop-Candidate $h $path.ToUpperInvariant()
+    Require ([object]::ReferenceEquals($stopped,$h)) 'handle not retained'
+  } finally { $h.Dispose() }
+  $stopped=$null
+  $installed=$root+'\ThermSwitchG15.exe'
+  $old=@{id=999; path=$installed}
+  $replacement=@{id=999; path=$root+'\other\ThermSwitchG15.exe'}
+  function Get-ProcessImage($handle) { $script:current=$replacement; return $handle.path }
+  Stop-Candidate $old $installed
+  Require ([object]::ReferenceEquals($stopped,$old) -and $current.id -eq $old.id) 'reopened reused PID'
+  $stopped=$null
+  Stop-Candidate $replacement $installed
+  Reject {Stop-Candidate @{} $installed} 'Unknown'
+  Require (!$stopped) 'blind termination'
+`));
+
+const files = String.raw`
+  Use-ScratchAcl
+  function Stop-InstalledImage($tx) { Require ($tx.record.state -eq 'Stopping') 'stop intent' }
+  function New-InstallDirectory($directory) { $null=[IO.Directory]::CreateDirectory($directory) }
+  $store=$root+'\store'
+  $dir=$env:INSTALL_DIR=$root+'\destination'
+  $env:STAGE_EXE=$root+'\new.exe'
+  $env:STAGE_ICO=$root+'\new.ico'
+  $env:BUILD_UNINST=$root+'\new.bat'
+  $env:CONFIG_DIR=$root
+  $null=[IO.Directory]::CreateDirectory($store)
+  [IO.File]::WriteAllText($root+'\apps.json','preserve')
+  [IO.File]::WriteAllText($env:STAGE_EXE,'new image')
+  [IO.File]::WriteAllText($env:STAGE_ICO,'new icon')
+  [IO.File]::WriteAllText($env:BUILD_UNINST,'new removal')
+  function Prepare($fresh=$false) {
+    $integrations=@{}
+    if (!$fresh) {
+      $null=[IO.Directory]::CreateDirectory($dir)
+      foreach ($key in $ownedFiles.Keys) { [IO.File]::WriteAllText(($dir+'\'+$ownedFiles[$key]),('old '+$key)) }
+      $integrations.registry=@{registered=$true}
+    }
+    $data=Get-Inventory $dir ($root+'\missing.lnk') $integrations
+    $data.security=$encoding.GetBytes((@{installed=$encoding.GetString($data.security)} | ConvertTo-Json -Compress))
+    return New-Preparation $store @() $data (Get-Digest (Read-Bounded $env:STAGE_EXE))
+  }
+  $publish=(Get-Command Publish-File).ScriptBlock
+  function Check-Originals {
+    foreach ($key in $ownedFiles.Keys) {
+      Require ([IO.File]::ReadAllText($dir+'\'+$ownedFiles[$key]) -eq ('old '+$key)) ('destination '+$key)
+      Require ([IO.File]::ReadAllText($tx.folder+'\'+$key) -eq ('old '+$key)) ('backup '+$key)
+    }
+    Require ([IO.File]::ReadAllText($root+'\apps.json') -eq 'preserve') 'configuration modified'
+  }
+`;
+
+test('1C.3A: verified replacement cannot commit, invalid transitions and altered steps fail closed', t => probe(t, files + String.raw`
+  $tx=Prepare
+  Reject { Set-Step $tx Committed } 'transition'
+  Invoke-FileTransaction $tx
+  $r=Read-Transaction $tx.folder $tx.record.id
+  Require ($r.state -eq 'FilesVerified') 'not verified'
+  foreach ($key in $ownedFiles.Keys) {
+    Require ([IO.File]::ReadAllText($dir+'\'+$ownedFiles[$key]) -eq ('new '+$key)) 'new bytes'
+  }
+  Reject { Set-Step $tx Committed } 'transition'
+  Set-Step $tx IntegrationPending
+  Reject { Set-Step $tx Committing } 'transition'
+  Reject { Get-RecoveryHistory $store } 'Interrupted'
+  $step=$tx.folder+'\step-04.json'
+  [IO.File]::WriteAllText($step,[IO.File]::ReadAllText($step).Replace('Stopped','Stopping'))
+  Reject { Read-Transaction $tx.folder $tx.record.id } 'transition|step'
+`));
+
+test('1C.3A: failure after executable replacement restores all originals and permits repeat restoration', t => probe(t, files + String.raw`
+  $tx=Prepare
+  function Publish-File($tx,$key,$source,$before,$after) {
+    & $publish @PSBoundParameters
+    if ($source -eq $env:STAGE_EXE) {
+      Require ((Read-Transaction $tx.folder $tx.record.id).state -eq 'Writing_image') 'missing durable intent'
+      [IO.File]::WriteAllText($dir+'\unrelated.new','keep')
+      throw 'injected post-replace failure'
+    }
+  }
+  Reject { Invoke-FileTransaction $tx } 'injected'
+  Require ((Get-RecoveryHistory $store)[0].state -eq 'RolledBack') 'rollback not verified'
+  Check-Originals
+  foreach ($key in $ownedFiles.Keys) { Restore-File $tx $key }
+  Check-Originals
+  Require ([IO.File]::ReadAllText($dir+'\unrelated.new') -eq 'keep') 'unrelated file deleted'
+  Require (![IO.Directory]::GetFiles($dir,'*.tmp').Length) 'temporary residue'
+`));
+
+test('1C.3A: partial fresh placement rolls back only created files and directory', t => probe(t, files + String.raw`
+  $tx=Prepare $true
+  function Publish-File($tx,$key,$source,$before,$after) {
+    if ($key -eq 'removal') { throw 'partial failure' }
+    & $publish @PSBoundParameters
+  }
+  Reject { Invoke-FileTransaction $tx } 'partial failure'
+  Require (![IO.Directory]::Exists($dir)) 'fresh residue'
+  Require ((Get-RecoveryHistory $store)[0].state -eq 'RolledBack') 'fresh rollback'
+  Require ([IO.File]::ReadAllText($root+'\apps.json') -eq 'preserve') 'settings lost'
+`));
+
+test('1C.3A: conflicting destination during restoration retains evidence and verified backups', t => probe(t, files + String.raw`
+  $tx=Prepare
+  function Publish-File($tx,$key,$source,$before,$after) {
+    if ($key -eq 'image') {
+      [IO.File]::WriteAllText($dir+'\'+$ownedFiles.removal,'foreign')
+      throw 'interrupted'
+    }
+    & $publish @PSBoundParameters
+  }
+  Reject { Invoke-FileTransaction $tx } 'rollback failed'
+  Require ((Read-Transaction $tx.folder $tx.record.id).state -eq 'RecoveryRequired') 'lost evidence'
+  Reject { Get-RecoveryHistory $store } 'Interrupted'
+  Require ([IO.File]::ReadAllText($dir+'\'+$ownedFiles.removal) -eq 'foreign') 'conflict overwritten'
+  foreach ($key in $ownedFiles.Keys) {
+    Require ([IO.File]::ReadAllText($tx.folder+'\'+$key) -eq ('old '+$key)) 'backup lost'
+  }
+`));
+
+test('1C.3A: a sharing conflict blocks placement until the destination is available', t => probe(t, files + String.raw`
+  $tx=Prepare
+  $exe=$dir+'\'+$ownedFiles.image
+  $busy=[IO.File]::Open($exe,'Open','Read','Read')
+  try {
+    Reject { Invoke-FileTransaction $tx } 'being used|sharing|another process'
+    Require ((Read-Transaction $tx.folder $tx.record.id).state -eq 'RolledBack') 'unverified rollback'
+  } finally { $busy.Dispose() }
+  Assert-Available $exe
+  Check-Originals
+`));
+
+test('1C.3A: interrupted outcome write permits file restoration but leaves ambiguous history blocked', t => probe(t, files + String.raw`
+  $tx=Prepare
+  $save=(Get-Command Save-Verified).ScriptBlock
+  function Save-Verified($path,[byte[]]$bytes) {
+    if (!$script:failed -and $path -like '*step-08.json.*.tmp') {
+      $script:failed=$true
+      [IO.File]::WriteAllText($path,'partial')
+      throw 'injected journal fault'
+    }
+    & $save @PSBoundParameters
+  }
+  Reject { Invoke-FileTransaction $tx } 'rollback failed'
+  Require $failed 'injection missed'
+  Check-Originals
+  Reject {Get-RecoveryHistory $store} 'Unexpected'
+  Require ($tx.record.state -eq 'RecoveryRequired') 'ambiguous outcome'
+`));
+
+const integrated = files + String.raw`
+  # Leave the journal, file transaction, config handles, plan and postconditions intact.
+  # Never instantiate a real scheduler, registry key, shortcut or process candidate.
+  Initialize-ProcessApi $root
+  $env:BUILD_JSON=$root+'\initial.json'
+  [IO.File]::WriteAllText($env:BUILD_JSON,'{"apps":[]}')
+  $env:CONFIG_DIR=$root+'\settings'
+  $realRead=(Get-Command Get-IntegrationValue).ScriptBlock
+  $realWrite=(Get-Command Set-IntegrationValue).ScriptBlock
+  $events=[Collections.Generic.List[string]]::new()
+  $live=@{acl_image='old';acl_removal='old';acl_icon='old';acl_directory='old';activation=[ordered]@{xml='legacy';security='private';enabled=$true;compliant=$false};
+    registration='original'; DisplayVersion=[ordered]@{type='ExpandString';value='%OLD%'};
+    Other='unrelated value';OtherTask='unrelated task';OtherLink='unrelated shortcut'}
+  function New-ShortcutSource($tx) { return 'c'*64 }
+  function Test-InstalledRunning { return $false }
+  function Start-RestoredImage($tx) { throw 'No live process launch allowed' }
+  function Test-StartupBusy { return $fault -eq 'busy' }
+  function Get-Registration {
+    $values=[ordered]@{}
+    foreach ($field in $registrationNames) { $values[$field]=$live[$field] }
+    return [ordered]@{security=$live.registration;values=$values}
+  }
+  function Protect-ConfigPath($tx,$path) {
+    if ($path -eq $env:CONFIG_DIR) {
+      $pin=[SetupOwnership]::Pin($path,$false,$false)
+      [SetupOwnership]::AssertSameDirectory($pin,$pin)
+      $tx.pins+=$pin
+    }
+  }
+  function Stop-InstalledImage($tx) {
+    Require (!$live.activation.enabled) 'process stop with active registration'
+    $events.Add('stop')
+  }
+  function Get-IntegrationValue($tx,$key) {
+    if ($key -in @('config','configDirectory')) { return & $realRead $tx $key }
+    if ($key -eq 'definition') { return $live.activation }
+    if ($fault -eq 'commit' -and $tx.record.state -eq 'Committing' -and $key -eq 'DisplayIcon') { return $null }
+    return $live[$key]
+  }
+  function Set-IntegrationValue($tx,$key,$value,$before) {
+    $events.Add($tx.record.state)
+    if ($fault -eq 'collision' -and $key -eq 'config') { [IO.File]::WriteAllText($env:CONFIG_DIR+'\apps.json','foreign seed') }
+    if ($key -in @('config','configDirectory')) { & $realWrite $tx $key $value $before; return }
+    if ($tx.undoing -and $key -eq 'Publisher' -and $fault -eq 'undo') { return }
+    if ($key -eq 'definition') {
+      if ($value.create) { $value=[ordered]@{xml='new';security='private';enabled=$false;compliant=$true} }
+      $live.activation=$value
+    } elseif ($key -eq 'registration' -and $value) { $live.registration='created' }
+    else { $live[$key]=$value }
+    if ($fault -eq 'registry' -and $key -eq 'DisplayName') { $live.InstallLocation=@{type='String';value='foreign'} }
+    if (!$tx.undoing -and $key -eq 'DisplayVersion' -and $fault -in @('partial','undo')) { throw 'after write' }
+  }
+  function Assert-Parents {}
+  function Get-Integrations {
+    $registration=$null
+    if ($live.registration) { $registration=@{security=$live.registration;values=@{DisplayVersion=$live.DisplayVersion}} }
+    return @{task=(With-Enabled $live.activation $live.activation.enabled);registry=$registration}
+  }
+  function Prepare-Integration($existing=$true,$startup=$true,$fresh=$false) {
+    $env:START_MENU=$root+'\missing.lnk'
+    if (!$fresh) {
+      $null=[IO.Directory]::CreateDirectory($dir)
+      foreach ($key in $ownedFiles.Keys) { [IO.File]::WriteAllText(($dir+'\'+$ownedFiles[$key]),('old '+$key)) }
+    }
+    if ($existing) {
+      $null=[IO.Directory]::CreateDirectory($env:CONFIG_DIR)
+      [IO.File]::WriteAllText($env:CONFIG_DIR+'\apps.json','existing settings')
+    }
+    return Start-Preparation $store @() $true LocalApplicationData $startup
+  }
+  function Check-Independent {
+    Require ($live.Other -eq 'unrelated value' -and $live.OtherTask -eq 'unrelated task' -and
+      $live.OtherLink -eq 'unrelated shortcut') 'unrelated resources changed'
+  }
+`;
+
+test('1C.3B: quiesce before stop, verify activation and persist commit without changing existing rules', t => probe(t, integrated + String.raw`
+  $tx=Prepare-Integration
+  Invoke-InstallTransaction $tx $true
+  Require ((Get-RecoveryHistory $store)[0].state -eq 'Committed') 'missing commit'
+  Require ($events[0] -eq 'Quiescing' -and $events[1] -eq 'stop') 'quiescence order'
+  Require ($live.activation.enabled -and $live.activation.compliant) 'task settings'
+  Require ([IO.File]::ReadAllText($env:CONFIG_DIR+'\apps.json') -eq 'existing settings') 'upgrade overwrote configuration'
+  Check-Independent
+`));
+
+test('1C.3B: foreign configuration created during seeding is never claimed or deleted', t => probe(t, integrated + String.raw`
+  $tx=Prepare-Integration $false
+  $fault='collision'
+  Reject {Invoke-InstallTransaction $tx $true} 'rollback failed'
+  Require ([IO.File]::ReadAllText($env:CONFIG_DIR+'\apps.json') -ceq 'foreign seed') 'foreign seed removed'
+  Require ((Read-Transaction $tx.folder $tx.record.id).state -eq 'RecoveryRequired') 'ambiguous seed accepted'
+`));
+
+test('1C.3B: unsupported credentials, other users and foreign task actions fail before mutation', t => probe(t, integrated + String.raw`
+  $user=[Security.Principal.WindowsIdentity]::GetCurrent()
+  $actions=[Collections.ArrayList]::new()
+  $triggers=[Collections.ArrayList]::new()
+  $null=$actions.Add(@{Type=0;Path=$dir+'\ThermSwitchG15.exe';Arguments='--tray'})
+  $null=$triggers.Add(@{Type=9;UserId=$user.User.Value})
+  $def=@{Principal=@{LogonType=3;UserId=$user.User.Value};Actions=$actions;Triggers=$triggers}
+  foreach ($list in $actions,$triggers) { Add-Member -InputObject $list -MemberType ScriptMethod -Name Item -Value {param($n) $this[$n-1]} -Force }
+  Assert-TaskIdentity $def $user
+  foreach ($kind in 1,2,4,5,6) {
+    $def.Principal.LogonType=$kind
+    Reject { Assert-TaskIdentity $def $user } 'Unsupported'
+  }
+  $def.Principal.LogonType=3
+  $def.Principal.UserId='foreign'
+  Reject { Assert-TaskIdentity $def $user } 'Unsupported'
+  $def.Principal.UserId=$user.User.Value
+  $actions[0].Path='D:\elsewhere\ThermSwitchG15.exe'
+  Reject { Assert-TaskIdentity $def $user } 'Unsupported'
+  $tx=Prepare-Integration
+  $live.activation.xml='foreign'
+  Reject {Invoke-InstallTransaction $tx $true} 'Unexpected'
+  Require (!$events.Count) 'changed foreign task'
+  Check-Originals
+`));
+
+test('1C.3B: queued startup blocks replacement and restores original enabled state', t => probe(t, integrated + String.raw`
+  $fault='busy'
+  $tx=Prepare-Integration
+  Reject {Invoke-InstallTransaction $tx $true} 'idle'
+  Require ((Get-RecoveryHistory $store)[0].state -eq 'RolledBack') 'rollback missing'
+  Require ($live.activation.enabled -and $events.Count -eq 3) 'unexpected mutation'
+  Check-Originals
+`));
+
+test('1C.3B: fresh setup creates a disabled task before activation and checks new registration', t => probe(t, integrated + String.raw`
+  $live.activation=$live.registration=$live.DisplayVersion=$null
+  $tx=Prepare-Integration $false $true $true
+  Invoke-InstallTransaction $tx $true
+  Require ((Get-RecoveryHistory $store)[0].state -eq 'Committed') 'fresh commit missing'
+  Require ($live.registration -eq 'created' -and $live.activation.enabled) 'fresh resources missing'
+  Require (($events -join ' ') -match 'Applying_definition Applying_activation') 'activation order'
+  Check-Independent
+`));
+
+test('1C.3B: partial integration failure reverses typed values, new seed, files and finally startup', t => probe(t, integrated + String.raw`
+  $tx=Prepare-Integration $false
+  $fault='partial'
+  Reject {Invoke-InstallTransaction $tx $true} 'after write'
+  Require ((Get-RecoveryHistory $store)[0].state -eq 'RolledBack') 'no verified rollback'
+  Require (($events -join ' ') -match 'Undoing_DisplayVersion Undoing_Publisher Undoing_DisplayName Undoing_shortcut Undoing_config Undoing_configDirectory') 'wrong order'
+  Require ($events[-1] -eq 'RestoringStartup' -and $live.activation.enabled) 'task resumed early'
+  Require ($live.DisplayVersion.type -eq 'ExpandString' -and $live.DisplayVersion.value -ceq '%OLD%') 'value type lost'
+  Require (![IO.Directory]::Exists($env:CONFIG_DIR)) 'seed left behind'
+  Check-Independent
+  Check-Originals
+`));
+
+test('1C.3B: false-success restoration keeps recovery evidence and startup disabled', t => probe(t, integrated + String.raw`
+  $tx=Prepare-Integration
+  $fault='undo'
+  Reject {Invoke-InstallTransaction $tx $true} 'rollback failed'
+  Require ((Read-Transaction $tx.folder $tx.record.id).state -eq 'RecoveryRequired') 'unsafe terminal state'
+  Require (!$live.activation.enabled) 'unsafe automatic restart'
+  Reject {Get-RecoveryHistory $store} 'Interrupted'
+  Require ([IO.File]::ReadAllText($tx.folder+'\image') -eq 'old image') 'backup lost'
+`));
+
+test('1C.3B: changed registration ownership blocks subsequent writes and destructive reversal', t => probe(t, integrated + String.raw`
+  $tx=Prepare-Integration
+  $fault='registry'
+  Reject {Invoke-InstallTransaction $tx $true} 'rollback failed'
+  Require (!$events.Contains('Applying_Publisher')) 'registration mutation continued'
+  Require ($live.InstallLocation.value -ceq 'foreign') 'foreign location overwritten'
+  Require ((Read-Transaction $tx.folder $tx.record.id).state -eq 'RecoveryRequired') 'ownership ignored'
+  Check-Independent
+`));
+
+test('1C.3B: re-read all mandatory postconditions at commit and quiesce again before rollback', t => probe(t, integrated + String.raw`
+  $tx=Prepare-Integration
+  $fault='commit'
+  Reject {Invoke-InstallTransaction $tx $true} 'DisplayIcon'
+  Require ((Get-RecoveryHistory $store)[0].state -eq 'RolledBack') 'false commit'
+  Require (($events -join ' ') -match 'Undoing_activation stop Undoing_definition') 'unsafe reverse order'
+  Check-Originals
+`));
+
+test('1C.3B: disabling automatic startup removes only owned registration and creates initial configuration', t => probe(t, integrated + String.raw`
+  $tx=Prepare-Integration $false $false
+  Invoke-InstallTransaction $tx $false
+  Require ((Get-RecoveryHistory $store)[0].state -eq 'Committed') 'missing commit'
+  Require (!$live.activation -and $events.Contains('Applying_definition')) 'startup not removed'
+  Require ([IO.File]::ReadAllText($env:CONFIG_DIR+'\apps.json') -ceq '{"apps":[]}') 'seed lost'
+  Check-Independent
+`));
+
+function worker(boundary: string, script: string) {
+  return integrated + String.raw`
+    $boundary='${boundary}'
+    $model=$root+'\mock-windows.json'
+    $env:START_MENU=$root+'\missing.lnk'
+    $WarningPreference='SilentlyContinue'
+    $lock=Enter-RecoveryLock $store
+    Require ($null -ne $lock) 'abandoned lock retained'
+    function Save-Windows {
+      [IO.File]::WriteAllText($model,($live | ConvertTo-Json -Depth 8 -Compress))
+    }
+    if ([IO.File]::Exists($model)) {
+      # Reload only the simulated OS resources. Remove the new package entirely.
+      $live=@{}
+      $snapshot=[IO.File]::ReadAllText($model) | ConvertFrom-Json
+      foreach ($field in $snapshot.PSObject.Properties) { $live[$field.Name]=$field.Value }
+      foreach ($p in $env:BUILD_JSON,$env:BUILD_UNINST,$env:STAGE_EXE,$env:STAGE_ICO) { [IO.File]::Delete($p) }
+    }
+    function Resolve-RecoveryPaths($tx) { Require ($env:INSTALL_DIR -eq $dir) 'scratch only' }
+    $writeStep=(Get-Command Set-Step).ScriptBlock
+    function Set-Step($tx,$state,$digest='-',$evidence='') {
+      if ($state -ceq $boundary) { Save-Windows; [Environment]::Exit(73) }
+      & $writeStep $tx $state $digest $evidence
+      if (('after-'+$state) -ceq $boundary) { Save-Windows; [Environment]::Exit(73) }
+    }
+    function Recover {
+      return Invoke-Recovery $store (Get-RecoveryHistory $store $true)
+    }
+    function Check-Rollback {
+      $h=Get-RecoveryHistory $store
+      Require ($h[-1].state -eq 'RolledBack') 'missing rollback'
+      $tx=@{folder=[IO.Directory]::GetDirectories($store)[0]}
+      Check-Originals
+      Check-Independent
+      Require ($live.activation.enabled -and $live.activation.xml -eq 'legacy') 'original task not restored'
+      Require ($live.DisplayVersion.type -eq 'ExpandString' -and $live.DisplayVersion.value -ceq '%OLD%') 'typed registry value lost'
+      Require (!$live.shortcut -and !$live.DisplayName -and $live.acl_image -eq 'old') 'integration residue'
+    }
+    ${script}
+    $lock.Dispose()
+  `;
+}
+
+const startWorker = (boundary: string, existing = true) => worker(boundary, String.raw`
+  $tx=Prepare-Integration ${existing ? '$true' : '$false'}
+  Save-Windows
+  Invoke-InstallTransaction $tx $true
+`);
+const finishWorker = worker('', String.raw`
+  Require ((Recover) -eq 'RolledBack') 'fresh-process recovery failed'
+  Check-Rollback
+  Require ((Recover) -eq 'RolledBack') 'repeat changed result'
+`);
+
+for (const boundary of ['Quiescing','Quiesced','Stopped','Verified_image','Applied_DisplayVersion','Committed']) {
+  test('1C.3C: new process recovers before '+boundary, t => probe(t,[startWorker(boundary),finishWorker]));
+}
+
+test('1C.3C: recovery resumes interrupted integration and file rollback across multiple processes', t => probe(t,[
+  startWorker('Committed',false),
+  worker('Undone_DisplayVersion','Recover'),
+  worker('Restored_image','Recover'),
+  worker('',String.raw`
+    Require ((Recover) -eq 'RolledBack') 'incomplete'
+    Check-Rollback
+    Require (![IO.Directory]::Exists($env:CONFIG_DIR)) 'owned seed survived'
+  `),
+]));
+
+test('1C.3C: committed result survives process loss, failed cleanup and later changes', t => probe(t,[
+  startWorker('after-Committed'),
+  worker('',String.raw`
+    Require ((Recover) -eq 'Committed') 'commit not verified'
+    [IO.File]::WriteAllText($env:CONFIG_DIR+'\apps.json','user edit')
+    Require ((Recover) -eq 'CommittedWarning') 'drift missed'
+    Require ((Get-RecoveryHistory $store)[0].state -eq 'Committed') 'commit reversed'
+    Require ([IO.File]::ReadAllText($dir+'\'+$ownedFiles.image) -eq 'new image') 'new image lost'
+    Require (!$events.Count) 'committed operation mutated'
+  `),
+]));
+
+test('1C.3C: corrupt and missing backup refuse all mutation and preserve evidence', t => probe(t,[
+  startWorker('Verified_image'),
+  worker('',String.raw`
+    $backup=[IO.Directory]::GetDirectories($store)[0]+'\image'
+    [IO.File]::Move($backup,$root+'\preserved')
+    Reject {Recover} 'Unsafe'
+    [IO.File]::WriteAllText($backup,'corrupt')
+    Reject {Recover} 'Damaged'
+    Require (!$events.Count -and [IO.File]::ReadAllText($root+'\preserved') -eq 'old image') 'lost backup'
+    Require ([IO.File]::ReadAllText($dir+'\'+$ownedFiles.image) -eq 'new image') 'mutation despite damage'
+  `),
+]));
+
+test('1C.3C: external file replacement and unrelated data survive blocked recovery', t => probe(t,[
+  startWorker('Verified_image'),
+  worker('',String.raw`
+    $exe=$dir+'\'+$ownedFiles.image
+    [IO.File]::WriteAllText($dir+'\unrelated.txt','keep')
+    [IO.File]::WriteAllText($exe,'foreign')
+    Reject {Recover} 'Conflicting application file'
+    Require ([IO.File]::ReadAllText($exe) -eq 'foreign') 'foreign executable lost'
+    Require ([IO.File]::ReadAllText($dir+'\unrelated.txt') -eq 'keep') 'unrelated data lost'
+    Require (!$events.Count) 'unsafe mutation'
+  `),
+]));
+
+test('1C.3C: different configuration file with identical bytes is preserved', t => probe(t,[
+  startWorker('Applied_config',false),
+  worker('',String.raw`
+    $path=$env:CONFIG_DIR+'\apps.json'
+    [IO.File]::Move($path,$root+'\saved-seed')
+    [IO.File]::Copy($root+'\saved-seed',$path)
+    Reject {Recover} 'config'
+    Require ([IO.File]::ReadAllText($path) -eq '{"apps":[]}') 'foreign configuration lost'
+  `),
+]));
+
+for (const boundary of ['after-Owned_config','Applied_config']) {
+  test('1C.3C: fresh configuration rollback at '+boundary, t => probe(t,[
+    startWorker(boundary,false),
+    worker('',String.raw`
+      Require ((Recover) -eq 'RolledBack') 'configuration rollback'
+      Check-Rollback
+      Require (![IO.Directory]::Exists($env:CONFIG_DIR)) 'configuration residue'
+    `),
+  ]));
+}
+
+test('1C.3C: failed restart is distinct from failed restoration and never retried blindly', t => probe(t,[
+  worker('Stopped',String.raw`
+    function Test-InstalledRunning { return $true }
+    $tx=Prepare-Integration
+    Invoke-InstallTransaction $tx $true
+  `),
+  worker('',String.raw`
+    function Start-RestoredImage($tx) { $events.Add('restart'); throw 'unavailable' }
+    Require ((Recover) -eq 'RolledBackRestartWarning') 'missing restart warning'
+    Check-Rollback
+    Require ((Recover) -eq 'RolledBack') 'terminal state changed'
+    Require (@($events | Where-Object {$_ -eq 'restart'}).Count -eq 1) 'duplicate restart'
+  `),
+]));
+
+test('1C.3C: staged replacement interrupted before publication preserves the original', t => probe(t,[
+  startWorker('after-Staged_image'),
+  worker('',String.raw`
+    Require ((Recover) -eq 'RolledBack') 'staged file rollback'
+    Check-Rollback
+    Require (![IO.Directory]::GetFiles($dir,'*.tmp').Length) 'temporary residue'
+  `),
+]));
+
+test('1C.3C: fresh install recovers without leaving new files or integrations', t => probe(t,[
+  worker('Committed',String.raw`
+    $live.activation=$live.registration=$live.DisplayVersion=$null
+    $tx=Prepare-Integration $false $true $true
+    Invoke-InstallTransaction $tx $true
+  `),
+  worker('',String.raw`
+    Require ((Recover) -eq 'RolledBack') 'fresh recovery failed'
+    Require (![IO.Directory]::Exists($dir) -and ![IO.Directory]::Exists($env:CONFIG_DIR)) 'fresh files left'
+    Require (!$live.activation -and !$live.registration -and !$live.shortcut) 'fresh integration residue'
+    Check-Independent
+  `),
+]));
+
+test('1C.3C: a flushed unpublished commit cannot win over the last durable step', t => probe(t,[
+  worker('never',String.raw`
+    $save=(Get-Command Save-Verified).ScriptBlock
+    function Save-Verified($path,[byte[]]$bytes) {
+      $result=& $save $path $bytes
+      if ($path -like '*.json.*.tmp' -and $encoding.GetString($bytes).Contains('"state":"Committed"')) {
+        Save-Windows
+        [Environment]::Exit(73)
+      }
+      return $result
+    }
+    $tx=Prepare-Integration
+    Invoke-InstallTransaction $tx $true
+  `),
+  finishWorker,
+]));

@@ -40,7 +40,9 @@ The standard installer and uninstaller check a bounded snapshot before and after
 
 These checks detect corruption and changes between reads. A replacement of the entire unsigned launcher before it runs can also replace the verifier and expected hashes. Obtain the original package from a trusted source. Setup requires Windows PowerShell 5.1 and the same account across elevation. Leave organizational security policies in place.
 
-This development build serializes setup operations and keeps verified backups and preparation records in `%ProgramData%\ThermSwitchInstaller`. Setup stops on incomplete, conflicting or corrupt records. Preserve that directory for recovery. The post-build operations still have limited rollback. Automatic crash recovery and integration restoration are not yet available.
+**Development checkpoint only.** Generated installation and removal packages inspect the protected history and stop before live operations. Exit **90** is the development gate pending Phase 1C.4 and independent milestone review. The isolated installation engine verifies files, permissions, configuration, shortcut, Installed Apps values and startup registration before commit. It reconciles an uncommitted installation against the original backups and observed resources, then resumes rollback. Published commits remain final even when later checks produce warnings.
+
+Exit 5 indicates verified rollback. A restart warning means the previous application may need to be started manually. Setup makes no guarantee about transient application or firmware state. Exit 8 identifies a committed installation with warnings. Exit 6 requires investigation. Preserve `%ProgramData%\ThermSwitchInstaller` and retained staging directories. Historical `Returned` records, unsupported evidence formats, corrupt records and ambiguous ownership require manual review. Transactional removal and backup pruning remain pending.
 
 ThermSwitch is designed to be minimal, auditable, and strictly local:
 

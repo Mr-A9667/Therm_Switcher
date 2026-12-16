@@ -9108,151 +9108,8 @@ export function generateWindowsInstallerBatchFile(config: AppConfig): string {
     throw new Error('Automatic self-signing has ended. Acknowledge the unsigned installation policy before exporting.');
   }
 
-  const configAclLine = config.settings.lockConfigToProgramData
-    ? `"%TS_SYS%\\icacls.exe" "%CONFIG_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)R" >nul
-if %errorlevel% neq 0 goto :inst_rollback`
-    : `rem User-editable config stored in %LOCALAPPDATA%\\ThermSwitch (strict 128 KB validation enforced on load)`;
-
-  const autoStartBlock = config.settings.autoStartAtLogin
-    ? `echo [5/6] Registering silent elevated Windows 11 login task (--tray, no UAC prompt on boot)...
-"%TS_SYS%\\schtasks.exe" /Create /F /RL HIGHEST /SC ONLOGON /TN "ThermSwitchG15" /TR "\\"%INSTALL_DIR%\\ThermSwitchG15.exe\\" --tray" >nul
-if %errorlevel% neq 0 goto :inst_rollback
-set "CREATED_TASK=1"
-"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; Set-ScheduledTask -TaskName 'ThermSwitchG15' -Settings $s | Out-Null" >nul 2>&1`
-    : `echo [5/6] Login auto-start disabled in settings (skipping scheduled task)...`;
-
-  const operations = `@echo off
-setlocal DisableDelayedExpansion
-set "UNINSTALL_KEY=HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ThermSwitchG15"
-set "IS_UPGRADE=0"
-set "CREATED_SHORTCUT=0"
-set "CREATED_REG=0"
-set "CREATED_TASK=0"
-echo [2/6] Built an unsigned executable locally. Certificate stores are unchanged.
-echo Windows or organization policy may block unsigned apps. Do not disable security protections.
-
-if exist "%INSTALL_DIR%\\ThermSwitchG15.exe" set "IS_UPGRADE=1"
-if "%IS_UPGRADE%"=="1" echo [3/6] Mode: Upgrading existing ThermSwitch installation (backup + transactional replace)...
-if "%IS_UPGRADE%"=="0" echo [3/6] Mode: Fresh ThermSwitch installation...
-
-"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath $env:INSTALL_DIR) { $it=Get-Item -LiteralPath $env:INSTALL_DIR -Force; if ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Install directory cannot be a reparse point' } }; $procs=Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue; if ($procs) { $procs | Stop-Process -Force -ErrorAction SilentlyContinue; $deadline=(Get-Date).AddSeconds(6); while ((Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }; if (Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue) { throw 'Timed out waiting for running ThermSwitchG15.exe to exit' } }; $targetExe=Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'; if (Test-Path -LiteralPath $targetExe) { $unlocked=$false; for($i=0; $i -lt 15; $i++){ try { $fs=[System.IO.File]::Open($targetExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); $fs.Close(); $unlocked=$true; break } catch { Start-Sleep -Milliseconds 200 } }; if (-not $unlocked) { throw 'Existing ThermSwitchG15.exe is locked by another process' } }"
-if %errorlevel% neq 0 goto :inst_lock_failed
-
-if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
-if %errorlevel% neq 0 goto :inst_replace_prep_failed
-if not exist "%CONFIG_DIR%" mkdir "%CONFIG_DIR%"
-if %errorlevel% neq 0 goto :inst_replace_prep_failed
-
-if not "%IS_UPGRADE%"=="1" goto :inst_skip_backup
-"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; foreach($f in @('ThermSwitchG15.exe','ThermSwitch.ico','Uninstall-ThermSwitchG15.bat')) { $p=Join-Path $env:INSTALL_DIR $f; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $env:BACKUP_DIR $f) -Force } }; if (-not (Test-Path -LiteralPath (Join-Path $env:BACKUP_DIR 'ThermSwitchG15.exe'))) { throw 'Backup verification failed' }"
-if %errorlevel% neq 0 goto :inst_replace_prep_failed
-
-:inst_skip_backup
-
-echo [4/6] Installing unsigned executable, locking Program Files ACLs, and preserving configuration...
-"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; function Install-Atomic($src, $dstDir, $name) { if (-not (Test-Path -LiteralPath $src)) { return }; $dst=Join-Path $dstDir $name; $tmp=Join-Path $dstDir ($name + '.new'); Copy-Item -LiteralPath $src -Destination $tmp -Force; Move-Item -LiteralPath $tmp -Destination $dst -Force }; Install-Atomic $env:STAGE_EXE $env:INSTALL_DIR 'ThermSwitchG15.exe'; Install-Atomic $env:STAGE_ICO $env:INSTALL_DIR 'ThermSwitch.ico'; Install-Atomic $env:BUILD_UNINST $env:INSTALL_DIR 'Uninstall-ThermSwitchG15.bat'; if (-not (Test-Path -LiteralPath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'))) { throw 'Installed executable missing after copy' }"
-if %errorlevel% neq 0 goto :inst_rollback
-
-if not exist "%BUILD_JSON%" goto :inst_skip_config_copy
-if exist "%CONFIG_DIR%\\apps.json" goto :inst_skip_config_copy
-copy /Y "%BUILD_JSON%" "%CONFIG_DIR%\\apps.json" >nul
-if %errorlevel% neq 0 goto :inst_rollback
-
-:inst_skip_config_copy
-
-"%TS_SYS%\\icacls.exe" "%INSTALL_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" >nul
-if %errorlevel% neq 0 goto :inst_rollback
-${configAclLine}
-
-"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:START_MENU); $s.TargetPath=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'); $s.WorkingDirectory=$env:INSTALL_DIR; $s.IconLocation=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe') + ',0'; $s.Save()"
-if %errorlevel% neq 0 goto :inst_rollback
-set "CREATED_SHORTCUT=1"
-
-"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "DisplayName" /t REG_SZ /d "ThermSwitch (Dell G15 5511)" /f >nul
-if %errorlevel% neq 0 goto :inst_rollback
-set "CREATED_REG=1"
-"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "Publisher" /t REG_SZ /d "ThermSwitch Standalone" /f >nul
-if %errorlevel% neq 0 goto :inst_rollback
-"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "DisplayVersion" /t REG_SZ /d "1.5.0" /f >nul
-if %errorlevel% neq 0 goto :inst_rollback
-"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "DisplayIcon" /t REG_SZ /d "%INSTALL_DIR%\\ThermSwitchG15.exe,0" /f >nul
-if %errorlevel% neq 0 goto :inst_rollback
-"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "InstallLocation" /t REG_SZ /d "%INSTALL_DIR%" /f >nul
-if %errorlevel% neq 0 goto :inst_rollback
-"%TS_SYS%\\reg.exe" add "%UNINSTALL_KEY%" /v "UninstallString" /t REG_SZ /d "\\"%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat\\"" /f >nul
-if %errorlevel% neq 0 goto :inst_rollback
-
-${autoStartBlock}
-
-echo [6/6] Launching ThermSwitch desktop window (minimizes cleanly to system tray)...
-start "" /D "%INSTALL_DIR%" "%INSTALL_DIR%\\ThermSwitchG15.exe"
-"%TS_SYS%\\timeout.exe" /t 1 /nobreak >nul
-
-echo.
-"%TS_SYS%\\tasklist.exe" /FI "IMAGENAME eq ThermSwitchG15.exe" 2>nul | "%TS_SYS%\\find.exe" /I "ThermSwitchG15.exe" >nul
-if %errorlevel% equ 0 echo [SUCCESS] ThermSwitchG15.exe is installed and running!
-if %errorlevel% neq 0 echo [DONE] ThermSwitchG15.exe was installed to %INSTALL_DIR%. Launch "ThermSwitch" from the Start Menu.
-echo Installed folder: %INSTALL_DIR%
-echo Config file:      "%CONFIG_DIR%\\apps.json"
-echo.
-pause
-endlocal
-exit /b 0
-
-:inst_lock_failed
-echo.
-echo [ERROR] Existing ThermSwitchG15.exe could not be stopped or remains locked (no files overwritten).
-echo.
-pause
-endlocal
-exit /b 4
-
-:inst_replace_prep_failed
-echo.
-echo [ERROR] Failed to prepare install directories or backup before replacement.
-echo.
-pause
-endlocal
-exit /b 5
-
-:inst_rollback
-echo.
-echo [ERROR] Installation step failed. Rolling back changes...
-if "%IS_UPGRADE%"=="1" goto :inst_rollback_upgrade
-
-if "%CREATED_TASK%"=="1" "%TS_SYS%\\schtasks.exe" /Delete /TN "ThermSwitchG15" /F >nul 2>&1
-if "%CREATED_REG%"=="1" "%TS_SYS%\\reg.exe" delete "%UNINSTALL_KEY%" /f >nul 2>&1
-if "%CREATED_SHORTCUT%"=="1" if exist "%START_MENU%" del /F /Q "%START_MENU%" >nul 2>&1
-if exist "%INSTALL_DIR%\\ThermSwitchG15.exe" del /F /Q "%INSTALL_DIR%\\ThermSwitchG15.exe" >nul 2>&1
-if exist "%INSTALL_DIR%\\ThermSwitchG15.exe.new" del /F /Q "%INSTALL_DIR%\\ThermSwitchG15.exe.new" >nul 2>&1
-if exist "%INSTALL_DIR%\\ThermSwitch.ico" del /F /Q "%INSTALL_DIR%\\ThermSwitch.ico" >nul 2>&1
-if exist "%INSTALL_DIR%\\ThermSwitch.ico.new" del /F /Q "%INSTALL_DIR%\\ThermSwitch.ico.new" >nul 2>&1
-if exist "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat" del /F /Q "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat" >nul 2>&1
-if exist "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat.new" del /F /Q "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat.new" >nul 2>&1
-echo [ROLLBACK] Fresh installation rolled back cleanly (user configuration preserved).
-echo.
-pause
-endlocal
-exit /b 5
-
-:inst_rollback_upgrade
-"%TS_PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; foreach($f in @('ThermSwitchG15.exe','ThermSwitch.ico','Uninstall-ThermSwitchG15.bat')) { $bak=Join-Path $env:BACKUP_DIR $f; if (Test-Path -LiteralPath $bak) { Copy-Item -LiteralPath $bak -Destination (Join-Path $env:INSTALL_DIR $f) -Force } }; Get-ChildItem -LiteralPath $env:INSTALL_DIR -Filter '*.new' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'))) { throw 'Restored executable missing' }"
-if %errorlevel% neq 0 goto :inst_rollback_failed
-echo [ROLLBACK] Previous working installation restored from backup.
-echo.
-pause
-endlocal
-exit /b 5
-
-:inst_rollback_failed
-echo [CRITICAL] Automatic rollback could not restore all files!
-echo Recoverable backup preserved at: %BACKUP_DIR%
-echo.
-pause
-endlocal
-exit /b 6
-
-`;
+  // Signed-in requester and policy are consumed by the verified engine only.
+  const operations = config.settings.autoStartAtLogin ? 'rem startup=enabled' : 'rem startup=disabled';
   return buildLauncher(operations, {
     source: generateCSharpTrayApp(config),
     json: generateAppsJsonConfig(config),
@@ -9265,10 +9122,7 @@ export function generateWindowsUninstallerBatchFile(): string {
 setlocal DisableDelayedExpansion
 set "UNINSTALL_KEY=HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ThermSwitchG15"
 
-echo [1/4] Stopping ThermSwitchG15.exe...
-"%TS_SYS%\\taskkill.exe" /F /IM ThermSwitchG15.exe >nul 2>&1
-"%TS_SYS%\\timeout.exe" /t 1 /nobreak >nul
-
+rem Reserved for verified handoff after process identity and exit checks.
 echo [2/4] Resetting Dell G15 5511 BIOS G-Mode OFF and Balanced (0xA0 / 0x97)...
 "%TS_PS%" -NoProfile -NonInteractive -Command "try { $wmi = Get-WmiObject -Namespace root\\wmi -Class AWCCWmiMethodFunction -ErrorAction SilentlyContinue | Select-Object -First 1; if ($wmi) { try { $wmi.SetGMode(0) | Out-Null } catch {}; Start-Sleep -Milliseconds 50; try { $r = $wmi.Thermal_Control(0xA001); if ($r.argr -ne 0) { $wmi.Thermal_Control(0x9701) | Out-Null } } catch { try { $wmi.Thermal_Control(0x9701) | Out-Null } catch {} } } } catch {}" >nul 2>&1
 
@@ -9282,9 +9136,6 @@ if exist "%INSTALL_DIR%" rmdir /S /Q "%INSTALL_DIR%" >nul 2>&1
 
 echo.
 echo === Cleanup Verification ===
-"%TS_SYS%\\tasklist.exe" /FI "IMAGENAME eq ThermSwitchG15.exe" 2>nul | "%TS_SYS%\\find.exe" /I "ThermSwitchG15.exe" >nul
-if %errorlevel% neq 0 (echo [VERIFIED] Process stopped) else (echo [WARN] ThermSwitchG15.exe still running)
-
 echo [VERIFIED] Dell G15 BIOS reset requested (G-Mode OFF, Balanced 0xA0)
 
 "%TS_SYS%\\schtasks.exe" /Query /TN "ThermSwitchG15" >nul 2>&1
@@ -9293,7 +9144,7 @@ if %errorlevel% neq 0 (echo [VERIFIED] Scheduled login task removed) else (echo 
 if not exist "%INSTALL_DIR%" (echo [VERIFIED] Program Files folder removed) else (echo [WARN] %INSTALL_DIR% still exists)
 
 echo.
-echo [SUCCESS] ThermSwitch has been uninstalled cleanly.
+echo Removal is unverified.
 echo Note: Your rules file (apps.json) was kept in case you reinstall.
 echo.
 pause

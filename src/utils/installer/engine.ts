@@ -1,11 +1,6 @@
 import { recovery } from './recovery';
 
-// Phase 1C.2 gates preparation and detects interruptions. operations.cmd is
-// the existing post-build implementation until journaled operations replace it.
-// 1C.2+: bind the requester and configuration location, accept verified legacy
-// installations (including signed binaries), preserve user data and certificates.
-// Journal fixed resource IDs, never supplied paths/commands. Preserve ambiguous
-// resources. Forced shutdown is not graceful. Do not add firmware operations.
+// Live execution stays disabled through Phase 1C.4 and independent review.
 export const installationEngine = String.raw`param([hashtable]$entries)
 $ErrorActionPreference = 'Stop'
 ${recovery}
@@ -144,9 +139,9 @@ function Invoke-Setup($root,$history) {
             if ($name -ne 'engine.ps1') { Write-VerifiedEntry $folder $name $entries[$name] }
         }
         if ($install) {
-            $env:STAGE_DIR = $folder
-            $env:BACKUP_DIR = $folder + '\backup'
-            $null = [IO.Directory]::CreateDirectory($env:BACKUP_DIR)
+            $policy = $encoding.GetString($entries['operations.cmd'])
+            if ($policy -cnotin @('rem startup=enabled','rem startup=disabled')) { throw 'Unknown startup policy.' }
+            $autoStart = $policy -ceq 'rem startup=enabled'
             $env:STAGE_ICO = $folder + '\ThermSwitch.ico'
             $env:STAGE_EXE = $folder + '\ThermSwitchG15.exe'
             $env:BUILD_JSON = $folder + '\apps.json'
@@ -155,23 +150,28 @@ function Invoke-Setup($root,$history) {
             try { Build-Application $folder }
             catch { [Console]::Error.WriteLine($_.Exception.Message); return 2 }
         }
-        $prepared = Start-Preparation $root $history $install $base
+        Initialize-ProcessApi $folder
+        $prepared = Start-Preparation $root $history $install $base $autoStart
         $cleanup = $false
-        $info = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /v:off /c .\operations.cmd')
-        $info.UseShellExecute = $false
-        $info.WorkingDirectory = $folder
-        $child = [Diagnostics.Process]::Start($info)
-        try {
-            $child.WaitForExit()
-            $status = $child.ExitCode
-        } finally { $child.Dispose() }
-        if ($status -eq 0) {
-            Complete-Preparation $prepared
+        if ($install) {
+            try { Invoke-InstallTransaction $prepared $autoStart }
+            catch {
+                if ($prepared.record.state -ceq 'RolledBack') {
+                    [Console]::Error.WriteLine('Installation failed. Verified rollback. '+$_.Exception.Message)
+                    $cleanup = $true
+                    return 5
+                }
+                throw
+            }
+            if ($prepared.record.state -cne 'Committed') { throw 'Installation not committed.' }
             $cleanup = $true
+            return 0
         } else {
-            [Console]::Error.WriteLine('Operation incomplete. Recovery required before retry.')
+            Set-Step $prepared Stopping
+            Stop-InstalledImage $prepared
+            Set-Step $prepared Stopped
         }
-        return $status
+        throw 'Integration handoff unavailable. Manual review required.'
     } finally {
         Set-Location -LiteralPath $system
         [Environment]::CurrentDirectory = $system
@@ -181,6 +181,25 @@ function Invoke-Setup($root,$history) {
         } else { Write-Warning ('Recovery files retained at ' + $folder) }
     }
 }
+function Invoke-CheckedOperation($root,$history) {
+    if (!$entries.ContainsKey('apps.json')) { throw 'Transactional removal unavailable.' }
+    if ($history.Count -and $history[-1].state -cne 'RolledBack') {
+        $stage = New-ProtectedStage
+        try {
+            Initialize-ProcessApi $stage
+            $result = Invoke-Recovery $root $history
+        } finally {
+            try { [IO.Directory]::Delete($stage,$true) } catch { Write-Warning 'Recovery staging retained.' }
+        }
+        if ($result -eq 'CommittedWarning') { return 8 }
+        if ($result -ne 'Committed') {
+            Write-Warning 'Previous installation rolled back. Run setup separately to retry.'
+            return 5
+        }
+    }
+    return Invoke-Setup $root $history
+}
+
 function Invoke-LockedSetup {
     $lock = $null
     try {
@@ -190,8 +209,13 @@ function Invoke-LockedSetup {
             [Console]::Error.WriteLine('Another ThermSwitch setup operation is active.')
             return 7
         }
-        $history = Get-RecoveryHistory $root
-        return Invoke-Setup $root $history
+        $history = Get-RecoveryHistory $root $true
+        # Fail before preparation or mutation. No runtime override in exported packages.
+        if ($true) {
+            [Console]::Error.WriteLine('Development build: installation and removal disabled pending milestone review.')
+            return 90
+        }
+        return Invoke-CheckedOperation $root $history
     } catch {
         [Console]::Error.WriteLine('Setup stopped. Check recovery evidence before retrying. ' + $_.Exception.Message)
         return 6

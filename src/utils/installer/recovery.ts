@@ -1,3 +1,7 @@
+import { resume } from './resume';
+import { integrations } from './integrations';
+import { transaction } from './transaction';
+
 // All paths originate in the engine. Never interpret a recovery record as a
 // script, filesystem path or restoration instruction. Both launchers use this.
 export const recovery = String.raw`
@@ -125,8 +129,7 @@ function Save-Verified($path,[byte[]]$bytes) {
     return $digest
 }
 
-# Two durable generations. Returned means the existing handler returned zero
-# and file postconditions passed. It is not a claim of integration rollback.
+# Keep the original preparation and historical Returned format readable.
 function Format-Journal($record, $phase) {
     $fields = [ordered]@{ schema=1; product='ThermSwitchG15'; id=$record.id; phase=$phase;
         operation=$record.operation; kind=$record.kind; target=$record.target }
@@ -135,19 +138,13 @@ function Format-Journal($record, $phase) {
     return ($fields | ConvertTo-Json -Compress)
 }
 
-function Write-Journal($folder,$record,$phase) {
+function Write-Journal($folder,$record) {
+    $phase = 'Prepared'
     $path = $folder+'\journal.json'
     $temp = $folder+'\journal.tmp'
     $text = Format-Journal $record $phase
     $null = Save-Verified $temp ($encoding.GetBytes($text))
-    if ($phase -eq 'Prepared') { [IO.File]::Move($temp,$path) }
-    elseif ($phase -eq 'Returned') {
-        Assert-MachinePath $path $true
-        if ($encoding.GetString((Read-Bounded $path 4096)) -cne (Format-Journal $record 'Prepared')) {
-            throw 'Prepared journal changed.'
-        }
-        [IO.File]::Replace($temp,$path,($folder+'\previous.json'))
-    } else { throw 'Invalid journal transition.' }
+    [IO.File]::Move($temp,$path)
     if ($encoding.GetString((Read-Bounded $path 4096)) -cne $text) { throw 'Journal verification failed.' }
 }
 
@@ -188,13 +185,14 @@ function Read-Transaction($folder,$id) {
             throw 'Missing or inconsistent prior generation.'
         }
     }
+    $expected += @(Read-Steps $folder $r)
     foreach ($p in [IO.Directory]::GetFileSystemEntries($folder)) {
         if ([IO.Path]::GetFileName($p) -cnotin $expected) { throw 'Unexpected transaction contents.' }
     }
     return $r
 }
 
-function Get-RecoveryHistory($root) {
+function Get-RecoveryHistory($root,$allowPending=$false) {
     $history = @()
     foreach ($path in ([IO.Directory]::GetFileSystemEntries($root) | Sort-Object)) {
         $name = [IO.Path]::GetFileName($path)
@@ -203,12 +201,15 @@ function Get-RecoveryHistory($root) {
         if (!$name.StartsWith($prefix,[StringComparison]::Ordinal) -or $name -cnotmatch '\Atx-[0-9]{8}-[0-9a-f]{32}\z') {
             throw 'Unknown or out-of-sequence recovery resource.'
         }
+        if ($history.Count -and $history[-1].state -cnotin @('RolledBack','Committed')) { throw 'Non-final pending transaction.' }
         $record = Read-Transaction $path $name.Substring($prefix.Length)
-        if ($record.phase -cne 'Returned') { throw 'Interrupted transaction. Manual recovery required.' }
+        if ($record.phase -ceq 'Returned') { throw 'Historical Returned record is unverified. Manual review required.' }
+        if (!$allowPending -and $record.state -cnotin @('RolledBack','Committed')) { throw 'Interrupted transaction. Manual recovery required.' }
         if ($record.id -in $history.id) { throw 'Duplicate transaction identity.' }
         if ($history.Count) {
             $last = $history[-1]
-            if ($record.image -cne $last.target) { throw 'Discontinuous recovery history.' }
+            $expectedImage = if ($last.state -ceq 'Committed') { $last.target } else { $last.image }
+            if ($record.image -cne $expectedImage) { throw 'Discontinuous recovery history.' }
         }
         $history += $record
     }
@@ -217,47 +218,25 @@ function Get-RecoveryHistory($root) {
 
 function Get-Integrations($exe,$directory,$link) {
     $result = @{registry=$null; task=$null}
-    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ThermSwitchG15')
-    if ($key) {
-        try {
-            if ($key.GetValue('InstallLocation') -ne $directory -or $key.GetValue('DisplayName') -ne 'ThermSwitch (Dell G15 5511)' -or
-                $key.GetValue('UninstallString') -ne ('"'+$directory+'\Uninstall-ThermSwitchG15.bat"') -or $key.SubKeyCount) {
-                throw 'Conflicting Installed Apps entry.'
-            }
-            $values = @()
-            foreach ($name in $key.GetValueNames()) {
-                if ($name -notin @('InstallLocation','DisplayName','Publisher','DisplayVersion','DisplayIcon','UninstallString')) {
-                    throw 'Unexpected uninstall registry value.'
-                }
-                $values += @{name=$name; type=$key.GetValueKind($name).ToString(); value=$key.GetValue($name,$null,'DoNotExpandEnvironmentNames')}
-            }
-            $result.registry = @{values=$values; security=$key.GetAccessControl().GetSecurityDescriptorSddlForm('Owner,Group,Access')}
-        } finally { $key.Dispose() }
+    $result.registry = Get-Registration
+    if ($result.registry) {
+        $values = $result.registry.values
+        if ($values.InstallLocation.value -ne $directory -or $values.DisplayName.value -ne 'ThermSwitch (Dell G15 5511)' -or
+            $values.UninstallString.value -ne ('"'+$directory+'\Uninstall-ThermSwitchG15.bat"')) {
+            throw 'Conflicting Installed Apps entry.'
+        }
     }
     if ($null -ne (Get-ObjectAttributes $link)) {
         Assert-MachinePath $link
         $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
         if ($shortcut.TargetPath -ne $exe -or $shortcut.Arguments) { throw 'Conflicting Start Menu shortcut.' }
     }
-    $service = New-Object -ComObject Schedule.Service
-    $service.Connect()
-    $task = $null
-    try { $task = $service.GetFolder('\').GetTask('ThermSwitchG15') }
-    catch { if ($_.Exception.GetBaseException().HResult -ne -2147024894) { throw } }
-    if ($task) {
-        $action = $task.Definition.Actions
-        $principal = $task.Definition.Principal
-        $user = [Security.Principal.WindowsIdentity]::GetCurrent()
-        if ($action.Count -ne 1 -or $action.Item(1).Type -ne 0 -or $action.Item(1).Path -ne $exe -or
-            $action.Item(1).Arguments -ne '--tray' -or $principal.LogonType -ne 3 -or
-            $principal.UserId -notin @($user.Name,$user.User.Value)) { throw 'Conflicting login task.' }
-        $result.task = @{xml=$task.Xml; security=$task.GetSecurityDescriptor(7); enabled=$task.Enabled}
-    }
+    $result.task = Get-Startup
     return $result
 }
 
 function Get-InstallKind($history,$original,$target,$registration,$otherResources) {
-    $prior = if ($history.Count) { $history[-1] }
+    $prior = $history | Where-Object { $_.state -ceq 'Committed' } | Select-Object -Last 1
     if ($original -eq '-') {
         if ($target -eq '-' -or $registration -or $otherResources -or ($prior -and $prior.operation -eq 'Install')) {
             throw 'Incomplete or conflicting installation.'
@@ -312,12 +291,12 @@ function New-Preparation($root,$history,$data,$target) {
         $record[$key] = '-'
         if ($data.ContainsKey($key)) { $record[$key] = Save-Verified ($folder+'\'+$key) $data[$key] }
     }
-    Write-Journal $folder $record 'Prepared'
+    Write-Journal $folder $record
     $verified = Read-Transaction $folder $id
     return @{folder=$folder; record=$verified}
 }
 
-function Start-Preparation($root,$history,$install,$location) {
+function Start-Preparation($root,$history,$install,$location,$autoStart) {
     $directory = $env:INSTALL_DIR
     $link = $env:START_MENU
     Assert-Parents ([IO.Path]::GetDirectoryName($directory))
@@ -328,7 +307,10 @@ function Start-Preparation($root,$history,$install,$location) {
     if ($install) {
         $target = Get-Digest (Read-Bounded $env:STAGE_EXE)
         # Existing user data stays in place. Record metadata for ACL recovery.
-        $settings = [ordered]@{location=$location; directory=$null; config=$null}
+        $settings = [ordered]@{schema=2;running=(Test-InstalledRunning);session=[Diagnostics.Process]::GetCurrentProcess().SessionId
+            location=$location; directory=$null; config=$null; autoStart=$autoStart
+            requester=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            seed=(Get-Digest (Read-Bounded $env:BUILD_JSON 131072))}
         if ($null -ne (Get-ObjectAttributes $env:CONFIG_DIR)) {
             $attr = [IO.File]::GetAttributes($env:CONFIG_DIR)
             if ($attr -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe configuration directory.' }
@@ -341,19 +323,15 @@ function Start-Preparation($root,$history,$install,$location) {
         }
         $data.security = $encoding.GetBytes((@{installed=$encoding.GetString($data.security); settings=$settings} | ConvertTo-Json -Depth 4 -Compress))
     }
-    return New-Preparation $root $history $data $target
+    $tx = New-Preparation $root $history $data $target
+    if ($install) {
+        $tx.inventory = $integration
+        $tx.settings = $settings
+    }
+    return $tx
 }
 
-function Complete-Preparation($prepared) {
-    $r = $prepared.record
-    $exe = $env:INSTALL_DIR+'\ThermSwitchG15.exe'
-    if ($r.operation -eq 'Install') {
-        Assert-MachinePath $env:INSTALL_DIR
-        Assert-MachinePath $exe
-        if ((Get-Digest (Read-Bounded $exe)) -cne $r.target) { throw 'Installed image mismatch.' }
-    } elseif ($null -ne (Get-ObjectAttributes $env:INSTALL_DIR)) { throw 'Removal incomplete.' }
-    $null = Read-Transaction $prepared.folder $r.id
-    Write-Journal $prepared.folder $r 'Returned'
-    $null = Read-Transaction $prepared.folder $r.id
-}
+${transaction}
+${integrations}
+${resume}
 `;
