@@ -40,7 +40,7 @@ The standard installer and uninstaller check a bounded snapshot before and after
 
 These checks detect corruption and changes between reads. A replacement of the entire unsigned launcher before it runs can also replace the verifier and expected hashes. Obtain the original package from a trusted source. Setup requires Windows PowerShell 5.1 and the same account across elevation. Leave organizational security policies in place.
 
-This development increment covers package inputs. The existing post-build installation and removal steps still have limited rollback and no persistent recovery journal. Do not rely on crash recovery in this build.
+This development build serializes setup operations and keeps verified backups and preparation records in `%ProgramData%\ThermSwitchInstaller`. Setup stops on incomplete, conflicting or corrupt records. Preserve that directory for recovery. The post-build operations still have limited rollback. Automatic crash recovery and integration restoration are not yet available.
 
 ThermSwitch is designed to be minimal, auditable, and strictly local:
 

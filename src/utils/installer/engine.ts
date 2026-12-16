@@ -1,4 +1,6 @@
-// Phase 1C.1 owns the input and compilation boundary only. operations.cmd is
+import { recovery } from './recovery';
+
+// Phase 1C.2 gates preparation and detects interruptions. operations.cmd is
 // the existing post-build implementation until journaled operations replace it.
 // 1C.2+: bind the requester and configuration location, accept verified legacy
 // installations (including signed binaries), preserve user data and certificates.
@@ -6,6 +8,7 @@
 // resources. Forced shutdown is not graceful. Do not add firmware operations.
 export const installationEngine = String.raw`param([hashtable]$entries)
 $ErrorActionPreference = 'Stop'
+${recovery}
 
 function New-ProtectedStage {
     # Use the protected machine root, never an inherited TEMP or package directory.
@@ -106,7 +109,7 @@ function Get-SetupRoot($kind) {
     return $root
 }
 
-function Invoke-Setup {
+function Invoke-Setup($root,$history) {
     $system = [Environment]::SystemDirectory
     $env:TS_SYS = $system
     $env:TS_PS = $system + '\WindowsPowerShell\v1.0\powershell.exe'
@@ -152,6 +155,7 @@ function Invoke-Setup {
             try { Build-Application $folder }
             catch { [Console]::Error.WriteLine($_.Exception.Message); return 2 }
         }
+        $prepared = Start-Preparation $root $history $install $base
         $cleanup = $false
         $info = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /v:off /c .\operations.cmd')
         $info.UseShellExecute = $false
@@ -161,7 +165,12 @@ function Invoke-Setup {
             $child.WaitForExit()
             $status = $child.ExitCode
         } finally { $child.Dispose() }
-        $cleanup = $status -in @(0,4,5)
+        if ($status -eq 0) {
+            Complete-Preparation $prepared
+            $cleanup = $true
+        } else {
+            [Console]::Error.WriteLine('Operation incomplete. Recovery required before retry.')
+        }
         return $status
     } finally {
         Set-Location -LiteralPath $system
@@ -172,5 +181,21 @@ function Invoke-Setup {
         } else { Write-Warning ('Recovery files retained at ' + $folder) }
     }
 }
-Invoke-Setup
+function Invoke-LockedSetup {
+    $lock = $null
+    try {
+        $root = Open-RecoveryRoot
+        $lock = Enter-RecoveryLock $root
+        if (!$lock) {
+            [Console]::Error.WriteLine('Another ThermSwitch setup operation is active.')
+            return 7
+        }
+        $history = Get-RecoveryHistory $root
+        return Invoke-Setup $root $history
+    } catch {
+        [Console]::Error.WriteLine('Setup stopped. Check recovery evidence before retrying. ' + $_.Exception.Message)
+        return 6
+    } finally { if ($lock) { $lock.Dispose() } }
+}
+Invoke-LockedSetup
 `;

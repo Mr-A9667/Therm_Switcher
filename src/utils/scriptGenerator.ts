@@ -152,7 +152,8 @@ Hardware: ${DELL_G15_5511_HARDWARE.cpu} | ${DELL_G15_5511_HARDWARE.ram} | ${DELL
 Installation uses only the embedded package. Editing adjacent files does not change the installer.
 Regenerate the installer in the configurator to change its initial rules.
 Use the original batch file unchanged. Approve elevation with the same Windows account.
-Development build: interrupted installations do not yet have persistent recovery.
+Development build: setup stops on incomplete recovery records. Preserve the recovery directory.
+Automatic restoration after interruption is not available yet.
 
 Quick Install:
 1. Extract this entire folder (${PACKAGE_FOLDER_NAME}) to any location.
