@@ -153,6 +153,10 @@ Quick Install:
 2. Double-click Install-ThermSwitchG15.bat and click Yes on the UAC prompt.
 3. ThermSwitch compiles natively into C:\\Program Files\\ThermSwitch and opens automatically.
 
+The installer compiles an unsigned executable locally. It does not create or trust certificates.
+Windows or your organization may block unsigned apps. Do not disable security protections.
+The installer and uninstaller leave existing certificates untouched.
+
 Default Hotkeys & Power Rules (live editable inside Settings):
 - Overlay Toggle:  ${overlayDisplay}
 - G-Mode Toggle:   ${gModeDisplay}
@@ -9093,6 +9097,10 @@ ${watcherSetup}
 }
 
 export function generateWindowsInstallerBatchFile(config: AppConfig): string {
+  if (config.settings.signInstalledBinary) {
+    throw new Error('Automatic self-signing has ended. Acknowledge the unsigned installation policy before exporting.');
+  }
+
   const configDirExpr = config.settings.lockConfigToProgramData
     ? '%ProgramData%\\ThermSwitch'
     : '%LOCALAPPDATA%\\ThermSwitch';
@@ -9101,17 +9109,6 @@ export function generateWindowsInstallerBatchFile(config: AppConfig): string {
     ? `icacls "%CONFIG_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)R" >nul
 if %errorlevel% neq 0 goto :inst_rollback`
     : `rem User-editable config stored in %LOCALAPPDATA%\\ThermSwitch (strict 128 KB validation enforced on load)`;
-
-  const codeSignBlock = config.settings.signInstalledBinary
-    ? `echo [2/6] Validating certificate and Authenticode-signing staged executable...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $subj='CN=ThermSwitch Local Code Signing'; $ekuOid='1.3.6.1.5.5.7.3.3'; $now=Get-Date; $stagedExe=Join-Path $env:STAGE_DIR 'ThermSwitchG15.exe'; if (-not (Test-Path -LiteralPath $stagedExe)) { throw 'Staged executable missing before signing' }; function Test-CodeSignCert($c) { if (-not $c -or -not $c.HasPrivateKey) { return $false }; if ($c.NotBefore -gt $now -or $c.NotAfter -le $now.AddDays(1)) { return $false }; $ekus=$c.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq $ekuOid }; return ($null -ne $ekus) }; $cert=Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.Subject -eq $subj -and (Test-CodeSignCert $_) } | Sort-Object NotAfter -Descending | Select-Object -First 1; if (-not $cert) { $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject $subj -CertStoreLocation Cert:\\LocalMachine\\My -NotAfter $now.AddYears(5); if (-not (Test-CodeSignCert $cert)) { throw 'Generated signing certificate failed suitability check' } }; $cerPath=Join-Path $env:STAGE_DIR 'thermswitch_local.cer'; try { Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null; if (-not (Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq $cert.Thumbprint })) { Import-Certificate -FilePath $cerPath -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null }; if (-not (Get-ChildItem Cert:\\LocalMachine\\TrustedPublisher | Where-Object { $_.Thumbprint -eq $cert.Thumbprint })) { Import-Certificate -FilePath $cerPath -CertStoreLocation Cert:\\LocalMachine\\TrustedPublisher | Out-Null } } finally { if (Test-Path -LiteralPath $cerPath) { Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue } }; $signedOk=$false; $lastErr=''; for($attempt=1; $attempt -le 3; $attempt++){ try { $res=Set-AuthenticodeSignature -FilePath $stagedExe -Certificate $cert -HashAlgorithm SHA256; if ($res -and $res.Status -eq 'Valid') { $signedOk=$true; break }; $lastErr='Set-AuthenticodeSignature returned status ' + ($res.Status); } catch { $lastErr=$_.Exception.Message; if ($_.Exception -isnot [System.IO.IOException] -and $_.Exception -isnot [System.Security.Cryptography.CryptographicException]) { throw } }; if ($attempt -lt 3) { Start-Sleep -Milliseconds 400 } }; if (-not $signedOk) { throw ('Authenticode signing failed: ' + $lastErr) }; $verify=Get-AuthenticodeSignature -FilePath $stagedExe; if (-not $verify -or $verify.Status -ne 'Valid' -or -not $verify.SignerCertificate -or $verify.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw ('Authenticode signature verification failed: status=' + $verify.Status) }"
-if %errorlevel% neq 0 goto :inst_sign_failed`
-    : `echo [2/6] Local Authenticode signing skipped (disabled in settings)...`;
-
-  const verifyInstalledSigLine = config.settings.signInstalledBinary
-    ? `powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $exe=Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'; $v=Get-AuthenticodeSignature -FilePath $exe; if (-not $v -or $v.Status -ne 'Valid') { throw ('Installed signature verification failed: ' + $v.Status) }"
-if %errorlevel% neq 0 goto :inst_rollback`
-    : `rem Signature post-check skipped because signing is disabled`;
 
   const autoStartBlock = config.settings.autoStartAtLogin
     ? `echo [5/6] Registering silent elevated Windows 11 login task (--tray, no UAC prompt on boot)...
@@ -9223,7 +9220,8 @@ if %errorlevel% neq 0 goto :inst_build_failed
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; if (-not (Test-Path -LiteralPath $env:STAGE_EXE)) { exit 1 }; if ((Get-Item -LiteralPath $env:STAGE_EXE).Length -le 0) { exit 1 }"
 if %errorlevel% neq 0 goto :inst_build_failed
 
-${codeSignBlock}
+echo [2/6] Built an unsigned executable locally. Certificate stores are unchanged.
+echo Windows or organization policy may block unsigned apps. Do not disable security protections.
 
 if exist "%INSTALL_DIR%\\ThermSwitchG15.exe" set "IS_UPGRADE=1"
 if "%IS_UPGRADE%"=="1" echo [3/6] Mode: Upgrading existing ThermSwitch installation (backup + transactional replace)...
@@ -9243,11 +9241,9 @@ if %errorlevel% neq 0 goto :inst_replace_prep_failed
 
 :inst_skip_backup
 
-echo [4/6] Installing verified executable, locking Program Files ACLs, and preserving configuration...
+echo [4/6] Installing unsigned executable, locking Program Files ACLs, and preserving configuration...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; function Install-Atomic($src, $dstDir, $name) { if (-not (Test-Path -LiteralPath $src)) { return }; $dst=Join-Path $dstDir $name; $tmp=Join-Path $dstDir ($name + '.new'); Copy-Item -LiteralPath $src -Destination $tmp -Force; Move-Item -LiteralPath $tmp -Destination $dst -Force }; Install-Atomic $env:STAGE_EXE $env:INSTALL_DIR 'ThermSwitchG15.exe'; Install-Atomic $env:STAGE_ICO $env:INSTALL_DIR 'ThermSwitch.ico'; Install-Atomic $env:BUILD_UNINST $env:INSTALL_DIR 'Uninstall-ThermSwitchG15.bat'; if (-not (Test-Path -LiteralPath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'))) { throw 'Installed executable missing after copy' }"
 if %errorlevel% neq 0 goto :inst_rollback
-
-${verifyInstalledSigLine}
 
 if not exist "%BUILD_JSON%" goto :inst_skip_config_copy
 if exist "%CONFIG_DIR%\\apps.json" goto :inst_skip_config_copy
@@ -9328,15 +9324,6 @@ echo.
 pause
 endlocal
 exit /b 2
-
-:inst_sign_failed
-echo.
-echo [ERROR] Authenticode signing or signature verification failed (existing installation left untouched).
-if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
-echo.
-pause
-endlocal
-exit /b 3
 
 :inst_lock_failed
 echo.
@@ -9433,22 +9420,19 @@ set "INSTALL_DIR=%ProgramFiles%\\ThermSwitch"
 set "START_MENU=%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\ThermSwitch.lnk"
 set "UNINSTALL_KEY=HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ThermSwitchG15"
 
-echo [1/5] Stopping ThermSwitchG15.exe...
+echo [1/4] Stopping ThermSwitchG15.exe...
 taskkill /F /IM ThermSwitchG15.exe >nul 2>&1
 timeout /t 1 /nobreak >nul
 
-echo [2/5] Resetting Dell G15 5511 BIOS G-Mode OFF and Balanced (0xA0 / 0x97)...
+echo [2/4] Resetting Dell G15 5511 BIOS G-Mode OFF and Balanced (0xA0 / 0x97)...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $wmi = Get-WmiObject -Namespace root\\wmi -Class AWCCWmiMethodFunction -ErrorAction SilentlyContinue | Select-Object -First 1; if ($wmi) { try { $wmi.SetGMode(0) | Out-Null } catch {}; Start-Sleep -Milliseconds 50; try { $r = $wmi.Thermal_Control(0xA001); if ($r.argr -ne 0) { $wmi.Thermal_Control(0x9701) | Out-Null } } catch { try { $wmi.Thermal_Control(0x9701) | Out-Null } catch {} } } } catch {}" >nul 2>&1
 
-echo [3/5] Removing scheduled login task, Start Menu shortcut, and Installed Apps entry...
+echo [3/4] Removing scheduled login task, Start Menu shortcut, and Installed Apps entry...
 schtasks /Delete /TN "ThermSwitchG15" /F >nul 2>&1
 if exist "%START_MENU%" del /F /Q "%START_MENU%"
 reg delete "%UNINSTALL_KEY%" /f >nul 2>&1
 
-echo [4/5] Removing local machine code-signing certificates (My / Root / TrustedPublisher)...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "foreach ($s in 'My','Root','TrustedPublisher') { Get-ChildItem ('Cert:\\LocalMachine\\' + $s) -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=ThermSwitch Local Code Signing' } | Remove-Item -Force -ErrorAction SilentlyContinue }" >nul 2>&1
-
-echo [5/5] Removing installed program folder %INSTALL_DIR%...
+echo [4/4] Removing installed program folder %INSTALL_DIR%...
 if exist "%INSTALL_DIR%" rmdir /S /Q "%INSTALL_DIR%" >nul 2>&1
 
 echo.
@@ -9460,9 +9444,6 @@ echo [VERIFIED] Dell G15 BIOS reset requested (G-Mode OFF, Balanced 0xA0)
 
 schtasks /Query /TN "ThermSwitchG15" >nul 2>&1
 if %errorlevel% neq 0 (echo [VERIFIED] Scheduled login task removed) else (echo [WARN] Scheduled task still exists)
-
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$left = @('My','Root','TrustedPublisher') | ForEach-Object { Get-ChildItem ('Cert:\\LocalMachine\\' + $_) -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=ThermSwitch Local Code Signing' } }; if ($left.Count -eq 0) { exit 0 } else { exit 1 }" >nul 2>&1
-if %errorlevel% equ 0 (echo [VERIFIED] Local code-signing certificates removed) else (echo [WARN] Residual local signing certificate found)
 
 if not exist "%INSTALL_DIR%" (echo [VERIFIED] Program Files folder removed) else (echo [WARN] %INSTALL_DIR% still exists)
 
@@ -9995,7 +9976,7 @@ export function generateAllArtifacts(config: AppConfig): GeneratedArtifact[] {
       id: 'install-bat',
       filename: 'Install-ThermSwitchG15.bat',
       label: 'Windows 11 Native Installer (.bat)',
-      summary: 'Double-click inside the extracted folder: auto-elevates via UAC, compiles into Program Files, locks ACLs, signs locally, and opens ThermSwitch.',
+      summary: 'Requests administrator access, compiles an unsigned app locally, installs it in protected Program Files and opens ThermSwitch.',
       content: generateWindowsInstallerBatchFile(config),
     },
     {
@@ -10016,7 +9997,7 @@ export function generateAllArtifacts(config: AppConfig): GeneratedArtifact[] {
       id: 'uninstall-bat',
       filename: 'Uninstall-ThermSwitchG15.bat',
       label: 'Windows 11 Uninstaller (.bat)',
-      summary: 'Cleanly stops the app, removes the login task, Start Menu shortcut, Installed Apps entry, local signing cert, and Program Files folder.',
+      summary: 'Cleanly stops the app, removes the login task, Start Menu shortcut, Installed Apps entry, and Program Files folder. Existing certificates are left alone.',
       content: generateWindowsUninstallerBatchFile(),
     },
     {

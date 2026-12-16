@@ -15,7 +15,10 @@ import {
   PACKAGE_FOLDER_NAME,
 } from './scriptGenerator';
 import { computeCrc32 } from './zipBuilder';
-import { loadStoredConfig, STORAGE_KEY } from './presetEngine';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ExportView } from '../components/ExportView';
+import { loadStoredConfig, saveStoredConfig, STORAGE_KEY } from './presetEngine';
 import { AppConfig, DEFAULT_SETTINGS, SEED_APP_RULES } from '../types';
 
 const baseConfig: AppConfig = {
@@ -43,7 +46,6 @@ const baseConfig: AppConfig = {
     gModeKeyBinding: 'F9',
     showGModeOsdToast: true,
     syncWindowsPowerMode: true,
-    signInstalledBinary: true,
     lockConfigToProgramData: false,
   },
 };
@@ -281,6 +283,66 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.equal(inStr || inChar || inVerb, false, 'Unterminated string/char literal in generated C#');
 });
 
+function assertNoCertificateManagement(output: string) {
+  const forbidden = /New-SelfSignedCertificate|(?:Get|Set)-AuthenticodeSignature|(?:Import|Export)-(?:Pfx)?Certificate|Cert:\\|TrustedPublisher|ThermSwitch Local Code Signing|thermswitch_local\.cer|inst_sign_failed|X509Store|certutil|signtool/i;
+  assert.equal(output.match(forbidden)?.[0], undefined);
+}
+
+test('Phase 1B: unsigned offline installer and both uninstallers leave certificate stores alone', () => {
+  const defaults = { settings: DEFAULT_SETTINGS, rules: SEED_APP_RULES };
+  const installer = generateWindowsInstallerBatchFile(defaults);
+  const uninstall = generateWindowsUninstallerBatchFile();
+  assertNoCertificateManagement(installer);
+  assertNoCertificateManagement(uninstall);
+  assert.ok(installer.includes(uninstall.trimEnd()));
+  assert.match(installer, /unsigned/i);
+  assert.match(installer, /requireAdministrator/);
+  assert.match(installer, /WinVerifyTrust/);
+  assert.match(installer, /WTHelperGetProvSignerFromChain/);
+  assert.match(generatePowerShellScript(defaults), /Get-AuthenticodeSignature/);
+  assert.doesNotMatch(generateAppsJsonConfig(defaults), /signInstalledBinary/);
+  assert.ok(generatePackageZipBytes(defaults).length > 0);
+});
+
+test('Phase 1B: a legacy signing request blocks preview, installer and ZIP until acknowledged', () => {
+  const previous = (globalThis as { window?: unknown }).window;
+  let stored = '';
+  try {
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => key === STORAGE_KEY ? stored : null,
+        setItem: (_: string, value: string) => { stored = value; },
+      },
+    };
+    for (const value of [true, ' TRUE ', false, 'false', undefined]) {
+      stored = JSON.stringify({ ...baseConfig, settings: { ...baseConfig.settings, signInstalledBinary: value } });
+      saveStoredConfig(loadStoredConfig());
+      const config = loadStoredConfig();
+      const preview = () => renderToStaticMarkup(createElement(ExportView, { config, onAcknowledge: () => {} }));
+      if (value === true || value === ' TRUE ') {
+        for (const generate of [generateWindowsInstallerBatchFile, generateAllArtifacts, generatePackageZipBytes]) {
+          assert.throws(() => generate(config), /acknowledge.*unsigned/i);
+        }
+        const html = preview();
+        assert.match(html, /automatic self-signing/i);
+        assert.match(html, /I understand.*unsigned/i);
+        assert.doesNotMatch(html, /download-package-zip|:::BEGIN/);
+        // Apply the acknowledgement and reload the saved browser configuration.
+        saveStoredConfig({ ...config, settings: { ...config.settings, signInstalledBinary: undefined } });
+        assert.doesNotMatch(stored, /signInstalledBinary/);
+      }
+      const ready = loadStoredConfig();
+      assert.equal(ready.rules.length, baseConfig.rules.length);
+      assertNoCertificateManagement(generateWindowsInstallerBatchFile(ready));
+      assert.ok(generatePackageZipBytes(ready).length > 0);
+      assert.match(renderToStaticMarkup(createElement(ExportView, { config: ready, onAcknowledge: () => {} })), /download-package-zip/);
+    }
+  } finally {
+    if (previous === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = previous;
+  }
+});
+
 test('All-in-one single-folder ZIP package contains all 6 Windows 11 files with valid CRC-32 and CRLF endings', () => {
   const zip = generatePackageZipBytes(baseConfig);
   const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
@@ -338,10 +400,10 @@ test('All-in-one single-folder ZIP package contains all 6 Windows 11 files with 
   assert.ok(uninstaller.includes('SetGMode(0)'));
   assert.ok(uninstaller.includes('Thermal_Control(0xA001)'));
   assert.ok(uninstaller.includes('Thermal_Control(0x9701)'));
-  assert.ok(uninstaller.includes('TrustedPublisher'));
+  assertNoCertificateManagement(uninstaller);
   assert.ok(uninstaller.includes('[VERIFIED] Process stopped'));
   assert.ok(uninstaller.includes('[VERIFIED] Scheduled login task removed'));
-  assert.ok(uninstaller.includes('[VERIFIED] Local code-signing certificates removed'));
+  assert.match(readme, /unsigned/i);
   assert.ok(uninstaller.includes('[VERIFIED] Program Files folder removed'));
 });
 
@@ -365,8 +427,7 @@ test('Self-contained Windows 11 Installer auto-elevates via UAC, generates Therm
   assert.ok(batchHeader.includes('*S-1-5-18:(OI)(CI)F'));
   assert.ok(batchHeader.includes('*S-1-5-32-544:(OI)(CI)F'));
   assert.ok(batchHeader.includes('*S-1-5-32-545:(OI)(CI)RX'));
-  assert.ok(batchHeader.includes('New-SelfSignedCertificate'));
-  assert.ok(batchHeader.includes('Set-AuthenticodeSignature'));
+  assertNoCertificateManagement(installer);
   assert.ok(batchHeader.includes('CurrentVersion\\Uninstall\\ThermSwitchG15'));
   assert.ok(batchHeader.includes('DisplayIcon'));
   assert.ok(batchHeader.includes('Start Menu\\Programs\\ThermSwitch.lnk'));
@@ -474,7 +535,7 @@ test('C# app includes assembly metadata, cached G-Mode support probing, UTF-8 no
   assert.ok(cs.includes('AppendDiagLog("BIOS switch -> "'));
 });
 
-test('Finding 8.1: Installer stages compilation and signing before stopping app, checks cert suitability, supports backup/rollback, and has valid batch labels', () => {
+test('Finding 8.1: Installer checks staged compilation before stopping app, supports backup/rollback, and has valid batch labels', () => {
   const installer = generateWindowsInstallerBatchFile(baseConfig);
   const payloadStart = installer.indexOf(':::BEGIN ThermSwitchG15.cs:::');
   const batchHeader = installer.slice(0, payloadStart);
@@ -486,10 +547,10 @@ test('Finding 8.1: Installer stages compilation and signing before stopping app,
   assert.ok(batchHeader.includes('icacls "%STAGE_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"'));
   assert.ok(batchHeader.includes('ReparsePoint'));
 
-  // Compile + sign + signature verification strictly precede process termination and InstallDir replacement
-  const compileIdx = batchHeader.indexOf('"%CSC%"');
-  const signIdx = batchHeader.indexOf('Set-AuthenticodeSignature');
-  const sigVerifyIdx = batchHeader.indexOf('$verify=Get-AuthenticodeSignature');
+  // Both compiler branches must check exit status and a nonempty output before stopping the app.
+  const compileIdx = batchHeader.lastIndexOf('"%CSC%" /nologo');
+  const afterCompile = batchHeader.indexOf('\n:inst_after_compile');
+  const sizeCheck = batchHeader.indexOf('(Get-Item -LiteralPath $env:STAGE_EXE).Length -le 0');
   const stopProcIdx = batchHeader.indexOf('Stop-Process -Force');
   const backupIdx = batchHeader.indexOf(':inst_skip_backup');
   const installAtomicIdx = batchHeader.indexOf('Install-Atomic');
@@ -497,21 +558,17 @@ test('Finding 8.1: Installer stages compilation and signing before stopping app,
   const rollbackUpgradeIdx = batchHeader.indexOf(':inst_rollback_upgrade');
   const rollbackFailedIdx = batchHeader.indexOf(':inst_rollback_failed');
 
-  assert.ok(compileIdx > 0 && signIdx > compileIdx, 'Signing must occur after staged compilation');
-  assert.ok(sigVerifyIdx > signIdx, 'Authenticode verification must occur after signing');
-  assert.ok(stopProcIdx > sigVerifyIdx, 'Existing app must not be terminated before compile & sign verification succeed');
+  assert.ok(compileIdx > 0 && afterCompile > compileIdx && sizeCheck > afterCompile && stopProcIdx > sizeCheck);
+  const checks = batchHeader.slice(afterCompile, stopProcIdx);
+  assert.equal(checks.match(/if %errorlevel% neq 0 goto :inst_build_failed/g)?.length, 2);
+  assert.ok(checks.includes('Test-Path -LiteralPath $env:STAGE_EXE'));
   assert.ok(backupIdx > stopProcIdx, 'Upgrade backup must happen after stopping existing process');
   assert.ok(installAtomicIdx > backupIdx, 'Atomic replacement must happen after backup');
   assert.ok(rollbackIdx > installAtomicIdx);
   assert.ok(rollbackUpgradeIdx > rollbackIdx);
   assert.ok(rollbackFailedIdx > rollbackUpgradeIdx);
 
-  // Certificate suitability checks, bounded retries, and non-zero failure exits
-  assert.ok(batchHeader.includes('HasPrivateKey'));
-  assert.ok(batchHeader.includes('1.3.6.1.5.5.7.3.3'));
-  assert.ok(batchHeader.includes('for($attempt=1; $attempt -le 3; $attempt++)'));
-  assert.ok(batchHeader.includes('if %errorlevel% neq 0 goto :inst_sign_failed'));
-  assert.ok(batchHeader.includes('exit /b 3'));
+  assert.ok(batchHeader.includes('exit /b 2'));
   assert.ok(batchHeader.includes('exit /b 6'));
   assert.ok(batchHeader.includes('if exist "%CONFIG_DIR%\\apps.json" goto :inst_skip_config_copy'));
 
@@ -525,15 +582,6 @@ test('Finding 8.1: Installer stages compilation and signing before stopping app,
       `Missing batch label :${m[1]} referenced by goto`
     );
   }
-
-  // Disabled signing setting skips signing cleanly
-  const unsignedInstaller = generateWindowsInstallerBatchFile({
-    ...baseConfig,
-    settings: { ...baseConfig.settings, signInstalledBinary: false },
-  });
-  const unsignedHeader = unsignedInstaller.slice(0, unsignedInstaller.indexOf(':::BEGIN ThermSwitchG15.cs:::'));
-  assert.equal(unsignedHeader.includes('Set-AuthenticodeSignature'), false);
-  assert.ok(unsignedHeader.includes('Local Authenticode signing skipped'));
 });
 
 test('Findings 6.1 & 6.2: Generated C# compiles cleanly with csc.exe and passes native behavioural tests (WinVerifyTrust, QueryFullProcessImageName, path matching)', () => {

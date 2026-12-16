@@ -19,9 +19,32 @@ import {
 
 interface ExportViewProps {
   config: AppConfig;
+  onAcknowledge: () => void;
 }
 
-export function ExportView({ config }: ExportViewProps) {
+const unsignedPolicy = 'The installer compiles an unsigned executable locally. It does not create or trust certificates. Windows or your organization may block unsigned apps. Do not disable security protections.';
+
+export function ExportView({ config, onAcknowledge }: ExportViewProps) {
+  if (config.settings.signInstalledBinary) {
+    return (
+      <section className="space-y-3 rounded-lg border border-[#334155] bg-[#121826] p-6">
+        <h2 className="font-semibold text-[#F8FAFC]">Installer signing has changed</h2>
+        <p className="text-sm text-[#CBD5E1]">
+          Your saved settings requested signing. ThermSwitch has discontinued automatic self-signing.
+          Existing certificates will stay on your machine.
+        </p>
+        <p className="text-sm text-[#CBD5E1]">{unsignedPolicy}</p>
+        <button type="button" onClick={onAcknowledge}
+          className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500">
+          I understand. Continue with unsigned installation
+        </button>
+      </section>
+    );
+  }
+  return <PackageExport config={config} />;
+}
+
+function PackageExport({ config }: { config: AppConfig }) {
   const artifacts = useMemo(() => generateAllArtifacts(config), [config]);
   const [selectedId, setSelectedId] = useState<GeneratedArtifact['id']>('install-bat');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -93,6 +116,7 @@ export function ExportView({ config }: ExportViewProps) {
             <p className="mt-1 text-sm text-[#94A3B8]">
               Packages every file together inside one clean folder (<span className="font-mono text-xs text-[#CBD5E1]">{PACKAGE_FOLDER_NAME}\</span>). Extract once and double-click <span className="font-mono text-xs text-[#CBD5E1]">Install-ThermSwitchG15.bat</span> to install the DPI-scaled dark Windows 11 desktop app (fullscreen-ready, Browse <span className="font-mono text-xs text-[#CBD5E1]">.exe</span> + installed app picker, live hotkey picker, direct <span className="font-mono text-xs text-[#CBD5E1]">{config.settings.gModeKeyBinding === 'Dell-GKey' ? 'Dell G-Key' : config.settings.gModeKeyBinding}</span> G-Mode, and slim edge-tuck overlay).
             </p>
+            <p className="mt-2 text-sm text-[#CBD5E1]">{unsignedPolicy}</p>
             <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#64748B] tabular-nums">
               <span>{activeRuleCount} watched apps</span>
               <span aria-hidden="true">·</span>
@@ -100,7 +124,7 @@ export function ExportView({ config }: ExportViewProps) {
               <span aria-hidden="true">·</span>
               <span>G-Mode: {config.settings.gModeKeyBinding === 'Dell-GKey' ? 'Dell ACPI G-Key' : `${config.settings.gModeKeyBinding} + ACPI`}</span>
               <span aria-hidden="true">·</span>
-              <span>{config.settings.signInstalledBinary ? 'Local Signed' : 'Unsigned'} · ACL Locked</span>
+              <span>Unsigned · ACL Locked</span>
               <span aria-hidden="true">·</span>
               <span>
                 Unplug → {PRESET_CATALOG[config.settings.batteryFallbackPreset].label}

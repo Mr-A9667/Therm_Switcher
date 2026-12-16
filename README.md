@@ -150,7 +150,7 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 * **Hardened Native Install:**
   * Compiles locally on your machine from readable C# source (`ThermSwitchG15.cs`) into ACL-locked `C:\Program Files\ThermSwitch` (`SYSTEM` + `Administrators` full, `Users` read/execute).
   * `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` prevents DLL preloading/hijacking.
-  * Local Authenticode self-signing (`CN=ThermSwitch Local Code Signing`).
+  * The locally compiled executable is **unsigned**. The installer does not create certificates or add them to Windows trust stores.
   * Automatic `apps.json.bak` + `.sha256` backup and tamper recovery.
 * **Seamless Elevation:** Manual launches request Administrator access cleanly via UAC (`requireAdministrator`), while Windows login startup runs elevated silently via Task Scheduler (`/RL HIGHEST --tray`).
 
@@ -169,7 +169,11 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 1. Download [**`ThermSwitch-DellG15-5511-Win11.zip`**](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) (or grab a specific release from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases)) and extract it into one folder (`ThermSwitch-DellG15-5511\`).
 2. Double-click **`Install-ThermSwitchG15.bat`** and click **Yes** on the Windows UAC prompt.
 
-**Updating over a previous version:** Just run the new `Install-ThermSwitchG15.bat` directly — no clean reinstall required. The installer stops any running instance, compiles `ThermSwitchG15.cs` natively with `csc.exe`, overwrites the files cleanly in `C:\Program Files\ThermSwitch` (reusing your existing local signing certificate and cleaning up temp build files so no extra disk space is left behind), refreshes your Start Menu shortcut, **Installed Apps** entry, and silent elevated logon task (`--tray`), and preserves your existing `apps.json` rules and settings.
+**Updating an existing installation**
+
+Run the new `Install-ThermSwitchG15.bat` directly. It compiles the unsigned executable before stopping the old app, refreshes the installed files and shortcuts, and keeps your existing `apps.json`. The new installer and uninstaller leave certificates from earlier versions untouched.
+
+If your saved web configuration requested automatic signing, the export screen asks you to acknowledge the unsigned policy before generating an installer. Publisher locks on watched applications still use Authenticode verification.
 
 ---
 
@@ -180,7 +184,7 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 | `Install-ThermSwitchG15.bat` | Self-elevating 1-click native Windows 11 compiler & in-place installer/updater |
 | `ThermSwitchG15.cs` | Complete standalone C# WinForms tray, overlay, hotkey & BIOS WMI app |
 | `apps.json` | Watched apps & settings configuration |
-| `Uninstall-ThermSwitchG15.bat` | Stops app, resets BIOS (`G-Mode OFF`, `Balanced 0xA0/0x97`), removes task/certs/files |
+| `Uninstall-ThermSwitchG15.bat` | Stops app, resets BIOS (`G-Mode OFF`, `Balanced 0xA0/0x97`), removes task and program files |
 | `ThermSwitchG15.ps1` | Optional headless PowerShell watcher companion script |
 | `README.txt` | Offline hotkey & install quick reference |
 
@@ -207,7 +211,7 @@ Uninstall via **Windows Settings → Apps → Installed Apps → ThermSwitch (De
 C:\Program Files\ThermSwitch\Uninstall-ThermSwitchG15.bat
 ```
 
-The uninstaller stops `ThermSwitchG15.exe`, resets Dell BIOS G-Mode OFF and Balanced (`0xA0` / `0x97`), removes the scheduled login task, deletes the local signing certificates (`My`, `Root`, `TrustedPublisher`), removes `C:\Program Files\ThermSwitch`, and prints a `[VERIFIED]` cleanup summary while keeping your `apps.json` rules intact.
+The uninstaller stops `ThermSwitchG15.exe`, requests G-Mode OFF and Balanced (`0xA0` / `0x97`), removes the scheduled login task and `C:\Program Files\ThermSwitch`, and prints a cleanup summary. It keeps `apps.json` and leaves existing certificates untouched.
 
 ---
 
@@ -222,7 +226,7 @@ This is completely normal on the Dell G15 5511. The CPU and GPU share linked cop
 <details>
 <summary><strong>Why does Windows SmartScreen warn when running <code>Install-ThermSwitchG15.bat</code>?</strong></summary>
 
-ThermSwitch is a free, open-source project distributed without a commercial code-signing certificate. Every line of `Install-ThermSwitchG15.bat` and `ThermSwitchG15.cs` is plain-text and inspectable before compiling locally with Windows' built-in `csc.exe`. Always download the ZIP directly from official [GitHub Releases](https://github.com/Mr-A9667/Therm_Switcher/releases).
+Windows SmartScreen may warn about the installer. Windows or organizational policies may also block the unsigned executable, even when compiled locally. Download the ZIP from [GitHub Releases](https://github.com/Mr-A9667/Therm_Switcher/releases) and review the batch file and embedded source before running it. If blocked, stop and consult your administrator. Do not disable security protections to install ThermSwitch.
 </details>
 
 <details>

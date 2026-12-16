@@ -818,10 +818,11 @@ export default function App() {
     setOsdToast(null);
     setOnBattery(false);
     setLastIdleReturnPreset(DEFAULT_SETTINGS.idlePreset);
-    setConfig({
+    // Resetting rules and preferences does not acknowledge a change in signing policy.
+    setConfig(prev => ({
       rules: SEED_APP_RULES,
-      settings: DEFAULT_SETTINGS,
-    });
+      settings: { ...DEFAULT_SETTINGS, signInstalledBinary: prev.settings.signInstalledBinary },
+    }));
   };
 
   const openAddModal = () => {
@@ -1138,7 +1139,12 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'export' && <ExportView config={config} />}
+          {activeTab === 'export' && (
+            <ExportView
+              config={config}
+              onAcknowledge={() => handleUpdateSettings({ signInstalledBinary: undefined })}
+            />
+          )}
         </main>
       </div>
 

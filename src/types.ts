@@ -80,7 +80,8 @@ export interface WatcherSettings {
   enableGModeKey: boolean;
   gModeKeyBinding: GModeKeyBinding;
   lockConfigToProgramData: boolean;
-  signInstalledBinary: boolean;
+  /** Legacy export request only. A true value requires acknowledgement before installer export. */
+  signInstalledBinary?: boolean;
   configIntegrityBackup: boolean;
   verifyInstallPathOnStartup: boolean;
 }
@@ -248,7 +249,6 @@ export const DEFAULT_SETTINGS: WatcherSettings = {
   enableGModeKey: true,
   gModeKeyBinding: 'F9',
   lockConfigToProgramData: false,
-  signInstalledBinary: true,
   configIntegrityBackup: true,
   verifyInstallPathOnStartup: true,
 };

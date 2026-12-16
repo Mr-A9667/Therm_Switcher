@@ -1060,23 +1060,13 @@ export function SettingsView({
 
         <div className="grid grid-cols-1 gap-6 p-6 md:grid-cols-2">
           <div className="space-y-4">
-            <label className="flex cursor-pointer items-start gap-3">
-              <input
-                id="sign-binary-checkbox"
-                type="checkbox"
-                checked={settings.signInstalledBinary}
-                onChange={(e) => onUpdateSettings({ signInstalledBinary: e.target.checked })}
-                className="mt-0.5 h-4 w-4 rounded accent-[#3B82F6]"
-              />
-              <span>
-                <span className="block text-sm font-medium text-[#F8FAFC]">
-                  Sign installed executable with local machine certificate
-                </span>
-                <span className="mt-0.5 block text-xs text-[#94A3B8]">
-                  Applies a machine-local Authenticode signature during install and removes the certificate cleanly on uninstall.
-                </span>
-              </span>
-            </label>
+            <div>
+              <p className="text-sm font-medium text-[#F8FAFC]">Unsigned local installation</p>
+              <p className="mt-0.5 text-xs text-[#94A3B8]">
+                ThermSwitch compiles locally without creating or trusting certificates.
+                Publisher locks still verify the signatures of watched applications.
+              </p>
+            </div>
 
             <label className="flex cursor-pointer items-start gap-3">
               <input
@@ -1141,7 +1131,7 @@ export function SettingsView({
               <li>• Startup install-path &amp; binary self-check verifies launch from ACL-locked <span className="font-mono text-[#CBD5E1]">Program Files\ThermSwitch</span>.</li>
               <li>• Atomic <span className="font-mono text-[#CBD5E1]">apps.json</span> saves with SHA-256 integrity hash, <span className="font-mono text-[#CBD5E1]">apps.json.bak</span> tamper recovery, and 128 KB cap.</li>
               <li>• Optional exact folder &amp; Authenticode publisher lock prevents spoofed executables from triggering rules.</li>
-              <li>• Single-instance mutex, System32-only DLL loading, zero kernel drivers, and verified silent uninstall cleanup (removes cert, tasks &amp; restores Balanced).</li>
+              <li>• Single-instance mutex, System32-only DLL loading, zero kernel drivers, and verified silent uninstall cleanup (removes the login task and requests Balanced).</li>
             </ul>
           </div>
         </div>

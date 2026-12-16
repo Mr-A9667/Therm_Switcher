@@ -1279,6 +1279,9 @@ export function loadStoredConfig(): AppConfig {
     const settings: WatcherSettings = {
       ...DEFAULT_SETTINGS,
       ...s,
+      // Keep a pending request through autosave. Unknown non-null values also need confirmation.
+      signInstalledBinary: s.signInstalledBinary != null && parseOptionalStrictBool(s.signInstalledBinary, true).parsed
+        ? true : undefined,
       idlePreset: sanitizePreset(s.idlePreset, DEFAULT_SETTINGS.idlePreset),
       defaultAppPreset: sanitizePreset(s.defaultAppPreset, DEFAULT_SETTINGS.defaultAppPreset),
       batteryFallbackPreset: batteryFallback,
