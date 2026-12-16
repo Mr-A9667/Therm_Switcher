@@ -175,10 +175,15 @@ export function GameRulesView({
                       type="button"
                       role="switch"
                       aria-checked={rule.enabled}
+                      disabled={Boolean(rule.invalidRestrictionReason)}
                       aria-label={`${rule.enabled ? 'Disable' : 'Enable'} rule for ${rule.name}`}
                       onClick={() => onToggleRule(rule.id)}
-                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
-                        rule.enabled ? 'bg-[#2563EB]' : 'bg-[#334155]'
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                        rule.invalidRestrictionReason
+                          ? 'cursor-not-allowed bg-[#334155]'
+                          : rule.enabled
+                            ? 'cursor-pointer bg-[#2563EB]'
+                            : 'cursor-pointer bg-[#334155]'
                       }`}
                     >
                       <span
@@ -201,6 +206,11 @@ export function GameRulesView({
                   </td>
                   <td className="px-3 py-3 font-mono text-xs text-[#94A3B8]">
                     <div>{rule.executable}</div>
+                    {rule.invalidRestrictionReason && (
+                      <div className="mt-0.5 text-[11px] font-medium text-[#F87171]">
+                        Disabled: {rule.invalidRestrictionReason}
+                      </div>
+                    )}
                     {rule.matchPath && (
                       <div
                         className="mt-0.5 max-w-[260px] truncate text-[11px] text-[#64748B]"

@@ -38,6 +38,10 @@ export interface AppRule {
   targetPreset: ThermalPreset;
   exitPreset: ExitReturnChoice;
   enabled: boolean;
+  invalidRestrictionReason?: string;
+  intendedEnabled?: boolean;
+  rawMatchPathValue?: unknown;
+  rawRequireExactPathValue?: unknown;
 }
 
 export type TempAutoBoostPreset = 'performance' | 'g_mode';

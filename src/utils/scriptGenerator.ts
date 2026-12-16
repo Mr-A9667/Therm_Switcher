@@ -101,16 +101,34 @@ export function generateAppsJsonConfig(config: AppConfig): string {
       configIntegrityBackup: config.settings.configIntegrityBackup,
       verifyInstallPathOnStartup: config.settings.verifyInstallPathOnStartup,
     },
-    apps: config.rules.map((rule) => ({
-      name: rule.name,
-      executable: rule.executable,
-      ...(rule.matchPath ? { matchPath: rule.matchPath } : {}),
-      ...(rule.requireExactPath ? { requireExactPath: true } : {}),
-      ...(rule.expectedPublisher ? { expectedPublisher: rule.expectedPublisher } : {}),
-      targetPreset: rule.targetPreset,
-      exitPreset: rule.exitPreset,
-      enabled: rule.enabled,
-    })),
+    apps: config.rules.map((rule) => {
+      const hasInvalid = Boolean(rule.invalidRestrictionReason);
+      const row: Record<string, unknown> = {
+        name: rule.name,
+        executable: rule.executable,
+      };
+      if (hasInvalid) {
+        row.intendedEnabled = rule.intendedEnabled === true;
+        if (rule.rawMatchPathValue !== undefined) {
+          row.matchPath = rule.rawMatchPathValue;
+        } else if (rule.matchPath !== undefined) {
+          row.matchPath = rule.matchPath;
+        }
+        if (rule.rawRequireExactPathValue !== undefined) {
+          row.requireExactPath = rule.rawRequireExactPathValue;
+        } else if (rule.requireExactPath) {
+          row.requireExactPath = true;
+        }
+      } else {
+        if (rule.matchPath) row.matchPath = rule.matchPath;
+        if (rule.requireExactPath) row.requireExactPath = true;
+      }
+      if (rule.expectedPublisher) row.expectedPublisher = rule.expectedPublisher;
+      row.targetPreset = rule.targetPreset;
+      row.exitPreset = rule.exitPreset;
+      row.enabled = hasInvalid ? false : rule.enabled;
+      return row;
+    }),
   };
 
   return JSON.stringify(payload, null, 2) + '\n';
@@ -175,7 +193,7 @@ export function generatePackageZipBytes(config: AppConfig): Uint8Array {
 
 export function generateCSharpTrayApp(config: AppConfig): string {
   const { settings, rules } = config;
-  const activeRules = rules.filter((r) => r.enabled);
+  const activeRules = rules.filter((r) => r.enabled && !r.invalidRestrictionReason);
 
   const quietHex = getWmiHexForPreset('quiet', settings.wmiTable);
   const balancedHex = getWmiHexForPreset('balanced', settings.wmiTable);
@@ -741,9 +759,10 @@ namespace ThermSwitchG15
                     {
                         try
                         {
-                            if (procs[i].MainModule != null && !string.IsNullOrEmpty(procs[i].MainModule.FileName) && File.Exists(procs[i].MainModule.FileName))
+                            string resolved = SecuritySelfCheck.TryGetProcessImagePath(procs[i]);
+                            if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
                             {
-                                return procs[i].MainModule.FileName;
+                                return resolved;
                             }
                         }
                         catch { }
@@ -2069,6 +2088,7 @@ namespace ThermSwitchG15
 
     sealed class AppRuleConfig
     {
+        public readonly string InternalId = Guid.NewGuid().ToString("N");
         public readonly string DisplayName;
         public readonly string Executable;
         public readonly string MatchPath;
@@ -2076,22 +2096,318 @@ namespace ThermSwitchG15
         public readonly string ExpectedPublisher;
         public readonly string LaunchPreset;
         public readonly string ExitPreset;
+        public readonly bool Enabled;
+        public readonly bool HasInvalidRestriction;
+        public readonly bool IntendedEnabled;
+        public readonly string ValidationError;
+        public readonly string RawMatchPath;
+        public readonly bool HasRawMatchPath;
+        public readonly bool HasRawRequireExactPath;
+        public readonly object RawRequireExactPathValue;
 
         public AppRuleConfig(string displayName, string executable, string matchPath, bool requireExactPath, string expectedPublisher, string launchPreset, string exitPreset)
+            : this(displayName, executable, matchPath, !string.IsNullOrEmpty(matchPath), false, requireExactPath, requireExactPath, requireExactPath, false, true, expectedPublisher, launchPreset, exitPreset, false)
+        {
+        }
+
+        private AppRuleConfig(
+            string displayName,
+            string executable,
+            string rawMatchPath,
+            bool hasRawMatchPath,
+            bool hasMatchPathTypeError,
+            bool requireExactPath,
+            object rawRequireExactPathValue,
+            bool hasRawRequireExactPath,
+            bool hasRequireExactTypeError,
+            bool enabled,
+            string expectedPublisher,
+            string launchPreset,
+            string exitPreset,
+            bool intendedEnabled)
         {
             DisplayName = displayName;
             Executable = executable;
-            MatchPath = matchPath ?? "";
-            RequireExactPath = requireExactPath && !string.IsNullOrEmpty(MatchPath);
             ExpectedPublisher = expectedPublisher ?? "";
             LaunchPreset = launchPreset;
             ExitPreset = exitPreset;
+            IntendedEnabled = intendedEnabled;
+            RawMatchPath = rawMatchPath ?? "";
+            HasRawMatchPath = hasRawMatchPath;
+            HasRawRequireExactPath = hasRawRequireExactPath;
+            RawRequireExactPathValue = rawRequireExactPathValue;
+
+            if (hasMatchPathTypeError)
+            {
+                MatchPath = "";
+                RequireExactPath = requireExactPath;
+                Enabled = false;
+                HasInvalidRestriction = true;
+                ValidationError = "Malformed matchPath restriction";
+                return;
+            }
+
+            if (hasRequireExactTypeError)
+            {
+                MatchPath = "";
+                RequireExactPath = false;
+                Enabled = false;
+                HasInvalidRestriction = true;
+                ValidationError = "Malformed requireExactPath boolean value";
+                return;
+            }
+
+            if (hasRawMatchPath && RawMatchPath.Length > 0 && RawMatchPath.Trim().Length == 0)
+            {
+                MatchPath = "";
+                RequireExactPath = requireExactPath;
+                Enabled = false;
+                HasInvalidRestriction = true;
+                ValidationError = "Whitespace-only matchPath restriction";
+                return;
+            }
+
+            string trimmedMatch = RawMatchPath.Trim();
+            if (trimmedMatch.Length > 0)
+            {
+                string norm = SecuritySelfCheck.NormalizeWindowsPath(trimmedMatch, true);
+                if (string.IsNullOrEmpty(norm) || norm.Length > 220)
+                {
+                    MatchPath = "";
+                    RequireExactPath = requireExactPath;
+                    Enabled = false;
+                    HasInvalidRestriction = true;
+                    ValidationError = "Invalid or overlength matchPath restriction";
+                }
+                else if (norm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                         !string.Equals(Path.GetFileName(norm), executable ?? "", StringComparison.OrdinalIgnoreCase))
+                {
+                    MatchPath = "";
+                    RequireExactPath = requireExactPath;
+                    Enabled = false;
+                    HasInvalidRestriction = true;
+                    ValidationError = "Full path filename does not match executable";
+                }
+                else
+                {
+                    MatchPath = norm.ToLowerInvariant();
+                    RequireExactPath = requireExactPath;
+                    Enabled = enabled;
+                    HasInvalidRestriction = false;
+                    ValidationError = "";
+                }
+            }
+            else if (requireExactPath)
+            {
+                MatchPath = "";
+                RequireExactPath = true;
+                Enabled = false;
+                HasInvalidRestriction = true;
+                ValidationError = "requireExactPath enabled without matchPath";
+            }
+            else
+            {
+                MatchPath = "";
+                RequireExactPath = false;
+                Enabled = enabled;
+                HasInvalidRestriction = false;
+                ValidationError = "";
+            }
         }
+
+        public static AppRuleConfig CreateFromConfig(
+            string displayName,
+            string executable,
+            string rawMatchPath,
+            bool hasRawMatchPath,
+            bool hasMatchPathTypeError,
+            bool requireExactPath,
+            object rawRequireExactPathValue,
+            bool hasRawRequireExactPath,
+            bool hasRequireExactTypeError,
+            bool enabled,
+            string expectedPublisher,
+            string launchPreset,
+            string exitPreset,
+            bool intendedEnabled)
+        {
+            return new AppRuleConfig(
+                displayName,
+                executable,
+                rawMatchPath,
+                hasRawMatchPath,
+                hasMatchPathTypeError,
+                requireExactPath,
+                rawRequireExactPathValue,
+                hasRawRequireExactPath,
+                hasRequireExactTypeError,
+                enabled,
+                expectedPublisher,
+                launchPreset,
+                exitPreset,
+                intendedEnabled);
+        }
+    }
+
+    enum AuthenticodeTrustStatus
+    {
+        Valid = 0,
+        Unsigned = 1,
+        InvalidSignature = 2,
+        Untrusted = 3,
+        Expired = 4,
+        Error = 5
+    }
+
+    struct AuthenticodeVerificationResult
+    {
+        public AuthenticodeTrustStatus Status;
+        public string PublisherName;
+        public int WinTrustCode;
     }
 
     static class SecuritySelfCheck
     {
-        private static readonly Dictionary<string, string> PublisherCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000u;
+        private const int ERROR_INSUFFICIENT_BUFFER = 122;
+
+        private const uint WTD_UI_NONE = 2u;
+        private const uint WTD_REVOKE_NONE = 0u;
+        private const uint WTD_CHOICE_FILE = 1u;
+        private const uint WTD_STATEACTION_VERIFY = 1u;
+        private const uint WTD_STATEACTION_CLOSE = 2u;
+        // Offline verification policy: disable CRL/OCSP network lookups so process-monitoring loops never stall on network timeouts.
+        private const uint WTD_REVOCATION_CHECK_NONE = 0x00000010u;
+        private const uint WTD_CACHE_ONLY_URL_RETRIEVAL = 0x00001000u;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+        private static readonly Guid WINTRUST_ACTION_GENERIC_VERIFY_V2 = new Guid("{00AAC56B-CD44-11d0-8CC2-00C04FC295EE}");
+        private static readonly long AuthenticodeCacheTtlTicks = TimeSpan.FromSeconds(60).Ticks;
+        private static readonly char[] InvalidPathChars = Path.GetInvalidPathChars();
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME_RAW
+        {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint FileAttributes;
+            public FILETIME_RAW CreationTime;
+            public FILETIME_RAW LastAccessTime;
+            public FILETIME_RAW LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
+        private sealed class AuthenticodeCacheEntry
+        {
+            public AuthenticodeVerificationResult Result;
+            public long CachedAtUtcTicks;
+        }
+
+        private static readonly Dictionary<string, AuthenticodeCacheEntry> AuthenticodeCache =
+            new Dictionary<string, AuthenticodeCacheEntry>(StringComparer.OrdinalIgnoreCase);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WINTRUST_FILE_INFO
+        {
+            public uint cbStruct;
+            public IntPtr pcwszFilePath;
+            public IntPtr hFile;
+            public IntPtr pgKnownSubject;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WINTRUST_DATA
+        {
+            public uint cbStruct;
+            public IntPtr pPolicyCallbackData;
+            public IntPtr pSIPClientData;
+            public uint dwUIChoice;
+            public uint fdwRevocationChecks;
+            public uint dwUnionChoice;
+            public IntPtr pFile;
+            public uint dwStateAction;
+            public IntPtr hWVTStateData;
+            public IntPtr pwszURLReference;
+            public uint dwProvFlags;
+            public uint dwUIContext;
+            public IntPtr pSignatureSettings;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct CRYPT_PROVIDER_CERT
+        {
+            public uint cbStruct;
+            public IntPtr pCert;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fCommercial;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fTrustedRoot;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fSelfSigned;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fTestCert;
+            public uint dwRevokedReason;
+            public uint dwConfidence;
+            public uint dwError;
+            public IntPtr pTrustListContext;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fTrustedTestRoot;
+            public IntPtr pCtlContext;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(
+            uint dwDesiredAccess,
+            [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+            int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryFullProcessImageName(
+            IntPtr hProcess,
+            uint dwFlags,
+            StringBuilder lpExeName,
+            ref uint lpdwSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetFileInformationByHandle(
+            Microsoft.Win32.SafeHandles.SafeFileHandle hFile,
+            out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+        [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = false, CharSet = CharSet.Unicode)]
+        private static extern int WinVerifyTrust(
+            IntPtr hwnd,
+            [MarshalAs(UnmanagedType.LPStruct)] Guid pgActionID,
+            IntPtr pWVTData);
+
+        [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = false)]
+        private static extern IntPtr WTHelperProvDataFromStateData(IntPtr hStateData);
+
+        [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = false)]
+        private static extern IntPtr WTHelperGetProvSignerFromChain(
+            IntPtr pProvData,
+            uint idxSigner,
+            [MarshalAs(UnmanagedType.Bool)] bool fCounterSigner,
+            uint idxCounterSigner);
+
+        [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = false)]
+        private static extern IntPtr WTHelperGetProvCertFromChain(
+            IntPtr pSgnr,
+            uint idxCert);
 
         public static bool IsAdministrator()
         {
@@ -2141,66 +2457,561 @@ namespace ThermSwitchG15
             }
         }
 
-        public static string ReadPublisherName(string fullExePath)
+        public static string TryGetProcessImagePath(Process proc)
         {
-            if (string.IsNullOrEmpty(fullExePath)) return "";
+            if (proc == null) return "";
+            int pid = 0;
             try
             {
-                if (!File.Exists(fullExePath)) return "";
-                DateTime mtime = File.GetLastWriteTimeUtc(fullExePath);
-                string cacheKey = fullExePath.ToLowerInvariant() + "|" + mtime.Ticks;
-                string cached;
-                lock (PublisherCache)
-                {
-                    if (PublisherCache.TryGetValue(cacheKey, out cached)) return cached;
-                }
-
-                string pub = "";
-                try
-                {
-                    X509Certificate cert = X509Certificate.CreateFromSignedFile(fullExePath);
-                    try
-                    {
-                        pub = ExtractCommonName(cert.Subject);
-                    }
-                    finally
-                    {
-                        cert.Reset();
-                    }
-                }
-                catch { pub = ""; }
-
-                lock (PublisherCache)
-                {
-                    if (PublisherCache.Count > 512) PublisherCache.Clear();
-                    PublisherCache[cacheKey] = pub;
-                }
-                return pub;
+                pid = proc.Id;
+                if (pid <= 0) return "";
             }
             catch { return ""; }
+
+            IntPtr hProc = IntPtr.Zero;
+            try
+            {
+                hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (hProc != IntPtr.Zero)
+                {
+                    uint cap = 1024u;
+                    var sb = new StringBuilder((int)cap);
+                    if (QueryFullProcessImageName(hProc, 0u, sb, ref cap))
+                    {
+                        return sb.ToString();
+                    }
+                    if (Marshal.GetLastWin32Error() == ERROR_INSUFFICIENT_BUFFER)
+                    {
+                        cap = 32768u;
+                        sb = new StringBuilder((int)cap);
+                        if (QueryFullProcessImageName(hProc, 0u, sb, ref cap))
+                        {
+                            return sb.ToString();
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hProc != IntPtr.Zero)
+                {
+                    try { CloseHandle(hProc); } catch { }
+                }
+            }
+
+            try
+            {
+                if (proc.MainModule != null && !string.IsNullOrEmpty(proc.MainModule.FileName))
+                {
+                    return proc.MainModule.FileName;
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        // Lexical Windows path normalizer (handles mixed slashes, \\?\ extended prefixes, UNC paths, trailing separators, and '.'/'..' segments).
+        // Limitation: Does not resolve filesystem junctions, symbolic links, hardlinks, SUBST drives, or 8.3 short aliases.
+        public static string NormalizeWindowsPath(string rawPath, bool rejectTraversal)
+        {
+            if (string.IsNullOrEmpty(rawPath)) return "";
+            string s = rawPath.Trim().Trim('"', '\\'').Trim();
+            if (s.Length == 0) return "";
+            s = s.Replace('/', '\\\\');
+
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*')
+                {
+                    // Allow \\?\ and \\.\ extended-length prefixes before validating '?'
+                    if (!(ch == '?' && i == 2 && s.Length >= 4 && s[0] == '\\\\' && s[1] == '\\\\' && s[3] == '\\\\'))
+                    {
+                        return "";
+                    }
+                }
+            }
+
+            if (s.StartsWith("\\\\\\\\?\\\\UNC\\\\", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith("\\\\\\\\.\\\\UNC\\\\", StringComparison.OrdinalIgnoreCase))
+            {
+                s = "\\\\\\\\" + s.Substring(8);
+            }
+            else if ((s.StartsWith("\\\\\\\\?\\\\", StringComparison.OrdinalIgnoreCase) ||
+                      s.StartsWith("\\\\\\\\.\\\\", StringComparison.OrdinalIgnoreCase)) &&
+                     s.Length >= 6 && char.IsLetter(s[4]) && s[5] == ':')
+            {
+                s = s.Substring(4);
+            }
+
+            for (int i = 0; i < InvalidPathChars.Length; i++)
+            {
+                if (s.IndexOf(InvalidPathChars[i]) >= 0) return "";
+            }
+            if (s.IndexOf('?') >= 0 || s.IndexOf('*') >= 0) return "";
+
+            bool isDrive = s.Length >= 3 && char.IsLetter(s[0]) && s[1] == ':' && s[2] == '\\\\';
+            bool isUnc = s.StartsWith("\\\\\\\\");
+            if (!isDrive && !isUnc) return "";
+
+            int colonCheckStart = isDrive ? 2 : 0;
+            if (s.IndexOf(':', colonCheckStart) >= 0) return "";
+
+            if (rejectTraversal)
+            {
+                string[] rawSegs = s.Split('\\\\');
+                for (int i = 0; i < rawSegs.Length; i++)
+                {
+                    if (rawSegs[i] == "..") return "";
+                }
+            }
+
+            try
+            {
+                string full = Path.GetFullPath(s);
+                if (full.Length == 3 && char.IsLetter(full[0]) && full[1] == ':' && full[2] == '\\\\')
+                {
+                    return full;
+                }
+                return full.TrimEnd('\\\\');
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public static bool MatchesExecutablePath(string candidateExePath, string ruleExecutable, string ruleMatchPath, bool requireExactPath)
+        {
+            if (string.IsNullOrEmpty(ruleExecutable)) return false;
+            string normCandidate = NormalizeWindowsPath(candidateExePath, false);
+            if (string.IsNullOrEmpty(normCandidate)) return false;
+
+            string candidateFile = Path.GetFileName(normCandidate);
+            if (!string.Equals(candidateFile, ruleExecutable, StringComparison.OrdinalIgnoreCase)) return false;
+
+            if (string.IsNullOrEmpty(ruleMatchPath))
+            {
+                return !requireExactPath;
+            }
+
+            string normRule = NormalizeWindowsPath(ruleMatchPath, true);
+            if (string.IsNullOrEmpty(normRule) || normRule.Length > 220) return false;
+
+            if (normRule.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.Equals(Path.GetFileName(normRule), ruleExecutable, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                return string.Equals(normCandidate, normRule, StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (requireExactPath)
+            {
+                string expectedFull = Path.Combine(normRule, ruleExecutable);
+                return string.Equals(normCandidate, expectedFull, StringComparison.OrdinalIgnoreCase);
+            }
+
+            string candidateDir = NormalizeWindowsPath(Path.GetDirectoryName(normCandidate), false);
+            if (string.IsNullOrEmpty(candidateDir)) return false;
+            if (string.Equals(candidateDir, normRule, StringComparison.OrdinalIgnoreCase)) return true;
+
+            string prefix = normRule.EndsWith("\\\\") ? normRule : (normRule + "\\\\");
+            return candidateDir.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string NormalizePublisherIdentity(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string trimmed = raw.Trim();
+            if (trimmed.Length == 0) return "";
+            var sb = new StringBuilder(trimmed.Length);
+            bool prevSpace = false;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char ch = trimmed[i];
+                if (char.IsWhiteSpace(ch))
+                {
+                    if (!prevSpace)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                }
+                else
+                {
+                    sb.Append(ch);
+                    prevSpace = false;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string ComputeFastFileIdentityKey(string normPath)
+        {
+            try
+            {
+                using (var fs = new FileStream(normPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var sha = SHA256.Create())
+                {
+                    long len = fs.Length;
+                    BY_HANDLE_FILE_INFORMATION fi;
+                    bool hasHandleInfo = GetFileInformationByHandle(fs.SafeFileHandle, out fi);
+
+                    byte[] lenBytes = BitConverter.GetBytes(len);
+                    sha.TransformBlock(lenBytes, 0, lenBytes.Length, null, 0);
+
+                    if (len <= 1048576L)
+                    {
+                        byte[] buf = new byte[16384];
+                        int read;
+                        while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            sha.TransformBlock(buf, 0, read, null, 0);
+                        }
+                    }
+                    else
+                    {
+                        // Bounded O(1) fingerprint for large executables: head 64 KB + PE Certificate Table (<= 256 KB) + 8x 16 KB strides + tail 64 KB.
+                        byte[] head = new byte[65536];
+                        int headRead = ReadExactUpTo(fs, head, head.Length);
+                        if (headRead > 0) sha.TransformBlock(head, 0, headRead, null, 0);
+
+                        TryHashPeSecurityDirectory(fs, sha, head, headRead, len);
+
+                        byte[] strideBuf = new byte[16384];
+                        long span = len - strideBuf.Length;
+                        for (int i = 1; i <= 8; i++)
+                        {
+                            long pos = (span * i) / 9L;
+                            fs.Seek(pos, SeekOrigin.Begin);
+                            int r = ReadExactUpTo(fs, strideBuf, strideBuf.Length);
+                            if (r > 0) sha.TransformBlock(strideBuf, 0, r, null, 0);
+                        }
+
+                        long tailPos = Math.Max(0L, len - 65536L);
+                        fs.Seek(tailPos, SeekOrigin.Begin);
+                        int tailRead = ReadExactUpTo(fs, head, head.Length);
+                        if (tailRead > 0) sha.TransformBlock(head, 0, tailRead, null, 0);
+                    }
+
+                    sha.TransformFinalBlock(new byte[0], 0, 0);
+                    string digestB64 = Convert.ToBase64String(sha.Hash);
+                    if (hasHandleInfo)
+                    {
+                        return string.Format(
+                            CultureInfo.InvariantCulture,
+                            "{0}|{1:x8}|{2:x8}:{3:x8}|{4}|{5:x8}:{6:x8}|{7:x8}:{8:x8}|{9}",
+                            normPath.ToLowerInvariant(),
+                            fi.VolumeSerialNumber,
+                            fi.FileIndexHigh,
+                            fi.FileIndexLow,
+                            len,
+                            fi.LastWriteTime.dwHighDateTime,
+                            fi.LastWriteTime.dwLowDateTime,
+                            fi.CreationTime.dwHighDateTime,
+                            fi.CreationTime.dwLowDateTime,
+                            digestB64);
+                    }
+                    var info = new FileInfo(normPath);
+                    return string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0}|noinfo|{1}|{2}|{3}|{4}",
+                        normPath.ToLowerInvariant(),
+                        len,
+                        info.LastWriteTimeUtc.Ticks,
+                        info.CreationTimeUtc.Ticks,
+                        digestB64);
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static int ReadExactUpTo(FileStream fs, byte[] buffer, int maxBytes)
+        {
+            int total = 0;
+            while (total < maxBytes)
+            {
+                int r = fs.Read(buffer, total, maxBytes - total);
+                if (r <= 0) break;
+                total += r;
+            }
+            return total;
+        }
+
+        private static void TryHashPeSecurityDirectory(FileStream fs, SHA256 sha, byte[] head, int headRead, long fileLen)
+        {
+            try
+            {
+                if (headRead < 64 || head[0] != 0x4D || head[1] != 0x5A) return;
+                int lfanew = BitConverter.ToInt32(head, 60);
+                if (lfanew < 64 || lfanew > headRead - 26) return;
+                if (head[lfanew] != 0x50 || head[lfanew + 1] != 0x45 || head[lfanew + 2] != 0 || head[lfanew + 3] != 0) return;
+
+                int optOffset = lfanew + 24;
+                ushort magic = BitConverter.ToUInt16(head, optOffset);
+                int numRvaOffset;
+                int secDirOffset;
+                if (magic == 0x010B)
+                {
+                    numRvaOffset = optOffset + 92;
+                    secDirOffset = optOffset + 128;
+                }
+                else if (magic == 0x020B)
+                {
+                    numRvaOffset = optOffset + 108;
+                    secDirOffset = optOffset + 144;
+                }
+                else
+                {
+                    return;
+                }
+
+                if (numRvaOffset + 4 > headRead || secDirOffset + 8 > headRead) return;
+                if (BitConverter.ToUInt32(head, numRvaOffset) <= 4u) return;
+
+                uint certOffset = BitConverter.ToUInt32(head, secDirOffset);
+                uint certSize = BitConverter.ToUInt32(head, secDirOffset + 4);
+                if (certSize == 0u || certOffset == 0u || (long)certOffset >= fileLen) return;
+
+                byte[] dirMeta = new byte[8];
+                Buffer.BlockCopy(head, secDirOffset, dirMeta, 0, 8);
+                sha.TransformBlock(dirMeta, 0, 8, null, 0);
+
+                long remaining = Math.Min((long)certSize, Math.Min(262144L, fileLen - (long)certOffset));
+                if (remaining <= 0) return;
+
+                fs.Seek((long)certOffset, SeekOrigin.Begin);
+                byte[] buf = new byte[16384];
+                while (remaining > 0)
+                {
+                    int toRead = (int)Math.Min((long)buf.Length, remaining);
+                    int r = fs.Read(buf, 0, toRead);
+                    if (r <= 0) break;
+                    sha.TransformBlock(buf, 0, r, null, 0);
+                    remaining -= r;
+                }
+            }
+            catch { }
+        }
+
+        public static AuthenticodeVerificationResult VerifyAuthenticode(string fullExePath)
+        {
+            var failure = new AuthenticodeVerificationResult
+            {
+                Status = AuthenticodeTrustStatus.Error,
+                PublisherName = "",
+                WinTrustCode = -1
+            };
+
+            string normPath = NormalizeWindowsPath(fullExePath, false);
+            if (string.IsNullOrEmpty(normPath)) return failure;
+
+            try
+            {
+                if (!File.Exists(normPath)) return failure;
+                string cacheKey = ComputeFastFileIdentityKey(normPath);
+                if (string.IsNullOrEmpty(cacheKey)) return failure;
+                long nowTicks = DateTime.UtcNow.Ticks;
+
+                lock (AuthenticodeCache)
+                {
+                    AuthenticodeCacheEntry cached;
+                    if (AuthenticodeCache.TryGetValue(cacheKey, out cached) &&
+                        (nowTicks - cached.CachedAtUtcTicks) <= AuthenticodeCacheTtlTicks)
+                    {
+                        return cached.Result;
+                    }
+                }
+
+                AuthenticodeVerificationResult result = VerifyAuthenticodeUncached(normPath);
+
+                lock (AuthenticodeCache)
+                {
+                    if (AuthenticodeCache.Count > 512) AuthenticodeCache.Clear();
+                    AuthenticodeCache[cacheKey] = new AuthenticodeCacheEntry
+                    {
+                        Result = result,
+                        CachedAtUtcTicks = nowTicks
+                    };
+                }
+                return result;
+            }
+            catch
+            {
+                return failure;
+            }
+        }
+
+        private static AuthenticodeVerificationResult VerifyAuthenticodeUncached(string fullExePath)
+        {
+            var result = new AuthenticodeVerificationResult
+            {
+                Status = AuthenticodeTrustStatus.Error,
+                PublisherName = "",
+                WinTrustCode = -1
+            };
+
+            IntPtr filePathPtr = IntPtr.Zero;
+            IntPtr fileInfoPtr = IntPtr.Zero;
+            IntPtr trustDataPtr = IntPtr.Zero;
+            bool stateOpened = false;
+            var trustData = new WINTRUST_DATA();
+
+            try
+            {
+                filePathPtr = Marshal.StringToCoTaskMemUni(fullExePath);
+                var fileInfo = new WINTRUST_FILE_INFO
+                {
+                    cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)),
+                    pcwszFilePath = filePathPtr,
+                    hFile = IntPtr.Zero,
+                    pgKnownSubject = IntPtr.Zero
+                };
+                fileInfoPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)));
+                Marshal.StructureToPtr(fileInfo, fileInfoPtr, false);
+
+                // Leave WTD_LIFETIME_SIGNING_FLAG unset so valid timestamped signatures remain trusted after leaf cert expiration.
+                trustData = new WINTRUST_DATA
+                {
+                    cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_DATA)),
+                    pPolicyCallbackData = IntPtr.Zero,
+                    pSIPClientData = IntPtr.Zero,
+                    dwUIChoice = WTD_UI_NONE,
+                    fdwRevocationChecks = WTD_REVOKE_NONE,
+                    dwUnionChoice = WTD_CHOICE_FILE,
+                    pFile = fileInfoPtr,
+                    dwStateAction = WTD_STATEACTION_VERIFY,
+                    hWVTStateData = IntPtr.Zero,
+                    pwszURLReference = IntPtr.Zero,
+                    dwProvFlags = WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL,
+                    dwUIContext = 0u,
+                    pSignatureSettings = IntPtr.Zero
+                };
+                trustDataPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINTRUST_DATA)));
+                Marshal.StructureToPtr(trustData, trustDataPtr, false);
+                stateOpened = true;
+
+                int hr = WinVerifyTrust(INVALID_HANDLE_VALUE, WINTRUST_ACTION_GENERIC_VERIFY_V2, trustDataPtr);
+                trustData = (WINTRUST_DATA)Marshal.PtrToStructure(trustDataPtr, typeof(WINTRUST_DATA));
+                result.WinTrustCode = hr;
+
+                if (hr == 0)
+                {
+                    string signerName = ExtractVerifiedSignerName(trustData.hWVTStateData);
+                    if (!string.IsNullOrEmpty(signerName))
+                    {
+                        result.Status = AuthenticodeTrustStatus.Valid;
+                        result.PublisherName = signerName;
+                    }
+                    else
+                    {
+                        result.Status = AuthenticodeTrustStatus.Error;
+                    }
+                }
+                else
+                {
+                    result.Status = MapWinTrustStatus(hr);
+                }
+            }
+            catch
+            {
+                result.Status = AuthenticodeTrustStatus.Error;
+            }
+            finally
+            {
+                if (stateOpened && trustDataPtr != IntPtr.Zero && trustData.hWVTStateData != IntPtr.Zero)
+                {
+                    try
+                    {
+                        trustData.dwStateAction = WTD_STATEACTION_CLOSE;
+                        Marshal.StructureToPtr(trustData, trustDataPtr, false);
+                        WinVerifyTrust(INVALID_HANDLE_VALUE, WINTRUST_ACTION_GENERIC_VERIFY_V2, trustDataPtr);
+                    }
+                    catch { }
+                }
+                if (trustDataPtr != IntPtr.Zero) Marshal.FreeHGlobal(trustDataPtr);
+                if (fileInfoPtr != IntPtr.Zero) Marshal.FreeHGlobal(fileInfoPtr);
+                if (filePathPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(filePathPtr);
+            }
+
+            return result;
+        }
+
+        private static string ExtractVerifiedSignerName(IntPtr stateData)
+        {
+            if (stateData == IntPtr.Zero) return "";
+            IntPtr provData = WTHelperProvDataFromStateData(stateData);
+            if (provData == IntPtr.Zero) return "";
+            IntPtr signerPtr = WTHelperGetProvSignerFromChain(provData, 0u, false, 0u);
+            if (signerPtr == IntPtr.Zero) return "";
+            IntPtr provCertPtr = WTHelperGetProvCertFromChain(signerPtr, 0u);
+            if (provCertPtr == IntPtr.Zero) return "";
+
+            var provCert = (CRYPT_PROVIDER_CERT)Marshal.PtrToStructure(provCertPtr, typeof(CRYPT_PROVIDER_CERT));
+            if (provCert.pCert == IntPtr.Zero) return "";
+
+            var cert = new X509Certificate2(provCert.pCert);
+            try
+            {
+                string simple = cert.GetNameInfo(X509NameType.SimpleName, false);
+                return NormalizePublisherIdentity(simple);
+            }
+            finally
+            {
+                cert.Reset();
+            }
+        }
+
+        private static AuthenticodeTrustStatus MapWinTrustStatus(int hr)
+        {
+            switch (hr)
+            {
+                case unchecked((int)0x800B0100): // TRUST_E_NOSIGNATURE
+                case unchecked((int)0x800B0001): // TRUST_E_PROVIDER_UNKNOWN
+                case unchecked((int)0x800B0003): // TRUST_E_SUBJECT_FORM_UNKNOWN
+                    return AuthenticodeTrustStatus.Unsigned;
+                case unchecked((int)0x80096010): // TRUST_E_BAD_DIGEST
+                case unchecked((int)0x800B010B): // TRUST_E_FAIL
+                    return AuthenticodeTrustStatus.InvalidSignature;
+                case unchecked((int)0x800B0101): // CERT_E_EXPIRED
+                case unchecked((int)0x800B0102): // CERT_E_VALIDITYPERIODNESTING
+                    return AuthenticodeTrustStatus.Expired;
+                case unchecked((int)0x800B0109): // CERT_E_UNTRUSTEDROOT
+                case unchecked((int)0x800B010A): // CERT_E_CHAINING
+                case unchecked((int)0x800B0004): // TRUST_E_SUBJECT_NOT_TRUSTED
+                case unchecked((int)0x800B0111): // TRUST_E_EXPLICIT_DISTRUST
+                case unchecked((int)0x80092026): // CRYPT_E_SECURITY_SETTINGS
+                case unchecked((int)0x800B010C): // CERT_E_REVOKED
+                case unchecked((int)0x800B010F): // CERT_E_CN_NO_MATCH
+                    return AuthenticodeTrustStatus.Untrusted;
+                default:
+                    return AuthenticodeTrustStatus.Error;
+            }
+        }
+
+        public static string ReadPublisherName(string fullExePath)
+        {
+            AuthenticodeVerificationResult res = VerifyAuthenticode(fullExePath);
+            return res.Status == AuthenticodeTrustStatus.Valid ? res.PublisherName : "";
         }
 
         public static bool MatchesExpectedPublisher(string fullExePath, string expectedPublisher)
         {
-            if (string.IsNullOrEmpty(expectedPublisher)) return true;
-            string actual = ReadPublisherName(fullExePath);
-            if (string.IsNullOrEmpty(actual)) return false;
-            return actual.IndexOf(expectedPublisher, StringComparison.OrdinalIgnoreCase) >= 0;
-        }
+            string normExpected = NormalizePublisherIdentity(expectedPublisher);
+            if (string.IsNullOrEmpty(normExpected)) return true;
+            if (string.IsNullOrEmpty(fullExePath)) return false;
 
-        private static string ExtractCommonName(string subject)
-        {
-            if (string.IsNullOrEmpty(subject)) return "";
-            int idx = subject.IndexOf("CN=", StringComparison.OrdinalIgnoreCase);
-            if (idx < 0) return subject.Trim();
-            string rest = subject.Substring(idx + 3).Trim();
-            if (rest.Length > 0 && rest[0] == '"')
-            {
-                int endQuote = rest.IndexOf('"', 1);
-                if (endQuote > 1) return rest.Substring(1, endQuote - 1).Trim();
-            }
-            int comma = rest.IndexOf(',');
-            return (comma > 0 ? rest.Substring(0, comma) : rest).Trim();
+            AuthenticodeVerificationResult res = VerifyAuthenticode(fullExePath);
+            if (res.Status != AuthenticodeTrustStatus.Valid) return false;
+            string normActual = NormalizePublisherIdentity(res.PublisherName);
+            if (string.IsNullOrEmpty(normActual)) return false;
+            return string.Equals(normActual, normExpected, StringComparison.OrdinalIgnoreCase);
         }
     }
 
@@ -3636,8 +4447,10 @@ namespace ThermSwitchG15
         private readonly TextBox _rulePublisherBox;
         private readonly DarkComboBox _ruleLaunchCombo;
         private readonly DarkComboBox _ruleExitCombo;
+        private readonly Button _addRuleBtn;
         private readonly Label _ruleErrorLabel;
         private readonly BufferedListView _rulesList;
+        private string _repairingRuleId = null;
 
         // Settings controls (Live Overlay + Live G-Mode Picker + Key Detector + BIOS Health Check)
         private readonly TextBox _overlayHotkeyBox;
@@ -4081,7 +4894,7 @@ namespace ThermSwitchG15
                     _ruleFolderBox.Text = picked.MatchPath;
                     _ruleExactPathCheck.Checked = !string.IsNullOrEmpty(picked.MatchPath);
                     _rulePublisherBox.Text = picked.ExpectedPublisher;
-                    _ruleErrorLabel.Text = "";
+                    CancelRuleEdit();
                 }
             };
             pickerRow.Controls.Add(_appsPickerCombo, 1, 0);
@@ -4139,11 +4952,11 @@ namespace ThermSwitchG15
             _ruleExitCombo.SelectedIndex = 0;
             fieldsRow.Controls.Add(_ruleExitCombo, 3, 1);
 
-            var addRuleBtn = CreateFlowButton("Add Rule", 100, 30, true);
-            addRuleBtn.Dock = DockStyle.Top;
-            addRuleBtn.Margin = new Padding(0, 2, 0, 2);
-            addRuleBtn.Click += (s, e) => SubmitNewRule();
-            fieldsRow.Controls.Add(addRuleBtn, 4, 1);
+            _addRuleBtn = CreateFlowButton("Add Rule", 100, 30, true);
+            _addRuleBtn.Dock = DockStyle.Top;
+            _addRuleBtn.Margin = new Padding(0, 2, 0, 2);
+            _addRuleBtn.Click += (s, e) => SubmitNewRule();
+            fieldsRow.Controls.Add(_addRuleBtn, 4, 1);
             addLayout.Controls.Add(fieldsRow, 0, 2);
 
             // Row 3: Folder / Exact Path Lock (Anti-Spoofing)
@@ -4241,6 +5054,7 @@ namespace ThermSwitchG15
             _rulesList.Columns.Add("On Exit", 90);
             _rulesList.Columns.Add("Path / Publisher Lock", 220);
             _rulesList.SetColumnWeights(0.20f, 0.20f, 0.13f, 0.13f, 0.34f);
+            _rulesList.DoubleClick += (s, e) => LoadSelectedRuleIntoForm();
             listLayout.Controls.Add(_rulesList, 0, 1);
             listCard.Controls.Add(listLayout);
             rulesGrid.Controls.Add(listCard, 0, 1);
@@ -4889,9 +5703,10 @@ namespace ThermSwitchG15
                     {
                         string fullPath = dlg.FileName;
                         string exe = Path.GetFileName(fullPath);
-                        string dir = Path.GetDirectoryName(fullPath) ?? "";
+                        string dir = SecuritySelfCheck.NormalizeWindowsPath(Path.GetDirectoryName(fullPath) ?? "", true);
                         string friendly = Path.GetFileNameWithoutExtension(fullPath);
-                        string publisher = SecuritySelfCheck.ReadPublisherName(fullPath);
+                        AuthenticodeVerificationResult auth = SecuritySelfCheck.VerifyAuthenticode(fullPath);
+                        string publisher = auth.Status == AuthenticodeTrustStatus.Valid ? auth.PublisherName : "";
                         try
                         {
                             var info = FileVersionInfo.GetVersionInfo(fullPath);
@@ -4912,7 +5727,9 @@ namespace ThermSwitchG15
                         _ruleFolderBox.Text = dir;
                         _ruleExactPathCheck.Checked = !string.IsNullOrEmpty(dir);
                         _rulePublisherBox.Text = publisher;
-                        _ruleErrorLabel.Text = "";
+                        _ruleErrorLabel.Text = auth.Status == AuthenticodeTrustStatus.Valid
+                            ? ""
+                            : ("Authenticode check (" + auth.Status + "): Publisher Lock left blank.");
                     }
                 }
             }
@@ -5336,21 +6153,31 @@ namespace ThermSwitchG15
             string launch = launchMap[Math.Max(0, _ruleLaunchCombo.SelectedIndex)];
             string exitChoice = exitMap[Math.Max(0, _ruleExitCombo.SelectedIndex)];
 
-            string err = _app.AddRuleFromUi(
-                _ruleNameBox.Text,
-                _ruleExeBox.Text,
-                _ruleFolderBox.Text,
-                _ruleExactPathCheck.Checked,
-                _rulePublisherBox.Text,
-                launch,
-                exitChoice);
+            string err = !string.IsNullOrEmpty(_repairingRuleId)
+                ? _app.RepairRuleFromUi(
+                    _repairingRuleId,
+                    _ruleNameBox.Text,
+                    _ruleExeBox.Text,
+                    _ruleFolderBox.Text,
+                    _ruleExactPathCheck.Checked,
+                    _rulePublisherBox.Text,
+                    launch,
+                    exitChoice)
+                : _app.AddRuleFromUi(
+                    _ruleNameBox.Text,
+                    _ruleExeBox.Text,
+                    _ruleFolderBox.Text,
+                    _ruleExactPathCheck.Checked,
+                    _rulePublisherBox.Text,
+                    launch,
+                    exitChoice);
             if (!string.IsNullOrEmpty(err))
             {
                 _ruleErrorLabel.Text = err;
                 return;
             }
 
-            _ruleErrorLabel.Text = "";
+            CancelRuleEdit();
             _ruleNameBox.Text = "";
             _ruleExeBox.Text = "";
             _ruleFolderBox.Text = "";
@@ -5359,10 +6186,46 @@ namespace ThermSwitchG15
             SyncFromApp();
         }
 
+        private void CancelRuleEdit()
+        {
+            _repairingRuleId = null;
+            if (_addRuleBtn != null) _addRuleBtn.Text = "Add Rule";
+            if (_ruleErrorLabel != null) _ruleErrorLabel.Text = "";
+        }
+
+        private void LoadSelectedRuleIntoForm()
+        {
+            if (_rulesList.SelectedIndices.Count == 0) return;
+            var r = _rulesList.SelectedItems[0].Tag as AppRuleConfig;
+            if (r == null) return;
+            _repairingRuleId = r.InternalId;
+            if (_addRuleBtn != null) _addRuleBtn.Text = "Save Repair";
+            _ruleNameBox.Text = r.DisplayName;
+            _ruleExeBox.Text = r.Executable;
+            _ruleFolderBox.Text = r.HasInvalidRestriction ? r.RawMatchPath : r.MatchPath;
+            _ruleExactPathCheck.Checked = r.RequireExactPath;
+            _rulePublisherBox.Text = r.ExpectedPublisher;
+            _ruleLaunchCombo.SelectedIndex = r.LaunchPreset == "quiet" ? 0 : (r.LaunchPreset == "balanced" ? 1 : (r.LaunchPreset == "g_mode" ? 3 : 2));
+            _ruleExitCombo.SelectedIndex = r.ExitPreset == "balanced" ? 1 : (r.ExitPreset == "quiet" ? 2 : (r.ExitPreset == "keep" ? 3 : 0));
+            _ruleErrorLabel.Text = r.HasInvalidRestriction
+                ? ("Repairing invalid rule (" + r.ValidationError + "): fix fields and click Save Repair, or click Remove Selected.")
+                : ("Editing rule: update fields and click Save Repair.");
+        }
+
         private void DeleteSelectedRule()
         {
             if (_rulesList.SelectedIndices.Count == 0) return;
-            _app.RemoveRuleAtFromUi(_rulesList.SelectedIndices[0]);
+            var selected = _rulesList.SelectedItems[0].Tag as AppRuleConfig;
+            string error = _app.RemoveRuleAtFromUi(_rulesList.SelectedIndices[0]);
+            if (error.Length != 0)
+            {
+                _ruleErrorLabel.Text = error;
+                return;
+            }
+            if (selected != null && selected.InternalId == _repairingRuleId)
+            {
+                CancelRuleEdit();
+            }
             SyncFromApp();
         }
 
@@ -5444,10 +6307,17 @@ namespace ThermSwitchG15
                 OverlayAutoTuckSeconds = (int)_numOverlayTuck.Value,
                 ShowGModeOsdToast = _chkOsdToast.Checked
             };
-            _app.ApplySettingsFromUi(dto);
+            string error = _app.ApplySettingsFromUi(dto);
+            if (error.Length != 0)
+            {
+                _settingsSavedLabel.ForeColor = Color.OrangeRed;
+                _settingsSavedLabel.Text = error;
+                return;
+            }
+            _settingsSavedLabel.ForeColor = Win11Theme.AccentGreen;
             _hotkeyStatusLabel.ForeColor = Win11Theme.AccentGreen;
             _hotkeyStatusLabel.Text = _app.GetHotkeyStatusSummary();
-            _settingsSavedLabel.Text = "Saved to apps.json (+ SHA-256 .bak) & hotkeys applied live";
+            _settingsSavedLabel.Text = "Saved to apps.json and applied settings";
         }
 
         public void UpdateLiveTelemetry(string activePreset, string activeLabel, string hexCode, ThermalSensors sensors, bool paused, AppRuleConfig matchedRule, int watchedCount)
@@ -5549,22 +6419,44 @@ namespace ThermSwitchG15
             _rulesList.BeginUpdate();
             _rulesList.Items.Clear();
 
+            int invalidCount = 0;
             foreach (var r in rules)
             {
-                var ov = new ListViewItem(r.DisplayName) { Tag = r };
-                ov.SubItems.Add(r.Executable);
-                ov.SubItems.Add(r.LaunchPreset);
-                ov.SubItems.Add(r.ExitPreset);
-                _overviewRulesList.Items.Add(ov);
+                if (r.Enabled && !r.HasInvalidRestriction)
+                {
+                    var ov = new ListViewItem(r.DisplayName) { Tag = r };
+                    ov.SubItems.Add(r.Executable);
+                    ov.SubItems.Add(r.LaunchPreset);
+                    ov.SubItems.Add(r.ExitPreset);
+                    _overviewRulesList.Items.Add(ov);
+                }
 
-                var row = new ListViewItem(r.DisplayName) { Tag = r };
+                string titleText = r.HasInvalidRestriction
+                    ? ("[INVALID - Disabled] " + r.DisplayName)
+                    : (r.Enabled ? r.DisplayName : ("[Disabled] " + r.DisplayName));
+                var row = new ListViewItem(titleText) { Tag = r };
                 row.SubItems.Add(r.Executable);
                 row.SubItems.Add(r.LaunchPreset);
                 row.SubItems.Add(r.ExitPreset);
-                string lockDesc = string.IsNullOrEmpty(r.MatchPath) ? "Any folder" : (r.RequireExactPath ? "Exact: " + r.MatchPath : r.MatchPath);
-                if (!string.IsNullOrEmpty(r.ExpectedPublisher)) lockDesc += " | Signed: " + r.ExpectedPublisher;
+                string lockDesc;
+                if (r.HasInvalidRestriction)
+                {
+                    invalidCount++;
+                    lockDesc = "INVALID: " + r.ValidationError;
+                    if (!string.IsNullOrEmpty(r.RawMatchPath)) lockDesc += " (" + r.RawMatchPath + ")";
+                }
+                else
+                {
+                    lockDesc = string.IsNullOrEmpty(r.MatchPath) ? "Any folder" : (r.RequireExactPath ? "Exact: " + r.MatchPath : r.MatchPath);
+                    if (!string.IsNullOrEmpty(r.ExpectedPublisher)) lockDesc += " | Signed: " + r.ExpectedPublisher;
+                }
                 row.SubItems.Add(lockDesc);
                 _rulesList.Items.Add(row);
+            }
+
+            if (invalidCount > 0 && string.IsNullOrEmpty(_ruleErrorLabel.Text))
+            {
+                _ruleErrorLabel.Text = "Warning: " + invalidCount + " rule(s) disabled due to invalid restrictions (double-click to repair or Remove Selected).";
             }
 
             _overviewRulesList.EndUpdate();
@@ -6032,6 +6924,9 @@ ${ruleEntries}
         private ThermalSensors _lastSensors;
         private long _lastGModeToggleTick = 0;
         private string _lastBiosError = "";
+        private int _rejectedRuleCount = 0;
+        private int _excessConfigRuleCount = 0;
+        private List<Dictionary<string, object>> _preservedExcessApps = new List<Dictionary<string, object>>();
         private bool _launchGracePending = false;
         private bool _paused = false;
         private bool _isShuttingDown = false;
@@ -6323,6 +7218,8 @@ ${watcherSetup}
         {
             if (!SecuritySelfCheck.IsAdministrator()) return "[Not Admin - Temps Disabled]";
             if (_configRecoveredFromBackup) return "[Config Restored .bak]";
+            if (_excessConfigRuleCount > 0) return "[Rule Limit Exceeded]";
+            if (_rejectedRuleCount > 0) return "[Invalid Rule(s) Disabled]";
             if (_verifyInstallPathOnStartup && !_installPathVerified) return "[Outside Program Files]";
             return "[Admin OK | Path OK | SHA-256 OK]";
         }
@@ -6447,18 +7344,15 @@ ${watcherSetup}
                     if (proc.MainWindowHandle == IntPtr.Zero) continue;
                     string exe = (proc.ProcessName + ".exe").ToLowerInvariant();
                     if (exe == "thermswitchg15.exe" || !seen.Add(exe)) continue;
-                    string dir = "";
-                    try
-                    {
-                        if (proc.MainModule != null && !string.IsNullOrEmpty(proc.MainModule.FileName))
-                        {
-                            dir = SanitizeMatchPath(Path.GetDirectoryName(proc.MainModule.FileName));
-                        }
-                    }
-                    catch { }
+                    string resolvedImg = SecuritySelfCheck.TryGetProcessImagePath(proc);
+                    if (string.IsNullOrEmpty(resolvedImg)) continue;
+                    string rawDir = Path.GetDirectoryName(resolvedImg) ?? "";
+                    if (string.IsNullOrEmpty(rawDir)) continue;
                     string title = string.IsNullOrEmpty(proc.MainWindowTitle) ? proc.ProcessName : proc.MainWindowTitle;
                     if (title.Length > 36) title = title.Substring(0, 36);
-                    list.Add(new AppRuleConfig(title, exe, dir, false, "", _defaultAppPreset, "running"));
+                    var candidateItem = new AppRuleConfig(title, exe, rawDir, false, "", _defaultAppPreset, "running");
+                    if (candidateItem.HasInvalidRestriction) continue;
+                    list.Add(candidateItem);
                 }
                 catch { }
                 finally { proc.Dispose(); }
@@ -6553,48 +7447,143 @@ ${watcherSetup}
 
             string cleanName = string.IsNullOrEmpty(displayName) ? Path.GetFileNameWithoutExtension(exe) : displayName.Trim();
             if (cleanName.Length > 40) cleanName = cleanName.Substring(0, 40).Trim();
-            string dir = SanitizeMatchPath(Path.GetDirectoryName(candidateExePath));
-            output.Add(new AppRuleConfig(cleanName, exe, dir, false, "", _defaultAppPreset, "installed"));
+            string rawDir = Path.GetDirectoryName(candidateExePath) ?? "";
+            if (string.IsNullOrEmpty(rawDir)) return;
+            var candidateItem = new AppRuleConfig(cleanName, exe, rawDir, false, "", _defaultAppPreset, "installed");
+            if (candidateItem.HasInvalidRestriction) return;
+            output.Add(candidateItem);
         }
 
         public string AddRuleFromUi(string name, string exeRaw, string folderRaw, bool requireExactPath, string expectedPublisherRaw, string launchPreset, string exitPreset)
         {
+            if (_watchedRules.Count >= MaxAppRules) return "Maximum rule limit (" + MaxAppRules + ") reached.";
             string cleanExe = SanitizeExecutable(exeRaw);
             if (string.IsNullOrEmpty(cleanExe)) return "Enter a valid executable ending in .exe (e.g. blender.exe).";
-            string cleanFolder = SanitizeMatchPath(folderRaw);
-            if (!string.IsNullOrEmpty(folderRaw) && string.IsNullOrEmpty(cleanFolder)) return "Invalid folder path.";
+            if (!string.IsNullOrEmpty(folderRaw) && folderRaw.Trim().Length == 0)
+            {
+                return "Folder path cannot be whitespace-only (leave empty for any folder).";
+            }
+            string rawFolder = string.IsNullOrEmpty(folderRaw) ? "" : folderRaw.Trim();
+            string cleanFolder = SanitizeMatchPath(rawFolder);
+            if (rawFolder.Length > 0 && string.IsNullOrEmpty(cleanFolder)) return "Invalid folder path (must be a rooted Windows path <= 220 chars with no '..').";
             if (requireExactPath && string.IsNullOrEmpty(cleanFolder)) return "Select a folder or browse the .exe file to enable exact path lock.";
-            if (_watchedRules.Count >= MaxAppRules) return "Maximum rule limit reached.";
 
             string cleanName = string.IsNullOrEmpty(name) ? Path.GetFileNameWithoutExtension(cleanExe) : name.Trim();
             if (cleanName.Length > 64) cleanName = cleanName.Substring(0, 64);
 
-            string cleanPublisher = string.IsNullOrEmpty(expectedPublisherRaw) ? "" : expectedPublisherRaw.Trim();
+            string cleanPublisher = SecuritySelfCheck.NormalizePublisherIdentity(expectedPublisherRaw);
             if (cleanPublisher.Length > 120) cleanPublisher = cleanPublisher.Substring(0, 120);
+
+            var candidate = new AppRuleConfig(cleanName, cleanExe, rawFolder, requireExactPath, cleanPublisher, launchPreset, exitPreset);
+            if (candidate.HasInvalidRestriction) return candidate.ValidationError;
 
             for (int i = 0; i < _watchedRules.Count; i++)
             {
+                if (_watchedRules[i].HasInvalidRestriction) continue;
                 if (string.Equals(_watchedRules[i].Executable, cleanExe, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(_watchedRules[i].MatchPath, cleanFolder, StringComparison.OrdinalIgnoreCase))
+                    string.Equals(_watchedRules[i].MatchPath, candidate.MatchPath, StringComparison.OrdinalIgnoreCase))
                 {
                     return "A rule for this app and folder already exists.";
                 }
             }
 
-            _watchedRules.Add(new AppRuleConfig(cleanName, cleanExe, cleanFolder, requireExactPath, cleanPublisher, launchPreset, exitPreset));
-            PersistAppsJsonAtomic();
+            return SaveRules(new List<AppRuleConfig>(_watchedRules) { candidate });
+        }
+
+        public string RepairRuleFromUi(string targetInternalId, string name, string exeRaw, string folderRaw, bool requireExactPath, string expectedPublisherRaw, string launchPreset, string exitPreset)
+        {
+            if (string.IsNullOrEmpty(targetInternalId)) return "No rule selected for repair.";
+            int targetIdx = -1;
+            for (int i = 0; i < _watchedRules.Count; i++)
+            {
+                if (string.Equals(_watchedRules[i].InternalId, targetInternalId, StringComparison.Ordinal))
+                {
+                    targetIdx = i;
+                    break;
+                }
+            }
+            if (targetIdx < 0) return "Selected rule no longer exists.";
+
+            string cleanExe = SanitizeExecutable(exeRaw);
+            if (string.IsNullOrEmpty(cleanExe)) return "Enter a valid executable ending in .exe (e.g. blender.exe).";
+            if (!string.IsNullOrEmpty(folderRaw) && folderRaw.Trim().Length == 0)
+            {
+                return "Folder path cannot be whitespace-only (leave empty for any folder).";
+            }
+            string rawFolder = string.IsNullOrEmpty(folderRaw) ? "" : folderRaw.Trim();
+            string cleanFolder = SanitizeMatchPath(rawFolder);
+            if (rawFolder.Length > 0 && string.IsNullOrEmpty(cleanFolder)) return "Invalid folder path (must be a rooted Windows path <= 220 chars with no '..').";
+            if (requireExactPath && string.IsNullOrEmpty(cleanFolder)) return "Select a folder or browse the .exe file to enable exact path lock.";
+
+            string cleanName = string.IsNullOrEmpty(name) ? Path.GetFileNameWithoutExtension(cleanExe) : name.Trim();
+            if (cleanName.Length > 64) cleanName = cleanName.Substring(0, 64);
+
+            string cleanPublisher = SecuritySelfCheck.NormalizePublisherIdentity(expectedPublisherRaw);
+            if (cleanPublisher.Length > 120) cleanPublisher = cleanPublisher.Substring(0, 120);
+
+            var existing = _watchedRules[targetIdx];
+            bool nextEnabled = existing.HasInvalidRestriction ? existing.IntendedEnabled : existing.Enabled;
+            var candidate = AppRuleConfig.CreateFromConfig(
+                cleanName,
+                cleanExe,
+                rawFolder,
+                !string.IsNullOrEmpty(rawFolder),
+                false,
+                requireExactPath,
+                requireExactPath,
+                requireExactPath,
+                false,
+                nextEnabled,
+                cleanPublisher,
+                launchPreset,
+                exitPreset,
+                nextEnabled);
+            if (candidate.HasInvalidRestriction) return candidate.ValidationError;
+
+            for (int i = 0; i < _watchedRules.Count; i++)
+            {
+                if (i == targetIdx || _watchedRules[i].HasInvalidRestriction) continue;
+                if (string.Equals(_watchedRules[i].Executable, cleanExe, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(_watchedRules[i].MatchPath, candidate.MatchPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return "A rule for this app and folder already exists.";
+                }
+            }
+
+            var next = new List<AppRuleConfig>(_watchedRules);
+            next[targetIdx] = candidate;
+            return SaveRules(next);
+        }
+
+        public string RemoveRuleAtFromUi(int index)
+        {
+            if (index < 0 || index >= _watchedRules.Count) return "Selected rule no longer exists.";
+            var next = new List<AppRuleConfig>(_watchedRules);
+            next.RemoveAt(index);
+            return SaveRules(next);
+        }
+
+        private string SaveRules(List<AppRuleConfig> next)
+        {
+            string error = PersistAppsJsonAtomic(next, GetSettingsSnapshot());
+            if (error.Length != 0) return error;
+
+            _watchedRules.Clear();
+            _watchedRules.AddRange(next);
+            RecountRejectedRules();
             EvaluateProcesses();
             PushLiveUiUpdate();
             return "";
         }
 
-        public void RemoveRuleAtFromUi(int index)
+        private void RecountRejectedRules()
         {
-            if (index < 0 || index >= _watchedRules.Count) return;
-            _watchedRules.RemoveAt(index);
-            PersistAppsJsonAtomic();
-            EvaluateProcesses();
-            PushLiveUiUpdate();
+            int count = 0;
+            for (int i = 0; i < _watchedRules.Count; i++)
+            {
+                if (_watchedRules[i].HasInvalidRestriction) count++;
+            }
+            _rejectedRuleCount = count;
         }
 
         public AppSettingsDto GetSettingsSnapshot()
@@ -6629,17 +7618,36 @@ ${watcherSetup}
             };
         }
 
-        public void ApplySettingsFromUi(AppSettingsDto dto)
+        public string ApplySettingsFromUi(AppSettingsDto dto)
         {
+            // Normalize the draft before saving. Only committed settings can affect live automation.
+            dto.LaunchGraceDelaySeconds = ClampInt(dto.LaunchGraceDelaySeconds, 0, 30);
+            dto.ExitCooldownSeconds = ClampInt(dto.ExitCooldownSeconds, 0, 60);
+            dto.BatteryIdlePreset = (dto.BatteryIdlePreset == "quiet" || dto.BatteryIdlePreset == "balanced") ? dto.BatteryIdlePreset : _batteryIdlePreset;
+            dto.TempAutoBoostPreset = (dto.TempAutoBoostPreset == "g_mode") ? "g_mode" : "performance";
+            dto.TempAutoBoostCpuC = ClampInt(dto.TempAutoBoostCpuC, 70, 95);
+            dto.TempAutoBoostGpuC = ClampInt(dto.TempAutoBoostGpuC, 65, 85);
+            dto.TempAutoBoostHoldSeconds = ClampInt(dto.TempAutoBoostHoldSeconds, 3, 30);
+            dto.OverlayAutoTuckSeconds = ClampInt(dto.OverlayAutoTuckSeconds, 0, 30);
+            if (!ValidCorners.Contains(dto.OverlayCorner)) dto.OverlayCorner = _overlayCorner;
+            HotkeySpec nextOv = HotkeyCodec.Parse(dto.OverlayHotkey, true);
+            dto.OverlayHotkey = nextOv.Valid ? nextOv.Display : _overlayHotkey;
+            HotkeySpec nextG = HotkeyCodec.Parse(dto.GModeKeyBinding, false);
+            dto.GModeKeyBinding = nextG.Valid ? nextG.Display : _gModeKeyBinding;
+            string error = PersistAppsJsonAtomic(_watchedRules, dto);
+            if (error.Length != 0) return error;
+
             string prevIdlePreset = _defaultExitPreset;
             string prevBatteryIdlePreset = _batteryIdlePreset;
+            bool wasTempBoostActive = _tempAutoBoostActive;
+            string prevBeforeBoost = _presetBeforeTempBoost;
             _defaultExitPreset = dto.IdlePreset;
             _autoRevertOnExit = dto.AutoRevertOnExit;
-            _launchGraceDelaySeconds = ClampInt(dto.LaunchGraceDelaySeconds, 0, 30);
-            _exitCooldownSeconds = ClampInt(dto.ExitCooldownSeconds, 0, 60);
+            _launchGraceDelaySeconds = dto.LaunchGraceDelaySeconds;
+            _exitCooldownSeconds = dto.ExitCooldownSeconds;
             _instantAcPowerReaction = dto.InstantAcPowerReaction;
             _batteryFallbackPreset = dto.BatteryFallbackPreset;
-            _batteryIdlePreset = (dto.BatteryIdlePreset == "quiet" || dto.BatteryIdlePreset == "balanced") ? dto.BatteryIdlePreset : _batteryIdlePreset;
+            _batteryIdlePreset = dto.BatteryIdlePreset;
             _resyncOnWake = dto.ResyncOnWake;
             _lockScreenAutoQuiet = dto.LockScreenAutoQuiet;
             _syncWindowsPowerMode = dto.SyncWindowsPowerMode;
@@ -6647,13 +7655,17 @@ ${watcherSetup}
             _biosFailSafeGuard = dto.BiosFailSafeGuard;
             _configIntegrityBackup = dto.ConfigIntegrityBackup;
             _verifyInstallPathOnStartup = dto.VerifyInstallPathOnStartup;
-            bool wasTempBoostActive = _tempAutoBoostActive;
-            string prevBeforeBoost = _presetBeforeTempBoost;
             _tempAutoBoostEnabled = dto.TempAutoBoostEnabled;
-            _tempAutoBoostPreset = (dto.TempAutoBoostPreset == "g_mode") ? "g_mode" : "performance";
-            _tempAutoBoostCpuC = ClampInt(dto.TempAutoBoostCpuC, 70, 95);
-            _tempAutoBoostGpuC = ClampInt(dto.TempAutoBoostGpuC, 65, 85);
-            _tempAutoBoostHoldSeconds = ClampInt(dto.TempAutoBoostHoldSeconds, 3, 30);
+            _tempAutoBoostPreset = dto.TempAutoBoostPreset;
+            _tempAutoBoostCpuC = dto.TempAutoBoostCpuC;
+            _tempAutoBoostGpuC = dto.TempAutoBoostGpuC;
+            _tempAutoBoostHoldSeconds = dto.TempAutoBoostHoldSeconds;
+            _overlayHotkey = dto.OverlayHotkey;
+            _overlayCorner = dto.OverlayCorner;
+            _overlayAutoTuckSeconds = dto.OverlayAutoTuckSeconds;
+            _showGModeOsdToast = dto.ShowGModeOsdToast;
+            _enableGModeKey = dto.EnableGModeKey;
+            _gModeKeyBinding = dto.GModeKeyBinding;
             if (!_tempAutoBoostEnabled && wasTempBoostActive)
             {
                 ResetTempAutoBoostState();
@@ -6663,15 +7675,6 @@ ${watcherSetup}
             {
                 _installPathVerified = SecuritySelfCheck.VerifyInstallLocation(out _installPathDetail);
             }
-            if (ValidCorners.Contains(dto.OverlayCorner)) _overlayCorner = dto.OverlayCorner;
-            _overlayAutoTuckSeconds = ClampInt(dto.OverlayAutoTuckSeconds, 0, 30);
-            _showGModeOsdToast = dto.ShowGModeOsdToast;
-
-            HotkeySpec nextOv = HotkeyCodec.Parse(dto.OverlayHotkey, true);
-            if (nextOv.Valid) _overlayHotkey = nextOv.Display;
-            _enableGModeKey = dto.EnableGModeKey;
-            HotkeySpec nextG = HotkeyCodec.Parse(dto.GModeKeyBinding, false);
-            if (nextG.Valid) _gModeKeyBinding = nextG.Display;
 
             ApplyHotkeysLive();
             _launchGraceTimer.Interval = Math.Max(1, _launchGraceDelaySeconds) * 1000;
@@ -6680,7 +7683,6 @@ ${watcherSetup}
             _overlay.ConfigurePlacement(_overlayCorner, _overlayAutoTuckSeconds);
             _osdToast.SetCorner(_overlayCorner);
 
-            PersistAppsJsonAtomic();
             EvaluateProcesses();
             if (!_paused && _lastMatchedRule == null && !_manualGModeHold && !_tempAutoBoostActive)
             {
@@ -6696,6 +7698,7 @@ ${watcherSetup}
             }
             UpdateSensorPollingCadence();
             PushLiveUiUpdate();
+            return "";
         }
 
         private void ApplyHotkeysLive()
@@ -6772,28 +7775,25 @@ ${watcherSetup}
                 {
                     if (proc.MainWindowHandle == IntPtr.Zero) continue;
                     string exe = (proc.ProcessName + ".exe").ToLowerInvariant();
-                    bool alreadyWatched = _watchedRules.Exists(r => string.Equals(r.Executable, exe, StringComparison.OrdinalIgnoreCase));
+                    bool alreadyWatched = _watchedRules.Exists(r => r.Enabled && !r.HasInvalidRestriction && string.Equals(r.Executable, exe, StringComparison.OrdinalIgnoreCase));
                     if (alreadyWatched || !seen.Add(exe)) continue;
                     string title = string.IsNullOrEmpty(proc.MainWindowTitle) ? proc.ProcessName : proc.MainWindowTitle;
                     if (title.Length > 34) title = title.Substring(0, 34) + "...";
 
-                    string matchDir = "";
-                    try
-                    {
-                        if (proc.MainModule != null && !string.IsNullOrEmpty(proc.MainModule.FileName))
-                        {
-                            matchDir = SanitizeMatchPath(Path.GetDirectoryName(proc.MainModule.FileName));
-                        }
-                    }
-                    catch { }
+                    string resolvedMenuImg = SecuritySelfCheck.TryGetProcessImagePath(proc);
+                    bool pathUnavailable = string.IsNullOrEmpty(resolvedMenuImg);
+                    string rawMatchDir = pathUnavailable ? "" : (Path.GetDirectoryName(resolvedMenuImg) ?? "");
+                    if (!pathUnavailable && string.IsNullOrEmpty(rawMatchDir)) pathUnavailable = true;
 
                     string capturedExe = exe;
                     string capturedName = proc.ProcessName;
-                    string capturedDir = matchDir;
-                    var item = new ToolStripMenuItem(title + " (" + exe + ")");
-                    Bitmap menuIco = AppIconCache.GetIconBitmap(capturedExe, capturedDir);
+                    string capturedDir = rawMatchDir;
+                    bool capturedUnavailable = pathUnavailable;
+                    string itemLabel = pathUnavailable ? (title + " (" + exe + " - path unavailable)") : (title + " (" + exe + ")");
+                    var item = new ToolStripMenuItem(itemLabel);
+                    Bitmap menuIco = pathUnavailable ? null : AppIconCache.GetIconBitmap(capturedExe, SanitizeMatchPath(capturedDir));
                     if (menuIco != null) item.Image = menuIco;
-                    item.Click += (s, e) => QuickAddWatchedApp(capturedName, capturedExe, capturedDir);
+                    item.Click += (s, e) => QuickAddWatchedApp(capturedName, capturedExe, capturedDir, capturedUnavailable);
                     parentMenu.DropDownItems.Add(item);
                 }
                 catch { }
@@ -6807,21 +7807,58 @@ ${watcherSetup}
             }
         }
 
-        private void QuickAddWatchedApp(string displayName, string executable, string matchPath)
+        private void QuickAddWatchedApp(string displayName, string executable, string rawMatchDir, bool pathUnavailable)
         {
             string cleanExe = SanitizeExecutable(executable);
-            if (string.IsNullOrEmpty(cleanExe) || _watchedRules.Count >= MaxAppRules) return;
-            _watchedRules.Add(new AppRuleConfig(displayName, cleanExe, SanitizeMatchPath(matchPath), false, "", _defaultAppPreset, "default"));
-            PersistAppsJsonAtomic();
-            EvaluateProcesses();
+            if (string.IsNullOrEmpty(cleanExe)) return;
+            if (_watchedRules.Count >= MaxAppRules)
+            {
+                AppendDiagLog("Quick Add declined for " + cleanExe + ": maximum rule limit (" + MaxAppRules + ") reached");
+                if (_trayIcon != null)
+                {
+                    _trayIcon.ShowBalloonTip(4000, "ThermSwitch Rule Limit Reached",
+                        "Maximum stored rule capacity (" + MaxAppRules + ") reached. Remove a rule before Quick Adding.",
+                        ToolTipIcon.Warning);
+                }
+                return;
+            }
+            if (pathUnavailable || string.IsNullOrEmpty(rawMatchDir))
+            {
+                AppendDiagLog("Quick Add declined for " + cleanExe + ": executable folder path could not be verified");
+                if (_trayIcon != null)
+                {
+                    _trayIcon.ShowBalloonTip(4000, "ThermSwitch Quick Add Declined",
+                        "Could not verify install folder for " + cleanExe + ". Add it via App Rules if an unrestricted rule is intended.",
+                        ToolTipIcon.Warning);
+                }
+                return;
+            }
+            var candidate = new AppRuleConfig(displayName, cleanExe, rawMatchDir, false, "", _defaultAppPreset, "default");
+            if (candidate.HasInvalidRestriction)
+            {
+                AppendDiagLog("Quick Add rejected for " + cleanExe + ": " + candidate.ValidationError);
+                if (_trayIcon != null)
+                {
+                    _trayIcon.ShowBalloonTip(4000, "ThermSwitch Quick Add Rejected",
+                        "Detected path for " + cleanExe + " failed validation (" + candidate.ValidationError + ").",
+                        ToolTipIcon.Warning);
+                }
+                return;
+            }
+            string error = SaveRules(new List<AppRuleConfig>(_watchedRules) { candidate });
+            if (error.Length != 0)
+            {
+                AppendDiagLog(error);
+                if (_trayIcon != null) _trayIcon.ShowBalloonTip(4000, "Quick Add failed", error, ToolTipIcon.Warning);
+            }
         }
 
-        private void PersistAppsJsonAtomic()
+        private string PersistAppsJsonAtomic(List<AppRuleConfig> rules, AppSettingsDto settings)
         {
             try
             {
                 var appList = new List<Dictionary<string, object>>();
-                foreach (var rule in _watchedRules)
+                foreach (var rule in rules)
                 {
                     var row = new Dictionary<string, object>
                     {
@@ -6829,12 +7866,31 @@ ${watcherSetup}
                         { "executable", rule.Executable },
                         { "targetPreset", rule.LaunchPreset },
                         { "exitPreset", rule.ExitPreset },
-                        { "enabled", true }
+                        { "enabled", rule.HasInvalidRestriction ? false : rule.Enabled }
                     };
-                    if (!string.IsNullOrEmpty(rule.MatchPath)) row["matchPath"] = rule.MatchPath;
-                    if (rule.RequireExactPath) row["requireExactPath"] = true;
+                    if (rule.HasInvalidRestriction)
+                    {
+                        row["intendedEnabled"] = rule.IntendedEnabled;
+                        if (rule.HasRawMatchPath) row["matchPath"] = rule.RawMatchPath;
+                        if (rule.HasRawRequireExactPath && rule.RawRequireExactPathValue != null)
+                        {
+                            row["requireExactPath"] = rule.RawRequireExactPathValue;
+                        }
+                    }
+                    else
+                    {
+                        if (!string.IsNullOrEmpty(rule.MatchPath)) row["matchPath"] = rule.MatchPath;
+                        if (rule.RequireExactPath) row["requireExactPath"] = true;
+                    }
                     if (!string.IsNullOrEmpty(rule.ExpectedPublisher)) row["expectedPublisher"] = rule.ExpectedPublisher;
                     appList.Add(row);
+                }
+                if (_preservedExcessApps != null && _preservedExcessApps.Count > 0)
+                {
+                    for (int ex = 0; ex < _preservedExcessApps.Count; ex++)
+                    {
+                        appList.Add(_preservedExcessApps[ex]);
+                    }
                 }
 
                 var payload = new Dictionary<string, object>
@@ -6845,32 +7901,32 @@ ${watcherSetup}
                         "settings",
                         new Dictionary<string, object>
                         {
-                            { "idlePreset", _defaultExitPreset },
-                            { "autoRevertOnExit", _autoRevertOnExit },
+                            { "idlePreset", settings.IdlePreset },
+                            { "autoRevertOnExit", settings.AutoRevertOnExit },
                             { "defaultAppPreset", _defaultAppPreset },
-                            { "launchGraceDelaySeconds", _launchGraceDelaySeconds },
-                            { "exitCooldownSeconds", _exitCooldownSeconds },
-                            { "instantAcPowerReaction", _instantAcPowerReaction },
-                            { "batteryFallbackPreset", _batteryFallbackPreset },
-                            { "batteryIdlePreset", _batteryIdlePreset },
-                            { "resyncOnWake", _resyncOnWake },
-                            { "lockScreenAutoQuiet", _lockScreenAutoQuiet },
-                            { "syncWindowsPowerMode", _syncWindowsPowerMode },
-                            { "autoDetectBiosTable", _autoDetectBiosTable },
-                            { "biosFailSafeGuard", _biosFailSafeGuard },
-                            { "configIntegrityBackup", _configIntegrityBackup },
-                            { "verifyInstallPathOnStartup", _verifyInstallPathOnStartup },
-                            { "tempAutoBoostEnabled", _tempAutoBoostEnabled },
-                            { "tempAutoBoostPreset", _tempAutoBoostPreset },
-                            { "tempAutoBoostCpuC", _tempAutoBoostCpuC },
-                            { "tempAutoBoostGpuC", _tempAutoBoostGpuC },
-                            { "tempAutoBoostHoldSeconds", _tempAutoBoostHoldSeconds },
-                            { "overlayHotkey", _overlayHotkey },
-                            { "overlayCorner", _overlayCorner },
-                            { "overlayAutoTuckSeconds", _overlayAutoTuckSeconds },
-                            { "showGModeOsdToast", _showGModeOsdToast },
-                            { "enableGModeKey", _enableGModeKey },
-                            { "gModeKeyBinding", _gModeKeyBinding }
+                            { "launchGraceDelaySeconds", settings.LaunchGraceDelaySeconds },
+                            { "exitCooldownSeconds", settings.ExitCooldownSeconds },
+                            { "instantAcPowerReaction", settings.InstantAcPowerReaction },
+                            { "batteryFallbackPreset", settings.BatteryFallbackPreset },
+                            { "batteryIdlePreset", settings.BatteryIdlePreset },
+                            { "resyncOnWake", settings.ResyncOnWake },
+                            { "lockScreenAutoQuiet", settings.LockScreenAutoQuiet },
+                            { "syncWindowsPowerMode", settings.SyncWindowsPowerMode },
+                            { "autoDetectBiosTable", settings.AutoDetectBiosTable },
+                            { "biosFailSafeGuard", settings.BiosFailSafeGuard },
+                            { "configIntegrityBackup", settings.ConfigIntegrityBackup },
+                            { "verifyInstallPathOnStartup", settings.VerifyInstallPathOnStartup },
+                            { "tempAutoBoostEnabled", settings.TempAutoBoostEnabled },
+                            { "tempAutoBoostPreset", settings.TempAutoBoostPreset },
+                            { "tempAutoBoostCpuC", settings.TempAutoBoostCpuC },
+                            { "tempAutoBoostGpuC", settings.TempAutoBoostGpuC },
+                            { "tempAutoBoostHoldSeconds", settings.TempAutoBoostHoldSeconds },
+                            { "overlayHotkey", settings.OverlayHotkey },
+                            { "overlayCorner", settings.OverlayCorner },
+                            { "overlayAutoTuckSeconds", settings.OverlayAutoTuckSeconds },
+                            { "showGModeOsdToast", settings.ShowGModeOsdToast },
+                            { "enableGModeKey", settings.EnableGModeKey },
+                            { "gModeKeyBinding", settings.GModeKeyBinding }
                         }
                     },
                     { "apps", appList }
@@ -6878,53 +7934,95 @@ ${watcherSetup}
 
                 var serializer = new JavaScriptSerializer();
                 string serialized = serializer.Serialize(payload);
-                if (serialized.Length > MaxConfigBytes) return;
+                byte[] bytes = Utf8NoBom.GetBytes(serialized);
+                if (bytes.LongLength > MaxConfigBytes)
+                    return "Not saved. Configuration exceeds 128 KiB.";
 
                 string hashPath = _appsJsonPath + ".sha256";
                 string bakPath = _appsJsonPath + ".bak";
-                string bakHashPath = _appsJsonPath + ".bak.sha256";
-
-                if (_configIntegrityBackup && File.Exists(_appsJsonPath))
+                var writes = new List<KeyValuePair<string, byte[]>>();
+                if (settings.ConfigIntegrityBackup)
                 {
-                    try
+                    string previous = serialized;
+                    if (File.Exists(_appsJsonPath))
                     {
-                        string prevJson = File.ReadAllText(_appsJsonPath, Utf8NoBom);
-                        if (!string.IsNullOrEmpty(prevJson) && prevJson.Length <= MaxConfigBytes)
-                        {
-                            var prevObj = serializer.DeserializeObject(prevJson) as Dictionary<string, object>;
-                            if (prevObj != null)
-                            {
-                                File.WriteAllText(bakPath, prevJson, Utf8NoBom);
-                                File.WriteAllText(bakHashPath, SecuritySelfCheck.ComputeSha256Hex(prevJson), Utf8NoBom);
-                            }
-                        }
+                        previous = File.ReadAllText(_appsJsonPath, Utf8NoBom);
+                        if (Utf8NoBom.GetByteCount(previous) > MaxConfigBytes ||
+                            !(serializer.DeserializeObject(previous) is Dictionary<string, object>))
+                            return "Not saved. Cannot back up the existing configuration.";
                     }
-                    catch { }
+                    writes.Add(new KeyValuePair<string, byte[]>(bakPath, Utf8NoBom.GetBytes(previous)));
+                    writes.Add(new KeyValuePair<string, byte[]>(bakPath + ".sha256",
+                        Utf8NoBom.GetBytes(SecuritySelfCheck.ComputeSha256Hex(previous))));
                 }
+                if (settings.ConfigIntegrityBackup || File.Exists(hashPath))
+                    writes.Add(new KeyValuePair<string, byte[]>(hashPath,
+                        Utf8NoBom.GetBytes(SecuritySelfCheck.ComputeSha256Hex(serialized))));
 
-                string tmpPath = _appsJsonPath + ".tmp";
-                File.WriteAllText(tmpPath, serialized, Utf8NoBom);
-                if (File.Exists(_appsJsonPath))
-                {
-                    File.Replace(tmpPath, _appsJsonPath, null);
-                }
-                else
-                {
-                    File.Move(tmpPath, _appsJsonPath);
-                }
+                // Publish the watched JSON last, so sidecar failures leave the working file alone.
+                writes.Add(new KeyValuePair<string, byte[]>(_appsJsonPath, bytes));
+                return CommitConfigFiles(writes);
+            }
+            catch (Exception ex)
+            {
+                AppendDiagLog("Could not prepare configuration: " + ex.Message);
+                return "Not saved. Could not prepare the configuration. See log.";
+            }
+        }
 
-                if (_configIntegrityBackup)
+        private string CommitConfigFiles(List<KeyValuePair<string, byte[]>> writes)
+        {
+            string suffix = "." + Guid.NewGuid().ToString("N");
+            var undo = new Stack<Action>();
+            var cleanup = new List<string>();
+            bool restored = true;
+            try
+            {
+                foreach (var entry in writes)
                 {
-                    string nextHash = SecuritySelfCheck.ComputeSha256Hex(serialized);
-                    File.WriteAllText(hashPath, nextHash, Utf8NoBom);
-                    if (!File.Exists(bakPath))
+                    string path = entry.Key;
+                    string stage = path + suffix + ".tmp";
+                    cleanup.Add(stage);
+                    File.WriteAllBytes(stage, entry.Value);
+                    if (File.Exists(path))
                     {
-                        File.WriteAllText(bakPath, serialized, Utf8NoBom);
-                        File.WriteAllText(bakHashPath, nextHash, Utf8NoBom);
+                        string old = path + suffix + ".old";
+                        File.Replace(stage, path, old);
+                        cleanup.Add(old);
+                        undo.Push(() => File.Replace(old, path, null));
                     }
+                    else
+                    {
+                        File.Move(stage, path);
+                        undo.Push(() => File.Delete(path));
+                    }
+                }
+                return "";
+            }
+            catch (Exception ex)
+            {
+                AppendDiagLog("Configuration save failed: " + ex.Message);
+                while (undo.Count > 0)
+                {
+                    try { undo.Pop()(); }
+                    catch (Exception rollbackError)
+                    {
+                        restored = false;
+                        AppendDiagLog("Configuration rollback failed (" + suffix + "): " + rollbackError.Message);
+                    }
+                }
+                return restored ? "Not saved. Check file access and available space."
+                    : "Not saved. Backup recovery incomplete. See log.";
+            }
+            finally
+            {
+                foreach (string file in cleanup)
+                {
+                    if (!restored && file.EndsWith(".old", StringComparison.Ordinal)) continue;
+                    try { File.Delete(file); }
+                    catch (Exception ex) { AppendDiagLog("Configuration cleanup failed: " + ex.Message); }
                 }
             }
-            catch { }
         }
 
         private void StartAppsJsonWatcher()
@@ -7067,26 +8165,26 @@ ${watcherSetup}
                 object appsObj;
                 if (root.TryGetValue("apps", out appsObj) && appsObj is object[])
                 {
-                    var nextList = new List<AppRuleConfig>();
-                    foreach (object item in (object[])appsObj)
+                    int rejectedCount;
+                    int excessCount;
+                    var ruleDiagnostics = new List<string>();
+                    var excessList = new List<Dictionary<string, object>>();
+                    _watchedRules = ParseConfiguredRules(appsObj, out rejectedCount, ruleDiagnostics, out excessCount, excessList);
+                    _rejectedRuleCount = rejectedCount;
+                    _excessConfigRuleCount = excessCount;
+                    _preservedExcessApps = excessList;
+                    for (int d = 0; d < ruleDiagnostics.Count; d++)
                     {
-                        if (nextList.Count >= MaxAppRules) break;
-                        var row = item as Dictionary<string, object>;
-                        if (row == null) continue;
-                        if (!ReadBool(row, "enabled", true)) continue;
-                        string exe = SanitizeExecutable(ReadString(row, "executable", ""));
-                        if (string.IsNullOrEmpty(exe)) continue;
-                        string matchPath = SanitizeMatchPath(ReadString(row, "matchPath", ""));
-                        bool requireExactPath = ReadBool(row, "requireExactPath", false);
-                        string expectedPublisher = ReadString(row, "expectedPublisher", "").Trim();
-                        if (expectedPublisher.Length > 120) expectedPublisher = expectedPublisher.Substring(0, 120);
-                        string name = ReadString(row, "name", exe).Trim();
-                        if (name.Length > 64) name = name.Substring(0, 64);
-                        string launch = ReadPreset(row, "targetPreset", "performance");
-                        string exitChoice = ReadExitChoice(row, "exitPreset", "default");
-                        nextList.Add(new AppRuleConfig(name, exe, matchPath, requireExactPath, expectedPublisher, launch, exitChoice));
+                        AppendDiagLog(ruleDiagnostics[d]);
                     }
-                    _watchedRules = nextList;
+                    if (rejectedCount > 0)
+                    {
+                        AppendDiagLog("Config ingestion disabled " + rejectedCount + " rule(s) with invalid or malformed restrictions (preserved in apps.json)");
+                    }
+                    if (excessCount > 0)
+                    {
+                        AppendDiagLog("Configuration exceeds " + MaxAppRules + " rule capacity (" + excessCount + " excess rule(s) not loaded and preserved on save)");
+                    }
                 }
 
                 EvaluateProcesses();
@@ -7114,13 +8212,9 @@ ${watcherSetup}
         private static string SanitizeMatchPath(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return "";
-            string clean = raw.Trim().Replace('/', '\\\\').TrimEnd('\\\\');
-            if (clean.Length > 220 || clean.Contains("..")) return "";
-            foreach (char c in Path.GetInvalidPathChars())
-            {
-                if (clean.IndexOf(c) >= 0) return "";
-            }
-            return clean.ToLowerInvariant();
+            string norm = SecuritySelfCheck.NormalizeWindowsPath(raw, true);
+            if (string.IsNullOrEmpty(norm) || norm.Length > 220) return "";
+            return norm.ToLowerInvariant();
         }
 
         private static int ClampInt(int val, int min, int max)
@@ -7150,10 +8244,145 @@ ${watcherSetup}
             return int.TryParse(Convert.ToString(val), out parsed) ? parsed : fallback;
         }
 
-        private string ReadPreset(Dictionary<string, object> map, string key, string fallback)
+        private static bool TryReadOptionalStrictBool(Dictionary<string, object> map, string key, bool fallback, out bool value, out bool hasProp, out object rawValue)
+        {
+            value = fallback;
+            rawValue = null;
+            hasProp = map.TryGetValue(key, out rawValue);
+            if (!hasProp || rawValue == null) return true;
+            if (rawValue is bool)
+            {
+                value = (bool)rawValue;
+                return true;
+            }
+            var str = rawValue as string;
+            if (str != null)
+            {
+                string trimmed = str.Trim();
+                if (string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    value = true;
+                    return true;
+                }
+                if (string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase))
+                {
+                    value = false;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryReadOptionalMatchPath(Dictionary<string, object> map, out string rawMatchPath, out bool hasProp)
+        {
+            rawMatchPath = "";
+            object val;
+            hasProp = map.TryGetValue("matchPath", out val);
+            if (!hasProp || val == null) return true;
+            var str = val as string;
+            if (str == null)
+            {
+                rawMatchPath = Convert.ToString(val) ?? "";
+                return false;
+            }
+            rawMatchPath = str;
+            if (str.Length > 0 && str.Trim().Length == 0)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static List<AppRuleConfig> ParseConfiguredRules(object appsObj, out int rejectedCount, List<string> diagnostics)
+        {
+            int unusedExcess;
+            return ParseConfiguredRules(appsObj, out rejectedCount, diagnostics, out unusedExcess, null);
+        }
+
+        private static List<AppRuleConfig> ParseConfiguredRules(object appsObj, out int rejectedCount, List<string> diagnostics, out int excessCount, List<Dictionary<string, object>> preservedExcess)
+        {
+            var nextList = new List<AppRuleConfig>();
+            rejectedCount = 0;
+            excessCount = 0;
+            var rawArray = appsObj as object[];
+            if (rawArray == null) return nextList;
+
+            foreach (object item in rawArray)
+            {
+                var row = item as Dictionary<string, object>;
+                if (row == null) continue;
+                if (nextList.Count >= MaxAppRules)
+                {
+                    excessCount++;
+                    if (preservedExcess != null) preservedExcess.Add(new Dictionary<string, object>(row));
+                    continue;
+                }
+
+                bool enabledVal;
+                bool hasEnabledProp;
+                object rawEnabledObj;
+                if (!TryReadOptionalStrictBool(row, "enabled", true, out enabledVal, out hasEnabledProp, out rawEnabledObj))
+                {
+                    enabledVal = false;
+                }
+
+                string exe = SanitizeExecutable(ReadString(row, "executable", ""));
+                if (string.IsNullOrEmpty(exe)) continue;
+
+                string rawMatchPath;
+                bool hasMatchPathProp;
+                bool matchPathTypeOk = TryReadOptionalMatchPath(row, out rawMatchPath, out hasMatchPathProp);
+
+                bool requireExactPath;
+                bool hasRequireExactProp;
+                object rawRequireExactObj;
+                bool requireExactOk = TryReadOptionalStrictBool(row, "requireExactPath", false, out requireExactPath, out hasRequireExactProp, out rawRequireExactObj);
+
+                string expectedPublisher = SecuritySelfCheck.NormalizePublisherIdentity(ReadString(row, "expectedPublisher", ""));
+                if (expectedPublisher.Length > 120) expectedPublisher = expectedPublisher.Substring(0, 120);
+                string name = ReadString(row, "name", exe).Trim();
+                if (name.Length > 64) name = name.Substring(0, 64);
+                string launch = ReadPreset(row, "targetPreset", "performance");
+                string exitChoice = ReadExitChoice(row, "exitPreset", "default");
+
+                // Missing enabled is allowed for legacy valid rules. Repair requires explicit intent.
+                object intent;
+                bool intendedEnabled = row.TryGetValue("intendedEnabled", out intent)
+                    ? (intent is bool && (bool)intent)
+                    : (enabledVal && hasEnabledProp && rawEnabledObj != null);
+                var candidateRule = AppRuleConfig.CreateFromConfig(
+                    name,
+                    exe,
+                    rawMatchPath,
+                    hasMatchPathProp,
+                    !matchPathTypeOk,
+                    requireExactPath,
+                    rawRequireExactObj,
+                    hasRequireExactProp,
+                    !requireExactOk,
+                    enabledVal,
+                    expectedPublisher,
+                    launch,
+                    exitChoice,
+                    intendedEnabled);
+
+                if (candidateRule.HasInvalidRestriction)
+                {
+                    rejectedCount++;
+                    if (diagnostics != null)
+                    {
+                        diagnostics.Add("Disabled invalid rule '" + name + "' (" + exe + "): " + candidateRule.ValidationError);
+                    }
+                }
+                nextList.Add(candidateRule);
+            }
+            return nextList;
+        }
+
+        private static string ReadPreset(Dictionary<string, object> map, string key, string fallback)
         {
             string v = ReadString(map, key, fallback);
-            return _dellThermalCodes.ContainsKey(v) ? v : fallback;
+            return (v == "quiet" || v == "balanced" || v == "performance" || v == "g_mode") ? v : fallback;
         }
 
         private static string ReadExitChoice(Dictionary<string, object> map, string key, string fallback)
@@ -7582,6 +8811,7 @@ ${watcherSetup}
                     for (int i = 0; i < _watchedRules.Count; i++)
                     {
                         var rule = _watchedRules[i];
+                        if (!rule.Enabled || rule.HasInvalidRestriction) continue;
                         if (!string.Equals(rule.Executable, exeName, StringComparison.OrdinalIgnoreCase)) continue;
 
                         bool needPath = !string.IsNullOrEmpty(rule.MatchPath) || rule.RequireExactPath || !string.IsNullOrEmpty(rule.ExpectedPublisher);
@@ -7589,23 +8819,13 @@ ${watcherSetup}
                         {
                             if (fullPath == null)
                             {
-                                try { fullPath = process.MainModule != null ? process.MainModule.FileName : ""; }
-                                catch { fullPath = ""; }
+                                fullPath = SecuritySelfCheck.TryGetProcessImagePath(process);
                             }
                             if (string.IsNullOrEmpty(fullPath)) continue;
 
-                            string normFull = fullPath.Replace('/', '\\\\').TrimEnd('\\\\').ToLowerInvariant();
-                            if (rule.RequireExactPath)
+                            if (!SecuritySelfCheck.MatchesExecutablePath(fullPath, rule.Executable, rule.MatchPath, rule.RequireExactPath))
                             {
-                                if (string.IsNullOrEmpty(rule.MatchPath)) continue;
-                                string expectedFull = rule.MatchPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-                                    ? rule.MatchPath
-                                    : (rule.MatchPath + "\\\\" + rule.Executable);
-                                if (!string.Equals(normFull, expectedFull, StringComparison.OrdinalIgnoreCase)) continue;
-                            }
-                            else if (!string.IsNullOrEmpty(rule.MatchPath))
-                            {
-                                if (normFull.IndexOf(rule.MatchPath, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                                continue;
                             }
 
                             if (!string.IsNullOrEmpty(rule.ExpectedPublisher))
@@ -7878,18 +9098,27 @@ export function generateWindowsInstallerBatchFile(config: AppConfig): string {
     : '%LOCALAPPDATA%\\ThermSwitch';
 
   const configAclLine = config.settings.lockConfigToProgramData
-    ? `icacls "%CONFIG_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)R" >nul`
+    ? `icacls "%CONFIG_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)R" >nul
+if %errorlevel% neq 0 goto :inst_rollback`
     : `rem User-editable config stored in %LOCALAPPDATA%\\ThermSwitch (strict 128 KB validation enforced on load)`;
 
   const codeSignBlock = config.settings.signInstalledBinary
-    ? `echo [3/6] Signing ThermSwitchG15.exe with local machine-trusted Authenticode certificate...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$subj='CN=ThermSwitch Local Code Signing'; $cert=Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.Subject -eq $subj } | Select-Object -First 1; if (-not $cert) { $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject $subj -CertStoreLocation Cert:\\LocalMachine\\My -NotAfter (Get-Date).AddYears(5); $tmp=Join-Path $env:TEMP 'thermswitch_local.cer'; Export-Certificate -Cert $cert -FilePath $tmp | Out-Null; Import-Certificate -FilePath $tmp -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null; Import-Certificate -FilePath $tmp -CertStoreLocation Cert:\\LocalMachine\\TrustedPublisher | Out-Null; Remove-Item $tmp -Force }; Set-AuthenticodeSignature -FilePath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe') -Certificate $cert | Out-Null"`
-    : `echo [3/6] Local Authenticode signing skipped (disabled in settings)...`;
+    ? `echo [2/6] Validating certificate and Authenticode-signing staged executable...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $subj='CN=ThermSwitch Local Code Signing'; $ekuOid='1.3.6.1.5.5.7.3.3'; $now=Get-Date; $stagedExe=Join-Path $env:STAGE_DIR 'ThermSwitchG15.exe'; if (-not (Test-Path -LiteralPath $stagedExe)) { throw 'Staged executable missing before signing' }; function Test-CodeSignCert($c) { if (-not $c -or -not $c.HasPrivateKey) { return $false }; if ($c.NotBefore -gt $now -or $c.NotAfter -le $now.AddDays(1)) { return $false }; $ekus=$c.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq $ekuOid }; return ($null -ne $ekus) }; $cert=Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.Subject -eq $subj -and (Test-CodeSignCert $_) } | Sort-Object NotAfter -Descending | Select-Object -First 1; if (-not $cert) { $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject $subj -CertStoreLocation Cert:\\LocalMachine\\My -NotAfter $now.AddYears(5); if (-not (Test-CodeSignCert $cert)) { throw 'Generated signing certificate failed suitability check' } }; $cerPath=Join-Path $env:STAGE_DIR 'thermswitch_local.cer'; try { Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null; if (-not (Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq $cert.Thumbprint })) { Import-Certificate -FilePath $cerPath -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null }; if (-not (Get-ChildItem Cert:\\LocalMachine\\TrustedPublisher | Where-Object { $_.Thumbprint -eq $cert.Thumbprint })) { Import-Certificate -FilePath $cerPath -CertStoreLocation Cert:\\LocalMachine\\TrustedPublisher | Out-Null } } finally { if (Test-Path -LiteralPath $cerPath) { Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue } }; $signedOk=$false; $lastErr=''; for($attempt=1; $attempt -le 3; $attempt++){ try { $res=Set-AuthenticodeSignature -FilePath $stagedExe -Certificate $cert -HashAlgorithm SHA256; if ($res -and $res.Status -eq 'Valid') { $signedOk=$true; break }; $lastErr='Set-AuthenticodeSignature returned status ' + ($res.Status); } catch { $lastErr=$_.Exception.Message; if ($_.Exception -isnot [System.IO.IOException] -and $_.Exception -isnot [System.Security.Cryptography.CryptographicException]) { throw } }; if ($attempt -lt 3) { Start-Sleep -Milliseconds 400 } }; if (-not $signedOk) { throw ('Authenticode signing failed: ' + $lastErr) }; $verify=Get-AuthenticodeSignature -FilePath $stagedExe; if (-not $verify -or $verify.Status -ne 'Valid' -or -not $verify.SignerCertificate -or $verify.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw ('Authenticode signature verification failed: status=' + $verify.Status) }"
+if %errorlevel% neq 0 goto :inst_sign_failed`
+    : `echo [2/6] Local Authenticode signing skipped (disabled in settings)...`;
+
+  const verifyInstalledSigLine = config.settings.signInstalledBinary
+    ? `powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $exe=Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'; $v=Get-AuthenticodeSignature -FilePath $exe; if (-not $v -or $v.Status -ne 'Valid') { throw ('Installed signature verification failed: ' + $v.Status) }"
+if %errorlevel% neq 0 goto :inst_rollback`
+    : `rem Signature post-check skipped because signing is disabled`;
 
   const autoStartBlock = config.settings.autoStartAtLogin
     ? `echo [5/6] Registering silent elevated Windows 11 login task (--tray, no UAC prompt on boot)...
 schtasks /Create /F /RL HIGHEST /SC ONLOGON /TN "ThermSwitchG15" /TR "\\"%INSTALL_DIR%\\ThermSwitchG15.exe\\" --tray" >nul
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; Set-ScheduledTask -TaskName 'ThermSwitchG15' -Settings $s | Out-Null } catch {}" >nul 2>&1`
+if %errorlevel% neq 0 goto :inst_rollback
+set "CREATED_TASK=1"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; Set-ScheduledTask -TaskName 'ThermSwitchG15' -Settings $s | Out-Null" >nul 2>&1`
     : `echo [5/6] Login auto-start disabled in settings (skipping scheduled task)...`;
 
   const embeddedCSharp = generateCSharpTrayApp(config).trimEnd();
@@ -7932,72 +9161,129 @@ set "INSTALL_DIR=%ProgramFiles%\\ThermSwitch"
 set "CONFIG_DIR=${configDirExpr}"
 set "START_MENU=%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\ThermSwitch.lnk"
 set "UNINSTALL_KEY=HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ThermSwitchG15"
-set "WORK_DIR=%TEMP%\\ThermSwitchInstall"
-set "USED_TEMP="
+set "STAGE_DIR="
+set "BACKUP_DIR="
+set "IS_UPGRADE=0"
+set "CREATED_SHORTCUT=0"
+set "CREATED_REG=0"
+set "CREATED_TASK=0"
+
+set "STAGE_ID="
+for /f "usebackq delims=" %%S in (\`powershell -NoProfile -Command "[Guid]::NewGuid().ToString('N')"\`) do set "STAGE_ID=%%S"
+if "%STAGE_ID%"=="" goto :inst_stage_failed
+set "STAGE_DIR=%SystemRoot%\\Temp\\ThermSwitchStage_%STAGE_ID%"
+mkdir "%STAGE_DIR%" >nul 2>&1
+if %errorlevel% neq 0 goto :inst_stage_failed
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $it=Get-Item -LiteralPath $env:STAGE_DIR -Force; if ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Staging reparse point rejected' }"
+if %errorlevel% neq 0 goto :inst_stage_failed
+
+icacls "%STAGE_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" >nul
+if %errorlevel% neq 0 goto :inst_stage_failed
+
+set "BACKUP_DIR=%STAGE_DIR%\\backup"
+mkdir "%BACKUP_DIR%" >nul 2>&1
+if not exist "%BACKUP_DIR%" goto :inst_stage_failed
 
 if exist "%SRC_DIR%ThermSwitchG15.cs" goto :inst_use_local
 
-echo Preparing embedded plain-text source files...
-set "USED_TEMP=1"
-if exist "%WORK_DIR%" rmdir /S /Q "%WORK_DIR%" >nul 2>&1
-mkdir "%WORK_DIR%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$lines=[System.IO.File]::ReadAllLines($env:SELF_BAT); $cur=$null; $buf=New-Object System.Collections.Generic.List[string]; $enc=New-Object System.Text.UTF8Encoding($false); foreach($l in $lines){ if($l.StartsWith(':::BEGIN ') -and $l.EndsWith(':::')){ $cur=$l.Substring(9,$l.Length-12); $buf.Clear() } elseif($l -eq ':::END FILE:::'){ if($cur){ [System.IO.File]::WriteAllLines((Join-Path $env:WORK_DIR $cur),$buf.ToArray(),$enc); $cur=$null } } elseif($cur){ $buf.Add($l) } }"
-set "BUILD_CS=%WORK_DIR%\\ThermSwitchG15.cs"
-set "BUILD_JSON=%WORK_DIR%\\apps.json"
-set "BUILD_UNINST=%WORK_DIR%\\Uninstall-ThermSwitchG15.bat"
-if not exist "%BUILD_CS%" goto :inst_extract_failed
+echo Preparing embedded plain-text source files in locked staging folder...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $lines=[System.IO.File]::ReadAllLines($env:SELF_BAT); $cur=$null; $buf=New-Object System.Collections.Generic.List[string]; $enc=New-Object System.Text.UTF8Encoding($false); $allowed=@('ThermSwitchG15.cs','apps.json','Uninstall-ThermSwitchG15.bat'); foreach($l in $lines){ if($l.StartsWith(':::BEGIN ') -and $l.EndsWith(':::')){ $cand=$l.Substring(9,$l.Length-12); if ($allowed -contains $cand) { $cur=$cand; $buf.Clear() } else { throw ('Unexpected embedded entry: ' + $cand) } } elseif($l -eq ':::END FILE:::'){ if($cur){ [System.IO.File]::WriteAllLines((Join-Path $env:STAGE_DIR $cur),$buf.ToArray(),$enc); $cur=$null } } elseif($cur){ $buf.Add($l) } }"
+if %errorlevel% neq 0 goto :inst_extract_failed
 goto :inst_files_ready
 
 :inst_use_local
-echo Using local packaged files from %SRC_DIR%...
-set "BUILD_CS=%SRC_DIR%ThermSwitchG15.cs"
-set "BUILD_JSON=%SRC_DIR%apps.json"
-set "BUILD_UNINST=%SRC_DIR%Uninstall-ThermSwitchG15.bat"
+echo Validating and staging packaged files from %SRC_DIR%...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; function Copy-ValidatedFile($src, $dst, $maxBytes, $isJson) { $it=Get-Item -LiteralPath $src -Force; if ($it.PSIsContainer -or ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw ('Rejected unsafe input: ' + $src) }; if ($it.Length -le 0 -or $it.Length -gt $maxBytes) { throw ('Input size out of bounds: ' + $src) }; if ($isJson) { $raw=[System.IO.File]::ReadAllText($src, (New-Object System.Text.UTF8Encoding($false))); $null = $raw | ConvertFrom-Json }; Copy-Item -LiteralPath $src -Destination $dst -Force }; Copy-ValidatedFile (Join-Path $env:SRC_DIR 'ThermSwitchG15.cs') (Join-Path $env:STAGE_DIR 'ThermSwitchG15.cs') 2097152 $false; $srcJson=Join-Path $env:SRC_DIR 'apps.json'; if (Test-Path -LiteralPath $srcJson) { Copy-ValidatedFile $srcJson (Join-Path $env:STAGE_DIR 'apps.json') 131072 $true }; $srcUn=Join-Path $env:SRC_DIR 'Uninstall-ThermSwitchG15.bat'; if (Test-Path -LiteralPath $srcUn) { Copy-ValidatedFile $srcUn (Join-Path $env:STAGE_DIR 'Uninstall-ThermSwitchG15.bat') 131072 $false }"
+if %errorlevel% neq 0 goto :inst_extract_failed
 
 :inst_files_ready
-taskkill /F /IM ThermSwitchG15.exe >nul 2>&1
-timeout /t 1 /nobreak >nul
-if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
-if not exist "%CONFIG_DIR%" mkdir "%CONFIG_DIR%"
-if not exist "%WORK_DIR%" mkdir "%WORK_DIR%"
-set "BUILD_MANIFEST=%WORK_DIR%\\ThermSwitchG15.manifest"
+set "BUILD_CS=%STAGE_DIR%\\ThermSwitchG15.cs"
+set "BUILD_JSON=%STAGE_DIR%\\apps.json"
+set "BUILD_UNINST=%STAGE_DIR%\\Uninstall-ThermSwitchG15.bat"
+set "BUILD_MANIFEST=%STAGE_DIR%\\ThermSwitchG15.manifest"
+set "STAGE_ICO=%STAGE_DIR%\\ThermSwitch.ico"
+set "STAGE_EXE=%STAGE_DIR%\\ThermSwitchG15.exe"
+if not exist "%BUILD_CS%" goto :inst_extract_failed
 
-echo [1/6] Generating ThermSwitch icon, UAC Admin manifest, and compiling native Windows 11 app...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$m='<?xml version=''1.0'' encoding=''utf-8''?><assembly xmlns=''urn:schemas-microsoft-com:asm.v1'' manifestVersion=''1.0''><assemblyIdentity version=''1.5.0.0'' processorArchitecture=''*'' name=''ThermSwitchG15'' type=''win32''/><trustInfo xmlns=''urn:schemas-microsoft-com:asm.v3''><security><requestedPrivileges><requestedExecutionLevel level=''requireAdministrator'' uiAccess=''false''/></requestedPrivileges></security></trustInfo></assembly>'; $enc=New-Object System.Text.UTF8Encoding($false); [System.IO.File]::WriteAllText($env:BUILD_MANIFEST,$m,$enc)"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.Drawing; $bmp=New-Object System.Drawing.Bitmap(48,48); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.SmoothingMode='AntiAlias'; $g.Clear([System.Drawing.Color]::Transparent); $bg=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(17,24,39)); $g.FillRectangle($bg,2,2,44,44); $pen=New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(37,99,235),3); $g.DrawRectangle($pen,3,3,41,41); $b1=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(59,130,246)); $g.FillRectangle($b1,12,12,24,6); $g.FillRectangle($b1,12,12,6,24); $b2=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(147,197,253)); $g.FillRectangle($b2,22,30,14,6); $g.FillRectangle($b2,30,22,6,14); $w=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(248,250,252)); $g.FillEllipse($w,20,20,8,8); $g.Dispose(); $ico=[System.Drawing.Icon]::FromHandle($bmp.GetHicon()); $fs=[System.IO.File]::Create((Join-Path $env:INSTALL_DIR 'ThermSwitch.ico')); $ico.Save($fs); $fs.Close(); $ico.Dispose(); $bmp.Dispose()" >nul 2>&1
-if exist "%INSTALL_DIR%\\ThermSwitch.ico" goto :inst_compile_with_icon
-"%CSC%" /nologo /target:winexe /optimize+ /win32manifest:"%BUILD_MANIFEST%" /out:"%INSTALL_DIR%\\ThermSwitchG15.exe" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
+echo [1/6] Compiling native Windows 11 app inside isolated staging folder...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $m='<?xml version=''1.0'' encoding=''utf-8''?><assembly xmlns=''urn:schemas-microsoft-com:asm.v1'' manifestVersion=''1.0''><assemblyIdentity version=''1.5.0.0'' processorArchitecture=''*'' name=''ThermSwitchG15'' type=''win32''/><trustInfo xmlns=''urn:schemas-microsoft-com:asm.v3''><security><requestedPrivileges><requestedExecutionLevel level=''requireAdministrator'' uiAccess=''false''/></requestedPrivileges></security></trustInfo></assembly>'; $enc=New-Object System.Text.UTF8Encoding($false); [System.IO.File]::WriteAllText($env:BUILD_MANIFEST,$m,$enc)"
+if %errorlevel% neq 0 goto :inst_build_failed
+
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $bmp=New-Object System.Drawing.Bitmap(48,48); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.SmoothingMode='AntiAlias'; $g.Clear([System.Drawing.Color]::Transparent); $bg=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(17,24,39)); $g.FillRectangle($bg,2,2,44,44); $pen=New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(37,99,235),3); $g.DrawRectangle($pen,3,3,41,41); $b1=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(59,130,246)); $g.FillRectangle($b1,12,12,24,6); $g.FillRectangle($b1,12,12,6,24); $b2=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(147,197,253)); $g.FillRectangle($b2,22,30,14,6); $g.FillRectangle($b2,30,22,6,14); $w=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(248,250,252)); $g.FillEllipse($w,20,20,8,8); $g.Dispose(); $ico=[System.Drawing.Icon]::FromHandle($bmp.GetHicon()); $fs=[System.IO.File]::Create($env:STAGE_ICO); $ico.Save($fs); $fs.Close(); $ico.Dispose(); $bmp.Dispose()" >nul 2>&1
+
+if exist "%STAGE_ICO%" goto :inst_compile_with_icon
+"%CSC%" /nologo /target:winexe /optimize+ /win32manifest:"%BUILD_MANIFEST%" /out:"%STAGE_EXE%" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
 goto :inst_after_compile
 
 :inst_compile_with_icon
-"%CSC%" /nologo /target:winexe /optimize+ /win32icon:"%INSTALL_DIR%\\ThermSwitch.ico" /win32manifest:"%BUILD_MANIFEST%" /out:"%INSTALL_DIR%\\ThermSwitchG15.exe" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
+"%CSC%" /nologo /target:winexe /optimize+ /win32icon:"%STAGE_ICO%" /win32manifest:"%BUILD_MANIFEST%" /out:"%STAGE_EXE%" /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "%BUILD_CS%"
 
 :inst_after_compile
 if %errorlevel% neq 0 goto :inst_build_failed
-
-echo [2/6] Locking Program Files ACLs and installing configuration...
-if exist "%BUILD_JSON%" if not exist "%CONFIG_DIR%\\apps.json" copy /Y "%BUILD_JSON%" "%CONFIG_DIR%\\apps.json" >nul
-if exist "%BUILD_UNINST%" copy /Y "%BUILD_UNINST%" "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat" >nul
-icacls "%INSTALL_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" >nul
-${configAclLine}
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; if (-not (Test-Path -LiteralPath $env:STAGE_EXE)) { exit 1 }; if ((Get-Item -LiteralPath $env:STAGE_EXE).Length -le 0) { exit 1 }"
+if %errorlevel% neq 0 goto :inst_build_failed
 
 ${codeSignBlock}
 
-echo [4/6] Adding Start Menu shortcut and Windows 11 Installed Apps entry...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:START_MENU); $s.TargetPath=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'); $s.WorkingDirectory=$env:INSTALL_DIR; $s.IconLocation=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe') + ',0'; $s.Save()"
+if exist "%INSTALL_DIR%\\ThermSwitchG15.exe" set "IS_UPGRADE=1"
+if "%IS_UPGRADE%"=="1" echo [3/6] Mode: Upgrading existing ThermSwitch installation (backup + transactional replace)...
+if "%IS_UPGRADE%"=="0" echo [3/6] Mode: Fresh ThermSwitch installation...
+
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath $env:INSTALL_DIR) { $it=Get-Item -LiteralPath $env:INSTALL_DIR -Force; if ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Install directory cannot be a reparse point' } }; $procs=Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue; if ($procs) { $procs | Stop-Process -Force -ErrorAction SilentlyContinue; $deadline=(Get-Date).AddSeconds(6); while ((Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }; if (Get-Process -Name 'ThermSwitchG15' -ErrorAction SilentlyContinue) { throw 'Timed out waiting for running ThermSwitchG15.exe to exit' } }; $targetExe=Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'; if (Test-Path -LiteralPath $targetExe) { $unlocked=$false; for($i=0; $i -lt 15; $i++){ try { $fs=[System.IO.File]::Open($targetExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); $fs.Close(); $unlocked=$true; break } catch { Start-Sleep -Milliseconds 200 } }; if (-not $unlocked) { throw 'Existing ThermSwitchG15.exe is locked by another process' } }"
+if %errorlevel% neq 0 goto :inst_lock_failed
+
+if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
+if %errorlevel% neq 0 goto :inst_replace_prep_failed
+if not exist "%CONFIG_DIR%" mkdir "%CONFIG_DIR%"
+if %errorlevel% neq 0 goto :inst_replace_prep_failed
+
+if not "%IS_UPGRADE%"=="1" goto :inst_skip_backup
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; foreach($f in @('ThermSwitchG15.exe','ThermSwitch.ico','Uninstall-ThermSwitchG15.bat')) { $p=Join-Path $env:INSTALL_DIR $f; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $env:BACKUP_DIR $f) -Force } }; if (-not (Test-Path -LiteralPath (Join-Path $env:BACKUP_DIR 'ThermSwitchG15.exe'))) { throw 'Backup verification failed' }"
+if %errorlevel% neq 0 goto :inst_replace_prep_failed
+
+:inst_skip_backup
+
+echo [4/6] Installing verified executable, locking Program Files ACLs, and preserving configuration...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; function Install-Atomic($src, $dstDir, $name) { if (-not (Test-Path -LiteralPath $src)) { return }; $dst=Join-Path $dstDir $name; $tmp=Join-Path $dstDir ($name + '.new'); Copy-Item -LiteralPath $src -Destination $tmp -Force; Move-Item -LiteralPath $tmp -Destination $dst -Force }; Install-Atomic $env:STAGE_EXE $env:INSTALL_DIR 'ThermSwitchG15.exe'; Install-Atomic $env:STAGE_ICO $env:INSTALL_DIR 'ThermSwitch.ico'; Install-Atomic $env:BUILD_UNINST $env:INSTALL_DIR 'Uninstall-ThermSwitchG15.bat'; if (-not (Test-Path -LiteralPath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'))) { throw 'Installed executable missing after copy' }"
+if %errorlevel% neq 0 goto :inst_rollback
+
+${verifyInstalledSigLine}
+
+if not exist "%BUILD_JSON%" goto :inst_skip_config_copy
+if exist "%CONFIG_DIR%\\apps.json" goto :inst_skip_config_copy
+copy /Y "%BUILD_JSON%" "%CONFIG_DIR%\\apps.json" >nul
+if %errorlevel% neq 0 goto :inst_rollback
+
+:inst_skip_config_copy
+
+icacls "%INSTALL_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" >nul
+if %errorlevel% neq 0 goto :inst_rollback
+${configAclLine}
+
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:START_MENU); $s.TargetPath=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'); $s.WorkingDirectory=$env:INSTALL_DIR; $s.IconLocation=(Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe') + ',0'; $s.Save()"
+if %errorlevel% neq 0 goto :inst_rollback
+set "CREATED_SHORTCUT=1"
+
 reg add "%UNINSTALL_KEY%" /v "DisplayName" /t REG_SZ /d "ThermSwitch (Dell G15 5511)" /f >nul
+if %errorlevel% neq 0 goto :inst_rollback
+set "CREATED_REG=1"
 reg add "%UNINSTALL_KEY%" /v "Publisher" /t REG_SZ /d "ThermSwitch Standalone" /f >nul
+if %errorlevel% neq 0 goto :inst_rollback
 reg add "%UNINSTALL_KEY%" /v "DisplayVersion" /t REG_SZ /d "1.5.0" /f >nul
+if %errorlevel% neq 0 goto :inst_rollback
 reg add "%UNINSTALL_KEY%" /v "DisplayIcon" /t REG_SZ /d "%INSTALL_DIR%\\ThermSwitchG15.exe,0" /f >nul
+if %errorlevel% neq 0 goto :inst_rollback
 reg add "%UNINSTALL_KEY%" /v "InstallLocation" /t REG_SZ /d "%INSTALL_DIR%" /f >nul
+if %errorlevel% neq 0 goto :inst_rollback
 reg add "%UNINSTALL_KEY%" /v "UninstallString" /t REG_SZ /d "\\"%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat\\"" /f >nul
+if %errorlevel% neq 0 goto :inst_rollback
 
 ${autoStartBlock}
 
 echo [6/6] Launching ThermSwitch desktop window (minimizes cleanly to system tray)...
 start "" "%INSTALL_DIR%\\ThermSwitchG15.exe"
 timeout /t 1 /nobreak >nul
-if exist "%WORK_DIR%" rmdir /S /Q "%WORK_DIR%" >nul 2>&1
+if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
 
 echo.
 tasklist /FI "IMAGENAME eq ThermSwitchG15.exe" 2>nul | find /I "ThermSwitchG15.exe" >nul
@@ -8018,9 +9304,17 @@ pause
 endlocal
 exit /b 1
 
+:inst_stage_failed
+echo [ERROR] Could not initialize ACL-locked staging directory in %%SystemRoot%%\\Temp.
+if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
+echo.
+pause
+endlocal
+exit /b 1
+
 :inst_extract_failed
-echo [ERROR] Failed to extract embedded source files into %WORK_DIR%.
-echo Check antivirus or write permissions for your %%TEMP%% folder and try again.
+echo [ERROR] Failed to validate or extract installation source files into staging.
+if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
 echo.
 pause
 endlocal
@@ -8028,12 +9322,78 @@ exit /b 1
 
 :inst_build_failed
 echo.
-echo [ERROR] Native C# compilation failed (see compiler message above).
-if exist "%WORK_DIR%" rmdir /S /Q "%WORK_DIR%" >nul 2>&1
+echo [ERROR] Native C# compilation failed (existing installation left untouched).
+if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
 echo.
 pause
 endlocal
-exit /b 1
+exit /b 2
+
+:inst_sign_failed
+echo.
+echo [ERROR] Authenticode signing or signature verification failed (existing installation left untouched).
+if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
+echo.
+pause
+endlocal
+exit /b 3
+
+:inst_lock_failed
+echo.
+echo [ERROR] Existing ThermSwitchG15.exe could not be stopped or remains locked (no files overwritten).
+if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
+echo.
+pause
+endlocal
+exit /b 4
+
+:inst_replace_prep_failed
+echo.
+echo [ERROR] Failed to prepare install directories or backup before replacement.
+if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
+echo.
+pause
+endlocal
+exit /b 5
+
+:inst_rollback
+echo.
+echo [ERROR] Installation step failed. Rolling back changes...
+if "%IS_UPGRADE%"=="1" goto :inst_rollback_upgrade
+
+if "%CREATED_TASK%"=="1" schtasks /Delete /TN "ThermSwitchG15" /F >nul 2>&1
+if "%CREATED_REG%"=="1" reg delete "%UNINSTALL_KEY%" /f >nul 2>&1
+if "%CREATED_SHORTCUT%"=="1" if exist "%START_MENU%" del /F /Q "%START_MENU%" >nul 2>&1
+if exist "%INSTALL_DIR%\\ThermSwitchG15.exe" del /F /Q "%INSTALL_DIR%\\ThermSwitchG15.exe" >nul 2>&1
+if exist "%INSTALL_DIR%\\ThermSwitchG15.exe.new" del /F /Q "%INSTALL_DIR%\\ThermSwitchG15.exe.new" >nul 2>&1
+if exist "%INSTALL_DIR%\\ThermSwitch.ico" del /F /Q "%INSTALL_DIR%\\ThermSwitch.ico" >nul 2>&1
+if exist "%INSTALL_DIR%\\ThermSwitch.ico.new" del /F /Q "%INSTALL_DIR%\\ThermSwitch.ico.new" >nul 2>&1
+if exist "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat" del /F /Q "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat" >nul 2>&1
+if exist "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat.new" del /F /Q "%INSTALL_DIR%\\Uninstall-ThermSwitchG15.bat.new" >nul 2>&1
+if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
+echo [ROLLBACK] Fresh installation rolled back cleanly (user configuration preserved).
+echo.
+pause
+endlocal
+exit /b 5
+
+:inst_rollback_upgrade
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; foreach($f in @('ThermSwitchG15.exe','ThermSwitch.ico','Uninstall-ThermSwitchG15.bat')) { $bak=Join-Path $env:BACKUP_DIR $f; if (Test-Path -LiteralPath $bak) { Copy-Item -LiteralPath $bak -Destination (Join-Path $env:INSTALL_DIR $f) -Force } }; Get-ChildItem -LiteralPath $env:INSTALL_DIR -Filter '*.new' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath (Join-Path $env:INSTALL_DIR 'ThermSwitchG15.exe'))) { throw 'Restored executable missing' }"
+if %errorlevel% neq 0 goto :inst_rollback_failed
+if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
+echo [ROLLBACK] Previous working installation restored from backup.
+echo.
+pause
+endlocal
+exit /b 5
+
+:inst_rollback_failed
+echo [CRITICAL] Automatic rollback could not restore all files!
+echo Recoverable backup preserved at: %BACKUP_DIR%
+echo.
+pause
+endlocal
+exit /b 6
 
 :::BEGIN ThermSwitchG15.cs:::
 ${embeddedCSharp}
@@ -8118,7 +9478,7 @@ exit /b 0
 
 export function generatePowerShellScript(config: AppConfig): string {
   const { settings, rules } = config;
-  const activeRules = rules.filter((r) => r.enabled);
+  const activeRules = rules.filter((r) => r.enabled && !r.invalidRestrictionReason);
 
   const quietHex = getWmiHexForPreset('quiet', settings.wmiTable);
   const balancedHex = getWmiHexForPreset('balanced', settings.wmiTable);
@@ -8130,10 +9490,10 @@ export function generatePowerShellScript(config: AppConfig): string {
       ? activeRules
           .map(
             (r) =>
-              `    '${escapePowerShellString(r.executable.toLowerCase())}' = @{ Launch = '${r.targetPreset}'; Exit = '${r.exitPreset}' } # ${r.name.replace(/[\r\n]/g, ' ')}`
+              `    @{ Exe = '${escapePowerShellString(r.executable.toLowerCase())}'; MatchPath = '${escapePowerShellString((r.matchPath ?? '').toLowerCase())}'; RequireExactPath = $${r.requireExactPath ? 'true' : 'false'}; ExpectedPublisher = '${escapePowerShellString(r.expectedPublisher ?? '')}'; Launch = '${r.targetPreset}'; Exit = '${r.exitPreset}' } # ${r.name.replace(/[\r\n]/g, ' ')}`
           )
           .join('\n')
-      : "    # 'blender.exe' = @{ Launch = 'performance'; Exit = 'quiet' }";
+      : "    # @{ Exe = 'blender.exe'; MatchPath = ''; RequireExactPath = $false; ExpectedPublisher = ''; Launch = 'performance'; Exit = 'quiet' }";
 
   const batteryHelper =
     settings.skipOnBattery || settings.instantAcPowerReaction
@@ -8217,8 +9577,177 @@ $DellThermalCodes = @{
     'g_mode'      = ${gModeHex}
 }
 
-$WatchedApps = @{
+$WatchedApps = @(
 ${rulesEntries}
+)
+
+$script:PublisherCache = @{}
+
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class ThermSwitchProcHelper {
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000u;
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr hProcess, uint flags, StringBuilder sb, ref uint size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr h);
+    public static string GetPath(int pid) {
+        if (pid <= 0) return "";
+        IntPtr h = IntPtr.Zero;
+        try {
+            h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (h != IntPtr.Zero) {
+                uint cap = 1024u;
+                var sb = new StringBuilder((int)cap);
+                if (QueryFullProcessImageName(h, 0u, sb, ref cap)) return sb.ToString();
+                if (Marshal.GetLastWin32Error() == 122) {
+                    cap = 32768u;
+                    sb = new StringBuilder((int)cap);
+                    if (QueryFullProcessImageName(h, 0u, sb, ref cap)) return sb.ToString();
+                }
+            }
+        } catch {} finally { if (h != IntPtr.Zero) { try { CloseHandle(h); } catch {} } }
+        return "";
+    }
+}
+"@ -ErrorAction Stop | Out-Null
+} catch {}
+
+function Normalize-WinPath([string]$RawPath, [bool]$RejectTraversal = $false) {
+    if ([string]::IsNullOrWhiteSpace($RawPath)) { return '' }
+    $s = $RawPath.Trim().Trim('"', "'").Trim().Replace('/', '\\')
+    if (-not $s) { return '' }
+    if ($s -match '^(?i)\\\\\\\\[?.]\\\\UNC\\\\') { $s = '\\\\' + $s.Substring(8) }
+    elseif ($s -match '^(?i)\\\\\\\\[?.]\\\\[a-z]:') { $s = $s.Substring(4) }
+    if ($s -match '[<>"|?*\\x00-\\x1f]') { return '' }
+    $isDrive = ($s -match '^[a-zA-Z]:\\\\')
+    $isUnc = $s.StartsWith('\\\\')
+    if (-not $isDrive -and -not $isUnc) { return '' }
+    if ($isDrive -and $s.IndexOf(':', 2) -ge 0) { return '' }
+    if ($isUnc -and $s.IndexOf(':') -ge 0) { return '' }
+    if ($RejectTraversal -and ($s.Split('\\') -contains '..')) { return '' }
+    try {
+        $full = [System.IO.Path]::GetFullPath($s)
+        if ($full.Length -eq 3 -and $full[1] -eq ':' -and $full[2] -eq '\\') { return $full }
+        return $full.TrimEnd('\\')
+    } catch { return '' }
+}
+
+function Normalize-PublisherText([string]$Raw) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
+    return ([regex]::Replace($Raw.Trim(), '\\s+', ' '))
+}
+
+function Get-ProcessImagePath($ProcessObj) {
+    if ($null -eq $ProcessObj) { return '' }
+    try {
+        if ('ThermSwitchProcHelper' -as [type]) {
+            $p = [ThermSwitchProcHelper]::GetPath([int]$ProcessObj.Id)
+            if ($p) { return $p }
+        }
+    } catch {}
+    try {
+        if ($ProcessObj.Path) { return [string]$ProcessObj.Path }
+    } catch {}
+    try {
+        $cim = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = " + [int]$ProcessObj.Id) -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cim -and $cim.ExecutablePath) { return [string]$cim.ExecutablePath }
+    } catch {}
+    return ''
+}
+
+function Test-RulePathMatch($Rule, [string]$CandidatePath) {
+    if ($Rule.HasInvalidRestriction) { return $false }
+    $normCand = Normalize-WinPath $CandidatePath $false
+    if (-not $normCand) { return $false }
+    $candFile = [System.IO.Path]::GetFileName($normCand)
+    if ($candFile -ine $Rule.Exe) { return $false }
+    if (-not $Rule.MatchPath) { return (-not $Rule.RequireExactPath) }
+    $normRule = Normalize-WinPath $Rule.MatchPath $true
+    if (-not $normRule -or $normRule.Length -gt 220) { return $false }
+    if ($normRule.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ([System.IO.Path]::GetFileName($normRule) -ine $Rule.Exe) { return $false }
+        return ($normCand -ieq $normRule)
+    }
+    if ($Rule.RequireExactPath) {
+        $expected = [System.IO.Path]::Combine($normRule, $Rule.Exe)
+        return ($normCand -ieq $expected)
+    }
+    $candDir = Normalize-WinPath ([System.IO.Path]::GetDirectoryName($normCand)) $false
+    if (-not $candDir) { return $false }
+    if ($candDir -ieq $normRule) { return $true }
+    $prefix = if ($normRule.EndsWith('\\')) { $normRule } else { $normRule + '\\' }
+    return $candDir.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-FastFileFingerprint([string]$FullPath) {
+    $fs = $null
+    $sha = $null
+    try {
+        $fs = [System.IO.FileStream]::new($FullPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $len = [long]$fs.Length
+        $lenBytes = [System.BitConverter]::GetBytes($len)
+        [void]$sha.TransformBlock($lenBytes, 0, $lenBytes.Length, $null, 0)
+        if ($len -le 1048576L) {
+            $buf = New-Object byte[] 16384
+            while (($r = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+                [void]$sha.TransformBlock($buf, 0, $r, $null, 0)
+            }
+        } else {
+            $head = New-Object byte[] 65536
+            $headRead = $fs.Read($head, 0, $head.Length)
+            if ($headRead -gt 0) { [void]$sha.TransformBlock($head, 0, $headRead, $null, 0) }
+            $stride = New-Object byte[] 16384
+            $span = $len - $stride.Length
+            for ($i = 1; $i -le 8; $i++) {
+                $pos = [long](($span * $i) / 9L)
+                [void]$fs.Seek($pos, [System.IO.SeekOrigin]::Begin)
+                $r = $fs.Read($stride, 0, $stride.Length)
+                if ($r -gt 0) { [void]$sha.TransformBlock($stride, 0, $r, $null, 0) }
+            }
+            $tailPos = [Math]::Max(0L, $len - 65536L)
+            [void]$fs.Seek($tailPos, [System.IO.SeekOrigin]::Begin)
+            $tailRead = $fs.Read($head, 0, $head.Length)
+            if ($tailRead -gt 0) { [void]$sha.TransformBlock($head, 0, $tailRead, $null, 0) }
+        }
+        [void]$sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        return [Convert]::ToBase64String($sha.Hash)
+    } catch { return '' } finally {
+        if ($null -ne $sha) { $sha.Dispose() }
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+}
+
+function Test-RulePublisherMatch([string]$FullPath, [string]$ExpectedPublisher) {
+    $normExpected = Normalize-PublisherText $ExpectedPublisher
+    if (-not $normExpected) { return $true }
+    $normPath = Normalize-WinPath $FullPath $false
+    if (-not $normPath -or -not (Test-Path -LiteralPath $normPath)) { return $false }
+    try {
+        $fi = Get-Item -LiteralPath $normPath -ErrorAction Stop
+        $fp = Get-FastFileFingerprint $normPath
+        if (-not $fp) { return $false }
+        $key = ($normPath.ToLowerInvariant() + '|' + $fi.CreationTimeUtc.Ticks + '|' + $fi.LastWriteTimeUtc.Ticks + '|' + $fi.Length + '|' + $fp)
+        $now = [DateTime]::UtcNow.Ticks
+        $cached = $script:PublisherCache[$key]
+        if ($null -ne $cached -and ($now - $cached.Ts) -le ([TimeSpan]::FromSeconds(60).Ticks)) {
+            if (-not $cached.Valid) { return $false }
+            return ($cached.Pub -ieq $normExpected)
+        }
+        $sig = Get-AuthenticodeSignature -FilePath $normPath -ErrorAction Stop
+        $valid = ($null -ne $sig -and $sig.Status -eq 'Valid' -and $null -ne $sig.SignerCertificate)
+        $pub = if ($valid) { Normalize-PublisherText ($sig.SignerCertificate.GetNameInfo('SimpleName', $false)) } else { '' }
+        if ($script:PublisherCache.Count -gt 512) { $script:PublisherCache.Clear() }
+        $script:PublisherCache[$key] = @{ Valid = $valid; Pub = $pub; Ts = $now }
+        if (-not $valid -or -not $pub) { return $false }
+        return ($pub -ieq $normExpected)
+    } catch { return $false }
 }
 
 $ExternalConfigPath = Join-Path ${settings.lockConfigToProgramData ? '$env:ProgramData' : '$env:LOCALAPPDATA'} 'ThermSwitch\\apps.json'
@@ -8237,12 +9766,89 @@ if (Test-Path $ExternalConfigPath) {
                 if ($cfg.settings.batteryFallbackPreset) { $BatteryFallbackPreset = $cfg.settings.batteryFallbackPreset }
                 if ($cfg.settings.batteryIdlePreset) { $BatteryIdlePreset = $cfg.settings.batteryIdlePreset }
             }
-            if ($cfg.apps) {
-                $WatchedApps = @{}
-                foreach ($app in $cfg.apps) {
-                    if ($app.enabled -and $app.executable) {
-                        $WatchedApps[$app.executable.ToLowerInvariant()] = @{ Launch = $app.targetPreset; Exit = $app.exitPreset }
+            if ($null -ne $cfg.PSObject.Properties['apps']) {
+                if ($cfg.apps -is [System.Array]) {
+                    $maxAppRules = 256
+                    $loadedTotal = 0
+                    $excessTotal = 0
+                    $nextRules = @()
+                    foreach ($app in $cfg.apps) {
+                        if ($null -eq $app -or -not $app.executable) { continue }
+                        if ($loadedTotal -ge $maxAppRules) {
+                            $excessTotal++
+                            continue
+                        }
+                        $loadedTotal++
+                        $enabledProp = $app.PSObject.Properties['enabled']
+                        $appEnabled = $true
+                        if ($null -ne $enabledProp -and $null -ne $app.enabled) {
+                            if ($app.enabled -is [bool]) { $appEnabled = [bool]$app.enabled }
+                            elseif ($app.enabled -is [string] -and $app.enabled.Trim() -match '^(?i)(true|false)$') { $appEnabled = ($app.enabled.Trim() -ieq 'true') }
+                            else { $appEnabled = $false }
+                        }
+                        if (-not $appEnabled) { continue }
+
+                        $exeLower = ([string]$app.executable).Trim().ToLowerInvariant()
+                        $reqExactProp = $app.PSObject.Properties['requireExactPath']
+                        $reqExact = $false
+                        if ($null -ne $reqExactProp -and $null -ne $app.requireExactPath) {
+                            if ($app.requireExactPath -is [bool]) {
+                                $reqExact = [bool]$app.requireExactPath
+                            } elseif ($app.requireExactPath -is [string] -and $app.requireExactPath.Trim() -match '^(?i)(true|false)$') {
+                                $reqExact = ($app.requireExactPath.Trim() -ieq 'true')
+                            } else {
+                                Write-Warning ("Rejected ThermSwitch rule '{0}': malformed requireExactPath boolean value" -f $app.executable)
+                                continue
+                            }
+                        }
+
+                        $matchProp = $app.PSObject.Properties['matchPath']
+                        $rawMatch = ''
+                        if ($null -ne $matchProp -and $null -ne $app.matchPath) {
+                            if ($app.matchPath -isnot [string]) {
+                                Write-Warning ("Rejected ThermSwitch rule '{0}': malformed matchPath type" -f $app.executable)
+                                continue
+                            }
+                            $rawMatch = [string]$app.matchPath
+                            if ($rawMatch.Length -gt 0 -and $rawMatch.Trim().Length -eq 0) {
+                                Write-Warning ("Rejected ThermSwitch rule '{0}': whitespace-only matchPath restriction" -f $app.executable)
+                                continue
+                            }
+                            $rawMatch = $rawMatch.Trim()
+                        }
+
+                        $normMatch = ''
+                        if ($rawMatch) {
+                            $normMatch = Normalize-WinPath $rawMatch $true
+                            if (-not $normMatch -or $normMatch.Length -gt 220) {
+                                Write-Warning ("Rejected ThermSwitch rule '{0}': invalid or overlength matchPath restriction" -f $app.executable)
+                                continue
+                            }
+                            if ($normMatch.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase) -and ([System.IO.Path]::GetFileName($normMatch) -ine $exeLower)) {
+                                Write-Warning ("Rejected ThermSwitch rule '{0}': full path filename does not match executable" -f $app.executable)
+                                continue
+                            }
+                        } elseif ($reqExact) {
+                            Write-Warning ("Rejected ThermSwitch rule '{0}': requireExactPath enabled without matchPath" -f $app.executable)
+                            continue
+                        }
+
+                        $nextRules += @{
+                            Exe = $exeLower
+                            MatchPath = $normMatch
+                            RequireExactPath = $reqExact
+                            ExpectedPublisher = if ($app.expectedPublisher) { [string]$app.expectedPublisher } else { '' }
+                            HasInvalidRestriction = $false
+                            Launch = [string]$app.targetPreset
+                            Exit = [string]$app.exitPreset
+                        }
                     }
+                    $WatchedApps = $nextRules
+                    if ($excessTotal -gt 0) {
+                        Write-Warning ("ThermSwitch configuration exceeds {0} rule limit; {1} excess rule(s) ignored." -f $maxAppRules, $excessTotal)
+                    }
+                } else {
+                    Write-Warning "Ignored malformed 'apps' entry in external configuration (expected JSON array)."
                 }
             }
         }
@@ -8305,11 +9911,23 @@ function Apply-G15Profile([string]$Preset) {
 function Sync-G15Profile {
     param([switch]$SkipLaunchGrace)
 
-    $running = Get-Process | ForEach-Object { ($_.ProcessName + '.exe').ToLowerInvariant() }
+    $runningProcs = Get-Process -ErrorAction SilentlyContinue
     $matched = @()
-    foreach ($proc in $running) {
-        if ($WatchedApps.ContainsKey($proc)) {
-            $matched += $WatchedApps[$proc]
+    foreach ($proc in $runningProcs) {
+        $exe = ($proc.ProcessName + '.exe').ToLowerInvariant()
+        $resolvedPath = $null
+        foreach ($rule in $WatchedApps) {
+            if ($rule.Exe -ne $exe) { continue }
+            $needsPath = [bool]($rule.MatchPath -or $rule.RequireExactPath -or $rule.ExpectedPublisher)
+            if ($needsPath) {
+                if ($null -eq $resolvedPath) {
+                    $resolvedPath = Get-ProcessImagePath $proc
+                }
+                if (-not $resolvedPath) { continue }
+                if (-not (Test-RulePathMatch $rule $resolvedPath)) { continue }
+                if ($rule.ExpectedPublisher -and -not (Test-RulePublisherMatch $resolvedPath $rule.ExpectedPublisher)) { continue }
+            }
+            $matched += $rule
         }
     }
 

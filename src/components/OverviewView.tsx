@@ -18,7 +18,9 @@ import {
   formatRpm,
   formatTrayTooltip,
   getWindowsPowerModeLabel,
+  isRuleSimulatedRunning,
   PresetResolution,
+  RunningProcessInput,
 } from '../utils/presetEngine';
 import {
   buildSparklinePaths,
@@ -31,7 +33,7 @@ import { PresetLabel } from './PresetLabel';
 interface OverviewViewProps {
   rules: AppRule[];
   settings: WatcherSettings;
-  runningExecutables: string[];
+  runningExecutables: RunningProcessInput[];
   onBattery: boolean;
   manualOverride: ThermalPreset | null;
   autoSwitchPaused: boolean;
@@ -53,7 +55,7 @@ interface OverviewViewProps {
   onToggleOverlay: () => void;
   onToggleGModeKey: () => void;
   onToggleAutoSwitchPaused: () => void;
-  onToggleProcess: (executable: string) => void;
+  onToggleProcess: (rule: AppRule) => void;
   onStopAllProcesses: () => void;
   onSetOnBattery: (value: boolean) => void;
   onSelectManualProfile: (preset: ThermalPreset | null) => void;
@@ -100,7 +102,6 @@ export function OverviewView({
   const [trayHoverVisible, setTrayHoverVisible] = useState(false);
   const enabledRules = rules.filter((r) => r.enabled);
   const footprint = estimateFootprint(settings);
-  const runningSet = new Set(runningExecutables.map((e) => e.toLowerCase()));
   const trayTooltipText = formatTrayTooltip(displayedPreset, sensors);
   const cooldownTarget = pendingExitPreset ?? settings.idlePreset;
   const gModeButtonLabel =
@@ -552,7 +553,7 @@ export function OverviewView({
                 </thead>
                 <tbody className="divide-y divide-[#1A2234]">
                   {enabledRules.map((rule) => {
-                    const isRunning = runningSet.has(rule.executable.toLowerCase());
+                    const isRunning = isRuleSimulatedRunning(rule, runningExecutables);
                     return (
                       <tr
                         key={rule.id}
@@ -591,7 +592,7 @@ export function OverviewView({
                         <td className="py-3 pl-3 pr-6 text-right">
                           <button
                             type="button"
-                            onClick={() => onToggleProcess(rule.executable)}
+                            onClick={() => onToggleProcess(rule)}
                             aria-label={
                               isRunning
                                 ? `Stop simulated ${rule.name}`

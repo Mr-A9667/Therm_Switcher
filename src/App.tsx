@@ -30,11 +30,15 @@ import {
   computeThermalSnapshot,
   evaluateTempAutoBoost,
   loadStoredConfig,
+  reconcileRunningEntriesAfterRuleEdit,
+  removeDeletedRuleFromRunning,
   resolveActivePreset,
   resolveExitTargetPreset,
+  RunningProcessInput,
   saveStoredConfig,
   shouldStartLaunchGrace,
   TempAutoBoostState,
+  toggleRuleSimulatedProcess,
 } from './utils/presetEngine';
 import { matchesKeyboardEvent } from './utils/hotkeyParser';
 import { PRESET_ACCENTS } from './utils/presetVisuals';
@@ -80,7 +84,7 @@ export default function App() {
   const [overlayOpen, setOverlayOpen] = useState(false);
 
   // Local simulator state
-  const [runningExecutables, setRunningExecutables] = useState<string[]>([]);
+  const [runningExecutables, setRunningExecutables] = useState<RunningProcessInput[]>([]);
   const [onBattery, setOnBattery] = useState(false);
   const [manualOverride, setManualOverride] = useState<ThermalPreset | null>(null);
   const [autoSwitchPaused, setAutoSwitchPaused] = useState(false);
@@ -564,47 +568,52 @@ export default function App() {
     autoSwitchPaused,
   ]);
 
-  const handleToggleProcess = (executable: string) => {
-    const lower = executable.toLowerCase();
-    const isCurrentlyRunning = runningExecutables.some((e) => e.toLowerCase() === lower);
+  const applyExitTransitionForIdle = (exitedRule: AppRule | undefined, nextRules: AppRule[], nextRunning: RunningProcessInput[]) => {
+    const nextResolution = resolveActivePreset({
+      runningExecutables: nextRunning,
+      rules: nextRules,
+      settings: config.settings,
+      onBattery,
+      manualOverride,
+      autoSwitchPaused,
+      pausedHeldPreset,
+      lastIdleReturnPreset,
+    });
 
-    if (isCurrentlyRunning) {
-      const nextRunning = runningExecutables.filter((e) => e.toLowerCase() !== lower);
-      const exitedRule = config.rules.find((r) => r.executable.toLowerCase() === lower);
-      const nextResolution = resolveActivePreset({
-        runningExecutables: nextRunning,
-        rules: config.rules,
-        settings: config.settings,
-        onBattery,
-        manualOverride,
-        autoSwitchPaused,
-        pausedHeldPreset,
-        lastIdleReturnPreset,
-      });
+    if (!nextResolution.isAppActive && inLaunchGrace) {
+      cancelLaunchGrace();
+      return;
+    }
 
-      if (!nextResolution.isAppActive && inLaunchGrace) {
-        // Exited before Launch Grace Delay completed: cancel cleanly with zero profile switch or exit cooldown
-        cancelLaunchGrace();
-      } else if (manualOverride === null && !autoSwitchPaused && resolution.isAppActive && !nextResolution.isAppActive) {
-        const exitTarget = resolveExitTargetPreset(exitedRule, config.settings);
-        if (exitTarget === null) {
-          // Auto-revert disabled or per-app rule is "keep": hold current profile
-          setLastIdleReturnPreset(resolution.activePreset);
-          setCooldownRemaining(0);
-          setCooldownHeldPreset(null);
-          setPendingExitPreset(null);
-        } else {
-          setLastIdleReturnPreset(exitTarget);
-          if (resolution.activePreset !== exitTarget && config.settings.exitCooldownSeconds > 0) {
-            setCooldownHeldPreset(resolution.activePreset);
-            setPendingExitPreset(exitTarget);
-            setCooldownRemaining(config.settings.exitCooldownSeconds);
-          }
+    if (manualOverride === null && !autoSwitchPaused && resolution.isAppActive && !nextResolution.isAppActive) {
+      const exitTarget = resolveExitTargetPreset(exitedRule, config.settings);
+      if (exitTarget === null) {
+        setLastIdleReturnPreset(resolution.activePreset);
+        setCooldownRemaining(0);
+        setCooldownHeldPreset(null);
+        setPendingExitPreset(null);
+      } else {
+        setLastIdleReturnPreset(exitTarget);
+        if (resolution.activePreset !== exitTarget && config.settings.exitCooldownSeconds > 0) {
+          setCooldownHeldPreset(resolution.activePreset);
+          setPendingExitPreset(exitTarget);
+          setCooldownRemaining(config.settings.exitCooldownSeconds);
         }
       }
+    }
+  };
+
+  const handleToggleProcess = (rule: AppRule) => {
+    const { nextRunning, stopped } = toggleRuleSimulatedProcess({
+      rule,
+      runningEntries: runningExecutables,
+    });
+
+    if (stopped) {
+      const exitedRule = resolution.winningRule ?? rule;
+      applyExitTransitionForIdle(exitedRule, config.rules, nextRunning);
       setRunningExecutables(nextRunning);
     } else {
-      const nextRunning = [...runningExecutables, executable];
       const nextResolution = resolveActivePreset({
         runningExecutables: nextRunning,
         rules: config.rules,
@@ -650,7 +659,7 @@ export default function App() {
     }
 
     if (manualOverride === null && !autoSwitchPaused && resolution.isAppActive) {
-      const primaryRule = resolution.matchedRules[0];
+      const primaryRule = resolution.winningRule ?? resolution.matchedRules[0];
       const exitTarget = resolveExitTargetPreset(primaryRule, config.settings);
       if (exitTarget === null) {
         setLastIdleReturnPreset(resolution.activePreset);
@@ -707,13 +716,30 @@ export default function App() {
   };
 
   const handleSaveRule = (draft: Omit<AppRule, 'id'>, editingId?: string) => {
-    setConfig((prev) => {
-      if (editingId) {
-        return {
-          ...prev,
-          rules: prev.rules.map((r) => (r.id === editingId ? { ...draft, id: editingId } : r)),
-        };
+    if (editingId) {
+      const previousRule = config.rules.find((r) => r.id === editingId);
+      const updatedRule: AppRule = { ...draft, id: editingId };
+      const nextRules = config.rules.map((r) => (r.id === editingId ? updatedRule : r));
+      if (previousRule) {
+        const nextRunning = reconcileRunningEntriesAfterRuleEdit(
+          previousRule,
+          updatedRule,
+          nextRules,
+          runningExecutables
+        );
+        if (nextRunning.length !== runningExecutables.length) {
+          applyExitTransitionForIdle(resolution.winningRule ?? previousRule, nextRules, nextRunning);
+          setRunningExecutables(nextRunning);
+        }
       }
+      setConfig((prev) => ({
+        ...prev,
+        rules: prev.rules.map((r) => (r.id === editingId ? { ...draft, id: editingId } : r)),
+      }));
+      return;
+    }
+
+    setConfig((prev) => {
       const newRule: AppRule = {
         ...draft,
         id: `rule-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -726,6 +752,14 @@ export default function App() {
   };
 
   const handleToggleRule = (id: string) => {
+    const target = config.rules.find((r) => r.id === id);
+    if (target?.invalidRestrictionReason) return;
+    const nextRules = config.rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r));
+    if (target && target.enabled) {
+      const nextRunning = removeDeletedRuleFromRunning(target, nextRules, runningExecutables);
+      applyExitTransitionForIdle(resolution.winningRule ?? target, nextRules, nextRunning);
+      setRunningExecutables(nextRunning);
+    }
     setConfig((prev) => ({
       ...prev,
       rules: prev.rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)),
@@ -748,10 +782,11 @@ export default function App() {
 
   const handleDeleteRule = (id: string) => {
     const target = config.rules.find((r) => r.id === id);
+    const nextRules = config.rules.filter((r) => r.id !== id);
     if (target) {
-      setRunningExecutables((curr) =>
-        curr.filter((e) => e.toLowerCase() !== target.executable.toLowerCase())
-      );
+      const nextRunning = removeDeletedRuleFromRunning(target, nextRules, runningExecutables);
+      applyExitTransitionForIdle(resolution.winningRule ?? target, nextRules, nextRunning);
+      setRunningExecutables(nextRunning);
     }
     setConfig((prev) => ({
       ...prev,

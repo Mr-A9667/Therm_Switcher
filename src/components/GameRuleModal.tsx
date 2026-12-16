@@ -40,6 +40,7 @@ export function GameRuleModal({
   const [expectedPublisher, setExpectedPublisher] = useState('');
   const [targetPreset, setTargetPreset] = useState<ThermalPreset>(defaultPreset);
   const [exitPreset, setExitPreset] = useState<ExitReturnChoice>('default');
+  const [confirmRepair, setConfirmRepair] = useState(false);
   const [enabled, setEnabled] = useState(true);
   const [errors, setErrors] = useState<{
     name?: string;
@@ -52,6 +53,7 @@ export function GameRuleModal({
 
   useEffect(() => {
     if (!isOpen) return;
+    setConfirmRepair(false);
     if (editingRule) {
       setName(editingRule.name);
       setExecutable(editingRule.executable);
@@ -60,7 +62,7 @@ export function GameRuleModal({
       setExpectedPublisher(editingRule.expectedPublisher ?? '');
       setTargetPreset(editingRule.targetPreset);
       setExitPreset(editingRule.exitPreset);
-      setEnabled(editingRule.enabled);
+      setEnabled(editingRule.invalidRestrictionReason ? editingRule.intendedEnabled === true : editingRule.enabled);
     } else {
       setName('');
       setExecutable('');
@@ -89,7 +91,7 @@ export function GameRuleModal({
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
     const validation = validateAppRule(
-      { name, executable, matchPath, requireExactPath, expectedPublisher },
+      { name, executable, matchPath, requireExactPath, expectedPublisher, confirmRepair },
       existingRules,
       editingRule?.id
     );
@@ -196,6 +198,7 @@ export function GameRuleModal({
               value={matchPath}
               onChange={(e) => {
                 setMatchPath(e.target.value);
+                setConfirmRepair(false);
                 if (errors.matchPath) setErrors((prev) => ({ ...prev, matchPath: undefined }));
               }}
               placeholder="e.g. C:\Program Files\Unity\Hub\Editor"
@@ -217,6 +220,7 @@ export function GameRuleModal({
                 checked={requireExactPath}
                 onChange={(e) => {
                   setRequireExactPath(e.target.checked);
+                  setConfirmRepair(false);
                   if (errors.matchPath) setErrors((prev) => ({ ...prev, matchPath: undefined }));
                 }}
                 className="h-3.5 w-3.5 rounded border-[#475569] bg-[#0B0F17] accent-[#3B82F6]"
@@ -301,6 +305,15 @@ export function GameRuleModal({
             Uses stock Dell G15 5511 BIOS profiles only—never overrides BIOS settings or overclocks.
           </p>
 
+          {editingRule?.invalidRestrictionReason && (
+            <label className="flex items-start gap-2 text-sm text-[#FBBF24]">
+              <input type="checkbox" checked={confirmRepair} onChange={e => setConfirmRepair(e.target.checked)} className="mt-1" />
+              <span>
+                {editingRule.invalidRestrictionReason}. I want to replace the invalid restriction
+                with the settings shown above{!matchPath ? ' (any folder)' : ''}.
+              </span>
+            </label>
+          )}
           <label className="flex cursor-pointer items-center gap-2.5 pt-1">
             <input
               id="rule-enabled"

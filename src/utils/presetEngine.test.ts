@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   normalizeExecutableName,
   normalizeMatchPath,
+  normalizeWindowsPath,
+  isWindowsPathUnderDirectory,
   validateAppRule,
   resolveActivePreset,
   resolveExitTargetPreset,
@@ -13,11 +15,28 @@ import {
   getWindowsPowerModeLabel,
   shouldStartLaunchGrace,
   verifyExecutableIdentity,
+  matchesRunningEntry,
+  createSimulatedProcessForRule,
+  isRuleSimulatedRunning,
+  toggleRuleSimulatedProcess,
+  removeDeletedRuleFromRunning,
+  reconcileRunningEntriesAfterRuleEdit,
+  getSimulatedProcessTarget,
   buildBiosHealthCheckReport,
   evaluateTempAutoBoost,
   evaluateLockScreenAutoQuiet,
 } from './presetEngine';
 import { AppRule, DEFAULT_SETTINGS, PRESET_ORDER } from '../types';
+import { generateAppsJsonConfig, generateCSharpTrayApp, generatePowerShellScript } from './scriptGenerator';
+import { STORAGE_KEY, loadStoredConfig, saveStoredConfig } from './presetEngine';
+
+test('H4: reject whitespace-only paths but accept an absent or empty folder', () => {
+  const draft = { name: 'Demo', executable: 'demo.exe' };
+  for (const matchPath of [undefined, '', 'C:/Games']) {
+    assert.ok(validateAppRule({ ...draft, matchPath }, []).valid);
+  }
+  assert.ok(validateAppRule({ ...draft, matchPath: '  \t ' }, []).errors.matchPath);
+});
 
 const sampleRules: AppRule[] = [
   {
@@ -302,6 +321,267 @@ test('exact executable path & Authenticode publisher anti-spoofing verification 
     ),
     false
   );
+
+  // Substring-based publisher impersonation or partial match is rejected
+  assert.equal(
+    verifyExecutableIdentity(
+      lockedRule,
+      'C:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe',
+      'Fake CD PROJEKT S.A. Wrapper'
+    ),
+    false
+  );
+  assert.equal(
+    verifyExecutableIdentity(
+      lockedRule,
+      'C:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe',
+      'CD PROJEKT'
+    ),
+    false
+  );
+
+  // Exact publisher match is case-insensitive and whitespace-normalized
+  assert.equal(
+    verifyExecutableIdentity(
+      lockedRule,
+      'c:/games/cyberpunk 2077/bin/x64/cyberpunk2077.exe',
+      '  cd   projekt  s.a. '
+    ),
+    true
+  );
+});
+
+test('Finding 6.2: normalized Windows path matching enforces directory boundaries and rejects unresolved/spoofed paths', () => {
+  const dirRule: AppRule = {
+    id: 'r-dir',
+    name: 'My Game',
+    executable: 'game.exe',
+    matchPath: 'C:\\Games\\Game',
+    requireExactPath: false,
+    targetPreset: 'performance',
+    exitPreset: 'default',
+    enabled: true,
+  };
+
+  const exeRule: AppRule = {
+    id: 'r-exe',
+    name: 'Exact File Rule',
+    executable: 'game.exe',
+    matchPath: 'C:\\Games\\Game\\game.exe',
+    requireExactPath: false,
+    targetPreset: 'performance',
+    exitPreset: 'default',
+    enabled: true,
+  };
+
+  // Exact executable & valid child-directory matches
+  assert.equal(verifyExecutableIdentity(dirRule, 'C:\\Games\\Game\\game.exe'), true);
+  assert.equal(verifyExecutableIdentity(dirRule, 'C:\\Games\\Game\\bin\\win64\\game.exe'), true);
+  assert.equal(verifyExecutableIdentity(exeRule, 'C:\\Games\\Game\\game.exe'), true);
+  assert.equal(verifyExecutableIdentity(exeRule, 'C:\\Games\\Game\\sub\\game.exe'), false);
+
+  // Similar-prefix directory and unrelated substring rejection
+  assert.equal(verifyExecutableIdentity(dirRule, 'C:\\Games\\GameFake\\game.exe'), false);
+  assert.equal(verifyExecutableIdentity(dirRule, 'D:\\Backup\\C\\Games\\Game\\game.exe'), false);
+  assert.equal(verifyExecutableIdentity(dirRule, 'C:\\Temp\\Games\\Game\\game.exe'), false);
+
+  // Case-insensitive, trailing separators, mixed separators, and extended-length prefixes
+  assert.equal(verifyExecutableIdentity(dirRule, 'c:/games/GAME/Bin/GAME.EXE'), true);
+  assert.equal(
+    verifyExecutableIdentity(
+      { ...dirRule, matchPath: 'C:/Games/Game/' },
+      '\\\\?\\C:\\Games\\Game\\game.exe'
+    ),
+    true
+  );
+  assert.equal(
+    isWindowsPathUnderDirectory('\\\\srv\\share\\Games\\MyGame\\bin', '//srv/share/Games/MyGame/'),
+    true
+  );
+  assert.equal(
+    isWindowsPathUnderDirectory('\\\\srv\\share\\Games\\MyGameFake', '\\\\srv\\share\\Games\\MyGame'),
+    false
+  );
+
+  // Invalid and unresolved paths must not match restricted rules
+  assert.equal(verifyExecutableIdentity(dirRule, 'game.exe'), false);
+  assert.equal(matchesRunningEntry(dirRule, 'game.exe'), false);
+  assert.equal(verifyExecutableIdentity(dirRule, ''), false);
+  assert.equal(verifyExecutableIdentity(dirRule, 'C:\\Games\\Game\\game.exe:ads'), false);
+  assert.equal(verifyExecutableIdentity(dirRule, 'C:\\Games\\Game\\..\\GameFake\\game.exe'), false);
+  assert.equal(normalizeWindowsPath('C:\\Games\\..\\Windows', { rejectTraversal: true }), undefined);
+  assert.equal(normalizeWindowsPath('relative\\path\\game.exe'), undefined);
+
+  // Rule validation rejects relative paths and traversal
+  const relErr = validateAppRule(
+    { name: 'Rel', executable: 'game.exe', matchPath: 'Games\\Game' },
+    sampleRules
+  );
+  assert.equal(relErr.valid, false);
+  assert.match(relErr.errors.matchPath ?? '', /rooted Windows/i);
+});
+
+test('P1-10: simulator refuses publisher-restricted rules without verified synthetic publisher identity', () => {
+  const pubRule: AppRule = {
+    id: 'r-pub',
+    name: 'Cyberpunk Signed',
+    executable: 'Cyberpunk2077.exe',
+    matchPath: 'C:\\Games\\Cyberpunk 2077\\bin\\x64',
+    requireExactPath: true,
+    expectedPublisher: 'CD PROJEKT S.A.',
+    targetPreset: 'g_mode',
+    exitPreset: 'quiet',
+    enabled: true,
+  };
+
+  const pubOnlyRule: AppRule = {
+    id: 'r-pub-only',
+    name: 'Blender Signed',
+    executable: 'blender.exe',
+    expectedPublisher: 'Blender Foundation',
+    targetPreset: 'performance',
+    exitPreset: 'quiet',
+    enabled: true,
+  };
+
+  // String-only entries (with or without path) represent unknown publisher and MUST NOT activate publisher-restricted rules
+  assert.equal(matchesRunningEntry(pubRule, 'Cyberpunk2077.exe'), false);
+  assert.equal(matchesRunningEntry(pubRule, 'C:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe'), false);
+  assert.equal(matchesRunningEntry(pubOnlyRule, 'blender.exe'), false);
+
+  // Explicit unknown or untrusted markers MUST NOT activate even if simulatedPublisher string matches
+  assert.equal(
+    matchesRunningEntry(pubRule, {
+      target: 'C:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe',
+      simulatedPublisher: 'CD PROJEKT S.A.',
+      publisherTrust: 'unknown',
+    }),
+    false
+  );
+  assert.equal(
+    matchesRunningEntry(pubRule, {
+      target: 'C:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe',
+      simulatedPublisher: 'CD PROJEKT S.A.',
+      publisherTrust: 'untrusted',
+    }),
+    false
+  );
+
+  // Only explicit synthetic-verified identity with matching path & exact publisher activates
+  const syntheticSim = createSimulatedProcessForRule(pubRule);
+  assert.equal(syntheticSim.publisherTrust, 'synthetic-verified');
+  assert.equal(matchesRunningEntry(pubRule, syntheticSim), true);
+
+  const resolved = resolveActivePreset({
+    runningExecutables: ['C:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe'],
+    rules: [pubRule],
+    settings: DEFAULT_SETTINGS,
+    onBattery: false,
+  });
+  assert.equal(resolved.isAppActive, false);
+  assert.equal(resolved.activePreset, 'balanced');
+
+  const resolvedVerified = resolveActivePreset({
+    runningExecutables: [syntheticSim],
+    rules: [pubRule],
+    settings: DEFAULT_SETTINGS,
+    onBattery: false,
+  });
+  assert.equal(resolvedVerified.isAppActive, true);
+  assert.equal(resolvedVerified.activePreset, 'g_mode');
+  assert.match(resolvedVerified.reason, /synthetic publisher identity/i);
+});
+
+test('P1-12: simulator state stays consistent across identical exes in different dirs, overlapping rules, disabled rules, deletion, and exit', () => {
+  const launcherA: AppRule = {
+    id: 'r-la',
+    name: 'Launcher Game A',
+    executable: 'launcher.exe',
+    matchPath: 'C:\\Games\\GameA',
+    targetPreset: 'performance',
+    exitPreset: 'quiet',
+    enabled: true,
+  };
+  const launcherB: AppRule = {
+    id: 'r-lb',
+    name: 'Launcher Tool B',
+    executable: 'launcher.exe',
+    matchPath: 'D:\\Tools\\ToolB',
+    targetPreset: 'balanced',
+    exitPreset: 'balanced',
+    enabled: true,
+  };
+  const overlapBlenderBase: AppRule = {
+    id: 'r-blend-base',
+    name: 'Blender Any',
+    executable: 'blender.exe',
+    targetPreset: 'balanced',
+    exitPreset: 'quiet',
+    enabled: true,
+  };
+  const overlapBlenderExact: AppRule = {
+    id: 'r-blend-exact',
+    name: 'Blender Studio',
+    executable: 'blender.exe',
+    matchPath: 'C:\\Program Files\\Blender',
+    requireExactPath: true,
+    targetPreset: 'g_mode',
+    exitPreset: 'keep',
+    enabled: true,
+  };
+  const disabledRule: AppRule = {
+    id: 'r-disabled',
+    name: 'Disabled Launcher',
+    executable: 'launcher.exe',
+    targetPreset: 'g_mode',
+    exitPreset: 'default',
+    enabled: false,
+  };
+
+  const rules = [launcherA, launcherB, overlapBlenderBase, overlapBlenderExact, disabledRule];
+
+  // 1. Identical executables in different folders toggle & display independently
+  const step1 = toggleRuleSimulatedProcess({ rule: launcherA, runningEntries: [] });
+  assert.equal(step1.stopped, false);
+  assert.equal(isRuleSimulatedRunning(launcherA, step1.nextRunning), true);
+  assert.equal(isRuleSimulatedRunning(launcherB, step1.nextRunning), false);
+  assert.equal(isRuleSimulatedRunning(disabledRule, step1.nextRunning), false);
+
+  const step2 = toggleRuleSimulatedProcess({ rule: launcherB, runningEntries: step1.nextRunning });
+  assert.equal(isRuleSimulatedRunning(launcherA, step2.nextRunning), true);
+  assert.equal(isRuleSimulatedRunning(launcherB, step2.nextRunning), true);
+
+  // Stopping launcherA leaves launcherB running
+  const step3 = toggleRuleSimulatedProcess({ rule: launcherA, runningEntries: step2.nextRunning });
+  assert.equal(step3.stopped, true);
+  assert.equal(isRuleSimulatedRunning(launcherA, step3.nextRunning), false);
+  assert.equal(isRuleSimulatedRunning(launcherB, step3.nextRunning), true);
+
+  // 2. Overlapping rules: starting exact Blender activates both base & exact; winningRule determines exit preset; stopping base clears shared running entry
+  const blendStart = toggleRuleSimulatedProcess({ rule: overlapBlenderExact, runningEntries: [] });
+  assert.equal(isRuleSimulatedRunning(overlapBlenderExact, blendStart.nextRunning), true);
+  assert.equal(isRuleSimulatedRunning(overlapBlenderBase, blendStart.nextRunning), true);
+
+  const blendRes = resolveActivePreset({
+    runningExecutables: blendStart.nextRunning,
+    rules,
+    settings: { ...DEFAULT_SETTINGS, overlapProtection: true },
+    onBattery: false,
+  });
+  assert.equal(blendRes.activePreset, 'g_mode');
+  assert.equal(blendRes.winningRule?.id, overlapBlenderExact.id);
+
+  const blendStopViaBase = toggleRuleSimulatedProcess({ rule: overlapBlenderBase, runningEntries: blendStart.nextRunning });
+  assert.equal(blendStopViaBase.stopped, true);
+  assert.equal(isRuleSimulatedRunning(overlapBlenderExact, blendStopViaBase.nextRunning), false);
+  assert.equal(isRuleSimulatedRunning(overlapBlenderBase, blendStopViaBase.nextRunning), false);
+
+  // 3. Deleting a rule only removes entries not still watched by remaining enabled rules
+  const bothRunning = [...step2.nextRunning, ...blendStart.nextRunning];
+  const afterDeleteA = removeDeletedRuleFromRunning(launcherA, [launcherB, overlapBlenderBase, overlapBlenderExact], bothRunning);
+  assert.equal(isRuleSimulatedRunning(launcherA, afterDeleteA), false);
+  assert.equal(isRuleSimulatedRunning(launcherB, afterDeleteA), true);
+  assert.equal(isRuleSimulatedRunning(overlapBlenderExact, afterDeleteA), true);
 });
 
 test('buildBiosHealthCheckReport reports read-only Dell G15 5511 BIOS WMI, SetGMode, RPM, path check, and SHA-256 status', () => {
@@ -591,5 +871,271 @@ test('evaluateLockScreenAutoQuiet only quiets when cool, keeps cooling when lock
   });
   assert.equal(renderLocked.action, 'none');
   assert.equal(renderLocked.nextLockQuietActive, false);
+});
+
+test('Phase 1A.1 (E & F): mismatched exe/full-path rejected, repeated invalid toggles do not orphan entries, and editing active rules reconciles state', () => {
+  // Correction E: validateAppRule rejects mismatched executable vs full .exe matchPath
+  const mismatchValidation = validateAppRule(
+    {
+      name: 'Mismatch Test',
+      executable: 'demo.exe',
+      matchPath: 'C:\\Games\\other.exe',
+      requireExactPath: false,
+    },
+    sampleRules
+  );
+  assert.equal(mismatchValidation.valid, false);
+  assert.match(mismatchValidation.errors.matchPath ?? '', /filename must match/i);
+
+  const matchingValidation = validateAppRule(
+    {
+      name: 'Exact File Match',
+      executable: 'demo.exe',
+      matchPath: 'C:\\Games\\DEMO.EXE',
+      requireExactPath: true,
+    },
+    sampleRules
+  );
+  assert.equal(matchingValidation.valid, true);
+
+  // Mismatched rule constructed outside validation cannot insert orphaned entries on repeated toggles
+  const mismatchedRule: AppRule = {
+    id: 'r-mismatch',
+    name: 'Mismatched Rule',
+    executable: 'demo.exe',
+    matchPath: 'C:\\Games\\other.exe',
+    targetPreset: 'performance',
+    exitPreset: 'quiet',
+    enabled: true,
+  };
+  assert.equal(getSimulatedProcessTarget(mismatchedRule), '');
+  const toggle1 = toggleRuleSimulatedProcess({ rule: mismatchedRule, runningEntries: [] });
+  const toggle2 = toggleRuleSimulatedProcess({ rule: mismatchedRule, runningEntries: toggle1.nextRunning });
+  assert.equal(toggle1.nextRunning.length, 0);
+  assert.equal(toggle2.nextRunning.length, 0);
+  assert.equal(isRuleSimulatedRunning(mismatchedRule, toggle2.nextRunning), false);
+
+  // Correction F: editing an active rule reconciles orphaned entries while preserving overlapping valid rules
+  const baseRule: AppRule = {
+    id: 'r-base',
+    name: 'Blender Base',
+    executable: 'blender.exe',
+    targetPreset: 'balanced',
+    exitPreset: 'quiet',
+    enabled: true,
+  };
+  const studioOld: AppRule = {
+    id: 'r-studio',
+    name: 'Blender Studio',
+    executable: 'blender.exe',
+    matchPath: 'C:\\Program Files\\Blender',
+    requireExactPath: true,
+    targetPreset: 'g_mode',
+    exitPreset: 'keep',
+    enabled: true,
+  };
+  const studioMoved: AppRule = {
+    ...studioOld,
+    matchPath: 'D:\\Apps\\Blender',
+  };
+
+  const started = toggleRuleSimulatedProcess({ rule: studioOld, runningEntries: [] }).nextRunning;
+  assert.equal(started.length, 1);
+
+  // When overlapping baseRule is still active, editing studioOld -> studioMoved preserves the running entry for baseRule
+  const keptForOverlap = reconcileRunningEntriesAfterRuleEdit(
+    studioOld,
+    studioMoved,
+    [baseRule, studioMoved],
+    started
+  );
+  assert.equal(keptForOverlap.length, 1);
+  assert.equal(isRuleSimulatedRunning(studioMoved, keptForOverlap), false);
+  assert.equal(isRuleSimulatedRunning(baseRule, keptForOverlap), true);
+
+  // When no other enabled rule matches, editing studioOld -> studioMoved removes the orphaned entry
+  const prunedWhenNoOverlap = reconcileRunningEntriesAfterRuleEdit(
+    studioOld,
+    studioMoved,
+    [studioMoved],
+    started
+  );
+  assert.equal(prunedWhenNoOverlap.length, 0);
+  assert.equal(isRuleSimulatedRunning(studioMoved, prunedWhenNoOverlap), false);
+});
+
+test('Phase 1A.2 (G4): loadStoredConfig & export preserve malformed restrictions without weakening and support legacy boolean strings', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  let mockPayload = JSON.stringify({
+    rules: [
+      {
+        id: 'r-ok',
+        name: 'Clean Rule',
+        executable: 'clean.exe',
+        targetPreset: 'performance',
+        exitPreset: 'default',
+        enabled: true,
+      },
+      {
+        id: 'r-legacy-bool',
+        name: 'Legacy Bool',
+        executable: 'legacy.exe',
+        matchPath: 'C:\\Games\\Legacy',
+        requireExactPath: 'true',
+        targetPreset: 'g_mode',
+        exitPreset: 'quiet',
+        enabled: 'true',
+      },
+      {
+        id: 'r-bad-bool-num',
+        name: 'Bad Bool Num',
+        executable: 'badnum.exe',
+        requireExactPath: 1,
+        targetPreset: 'g_mode',
+        exitPreset: 'quiet',
+        enabled: true,
+      },
+      {
+        id: 'r-bad-bool-str',
+        name: 'Bad Bool Str',
+        executable: 'badstr.exe',
+        matchPath: 'C:\\Games\\Scoped',
+        requireExactPath: 'invalid',
+        targetPreset: 'g_mode',
+        exitPreset: 'quiet',
+        enabled: 'false',
+      },
+      {
+        id: 'r-ws-path',
+        name: 'Whitespace Path',
+        executable: 'wspath.exe',
+        matchPath: '   ',
+        targetPreset: 'g_mode',
+        exitPreset: 'quiet',
+        enabled: true,
+      },
+      {
+        id: 'r-type-path',
+        name: 'NonString Path',
+        executable: 'typepath.exe',
+        matchPath: 12345,
+        targetPreset: 'g_mode',
+        exitPreset: 'quiet',
+        enabled: true,
+      },
+      {
+        id: 'r-trav-path',
+        name: 'Traversal Path',
+        executable: 'trav.exe',
+        matchPath: 'C:\\Games\\..\\Windows',
+        targetPreset: 'g_mode',
+        exitPreset: 'quiet',
+        enabled: true,
+      },
+    ],
+    settings: DEFAULT_SETTINGS,
+  });
+
+  try {
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => (key === STORAGE_KEY ? mockPayload : null),
+        setItem: (_: string, value: string) => { mockPayload = value; },
+      },
+    };
+
+    let loaded = loadStoredConfig();
+    for (let i = 0; i < 2; i++) {
+      saveStoredConfig(loaded);
+      loaded = loadStoredConfig();
+    }
+    const byExe = new Map(loaded.rules.map((r) => [r.executable, r]));
+
+    assert.equal(byExe.get('clean.exe')?.enabled, true);
+    assert.equal(byExe.get('clean.exe')?.matchPath, undefined);
+    assert.equal(byExe.get('clean.exe')?.requireExactPath, false);
+
+    assert.equal(byExe.get('legacy.exe')?.enabled, true);
+    assert.equal(byExe.get('legacy.exe')?.requireExactPath, true);
+
+    for (const badExe of ['badnum.exe', 'badstr.exe', 'wspath.exe', 'typepath.exe', 'trav.exe']) {
+      const bad = byExe.get(badExe);
+      assert.ok(bad, `Missing loaded rule for ${badExe}`);
+      assert.equal(bad!.enabled, false, `${badExe} must be disabled on load`);
+      assert.ok(bad!.invalidRestrictionReason, `${badExe} must record invalidRestrictionReason`);
+    }
+
+    assert.equal(byExe.get('badnum.exe')?.intendedEnabled, true);
+    assert.equal(byExe.get('badstr.exe')?.intendedEnabled, false);
+
+    // H2: even a direct enable attempt cannot bypass the invalid marker.
+    const forced = { ...loaded, rules: loaded.rules.filter(r => r.invalidRestrictionReason)
+      .map(r => ({ ...r, enabled: true })) };
+    for (const rule of forced.rules) {
+      assert.deepEqual(toggleRuleSimulatedProcess({ rule, runningEntries: [] }).nextRunning, []);
+    }
+    assert.ok(JSON.parse(generateAppsJsonConfig(forced)).apps.every((a: AppRule) => !a.enabled));
+    for (const artifact of [generateCSharpTrayApp(forced), generatePowerShellScript(forced)]) {
+      assert.doesNotMatch(artifact, /(?:badnum|badstr|wspath|typepath|trav)\.exe/);
+    }
+
+    // Invalid rules must NEVER activate in simulator even when matching processes run
+    const res = resolveActivePreset({
+      runningExecutables: [
+        'badnum.exe',
+        'C:\\Games\\Scoped\\badstr.exe',
+        'wspath.exe',
+        'typepath.exe',
+        'C:\\Windows\\trav.exe',
+      ],
+      rules: forced.rules,
+      settings: DEFAULT_SETTINGS,
+      onBattery: false,
+    });
+    assert.equal(res.isAppActive, false);
+    assert.equal(res.activePreset, 'balanced');
+
+    // Exported apps.json must preserve malformed restrictions without converting them into active unrestricted rules
+    const exported = JSON.parse(generateAppsJsonConfig(loaded));
+    const exportedByExe = new Map<string, Record<string, unknown>>(
+      exported.apps.map((a: Record<string, unknown>) => [String(a.executable), a])
+    );
+    assert.equal(exportedByExe.get('badnum.exe')?.intendedEnabled, true);
+    assert.equal(exportedByExe.get('badstr.exe')?.intendedEnabled, false);
+    assert.equal(exportedByExe.get('badnum.exe')?.enabled, false);
+    assert.equal(exportedByExe.get('badnum.exe')?.requireExactPath, 1);
+    assert.equal(exportedByExe.get('badstr.exe')?.enabled, false);
+    assert.equal(exportedByExe.get('badstr.exe')?.requireExactPath, 'invalid');
+    assert.equal(exportedByExe.get('wspath.exe')?.enabled, false);
+    assert.equal(exportedByExe.get('wspath.exe')?.matchPath, '   ');
+    assert.equal(exportedByExe.get('typepath.exe')?.enabled, false);
+    assert.equal(exportedByExe.get('typepath.exe')?.matchPath, 12345);
+
+    // The invalid number cannot be displayed in the path input. An ordinary edit
+    // of the empty fallback must not silently accept an unrestricted rule.
+    const original = byExe.get('typepath.exe')!;
+    const draft = { name: 'Renamed', executable: original.executable, matchPath: '' };
+    assert.equal(validateAppRule(draft, loaded.rules, original.id).valid, false);
+    const repaired = validateAppRule({ ...draft, matchPath: 'C:/Fixed', confirmRepair: true }, loaded.rules, original.id);
+    assert.ok(repaired.valid);
+    saveStoredConfig({ ...loaded, rules: [{
+      id: original.id, ...draft, matchPath: repaired.normalizedMatchPath,
+      enabled: original.intendedEnabled === true, targetPreset: original.targetPreset, exitPreset: original.exitPreset,
+    }] });
+    const [fixed] = loadStoredConfig().rules;
+    assert.equal(fixed.invalidRestrictionReason, undefined);
+    assert.equal(fixed.rawMatchPathValue, undefined);
+    assert.equal(fixed.intendedEnabled, undefined);
+    assert.equal(fixed.matchPath, repaired.normalizedMatchPath);
+    assert.equal(fixed.enabled, true);
+    assert.equal(exportedByExe.get('trav.exe')?.enabled, false);
+    assert.equal(exportedByExe.get('trav.exe')?.matchPath, 'C:\\Games\\..\\Windows');
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
 });
 

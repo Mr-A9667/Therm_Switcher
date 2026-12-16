@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   generateAllArtifacts,
   generateAppsJsonConfig,
@@ -11,6 +15,7 @@ import {
   PACKAGE_FOLDER_NAME,
 } from './scriptGenerator';
 import { computeCrc32 } from './zipBuilder';
+import { loadStoredConfig, STORAGE_KEY } from './presetEngine';
 import { AppConfig, DEFAULT_SETTINGS, SEED_APP_RULES } from '../types';
 
 const baseConfig: AppConfig = {
@@ -209,7 +214,16 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(cs.includes('static class SecuritySelfCheck'));
   assert.ok(cs.includes('VerifyInstallLocation'));
   assert.ok(cs.includes('ComputeSha256Hex'));
-  assert.ok(cs.includes('X509Certificate.CreateFromSignedFile'));
+  assert.ok(cs.includes('WinVerifyTrust'));
+  assert.ok(cs.includes('WTHelperProvDataFromStateData'));
+  assert.ok(cs.includes('WTHelperGetProvCertFromChain'));
+  assert.ok(cs.includes('WTD_STATEACTION_CLOSE'));
+  assert.ok(cs.includes('GetNameInfo(X509NameType.SimpleName, false)'));
+  assert.equal(cs.includes('X509Certificate.CreateFromSignedFile'), false);
+  assert.equal(cs.includes('subject.IndexOf("CN="'), false);
+  assert.ok(cs.includes('QueryFullProcessImageName'));
+  assert.ok(cs.includes('PROCESS_QUERY_LIMITED_INFORMATION = 0x1000u'));
+  assert.ok(cs.includes('MatchesExecutablePath'));
   assert.ok(cs.includes('MatchesExpectedPublisher'));
   assert.ok(cs.includes('RequireExactPath'));
   assert.ok(cs.includes('apps.json.bak'));
@@ -342,7 +356,7 @@ test('Self-contained Windows 11 Installer auto-elevates via UAC, generates Therm
 
   assert.ok(batchHeader.includes('Start-Process -FilePath $env:SELF_BAT -Verb RunAs'));
   assert.ok(batchHeader.includes('ThermSwitch.ico'));
-  assert.ok(batchHeader.includes('/win32icon:"%INSTALL_DIR%\\ThermSwitch.ico"'));
+  assert.ok(batchHeader.includes('/win32icon:"%STAGE_ICO%"'));
   assert.ok(batchHeader.includes('/win32manifest:"%BUILD_MANIFEST%"'));
   assert.ok(batchHeader.includes("level=''requireAdministrator''"));
   assert.ok(batchHeader.includes('"1.5.0"'));
@@ -452,10 +466,664 @@ test('C# app includes assembly metadata, cached G-Mode support probing, UTF-8 no
   assert.ok(cs.includes('if (!rawOk && !_lastInvokeTransportFault)'));
   assert.ok(cs.includes('private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);'));
   assert.ok(cs.includes('File.ReadAllText(_appsJsonPath, Utf8NoBom)'));
-  assert.ok(cs.includes('File.WriteAllText(tmpPath, serialized, Utf8NoBom)'));
+  assert.ok(cs.includes('byte[] bytes = Utf8NoBom.GetBytes(serialized)'));
+  assert.ok(cs.includes('File.WriteAllBytes(stage, entry.Value)'));
   assert.ok(cs.includes('private const long MaxDiagLogBytes = 65536;'));
   assert.ok(cs.includes('Path.Combine(configDir, "thermswitch.log")'));
   assert.ok(cs.includes('CultureInfo.InvariantCulture'));
   assert.ok(cs.includes('AppendDiagLog("BIOS switch -> "'));
+});
+
+test('Finding 8.1: Installer stages compilation and signing before stopping app, checks cert suitability, supports backup/rollback, and has valid batch labels', () => {
+  const installer = generateWindowsInstallerBatchFile(baseConfig);
+  const payloadStart = installer.indexOf(':::BEGIN ThermSwitchG15.cs:::');
+  const batchHeader = installer.slice(0, payloadStart);
+
+  // Uses unique ACL-locked staging directory under %SystemRoot%\Temp, never user-writable %TEMP%\ThermSwitchInstall
+  assert.equal(batchHeader.includes('%TEMP%\\ThermSwitchInstall'), false);
+  assert.equal(batchHeader.includes("$env:TEMP 'thermswitch_local.cer'"), false);
+  assert.ok(batchHeader.includes('%SystemRoot%\\Temp\\ThermSwitchStage_%STAGE_ID%'));
+  assert.ok(batchHeader.includes('icacls "%STAGE_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"'));
+  assert.ok(batchHeader.includes('ReparsePoint'));
+
+  // Compile + sign + signature verification strictly precede process termination and InstallDir replacement
+  const compileIdx = batchHeader.indexOf('"%CSC%"');
+  const signIdx = batchHeader.indexOf('Set-AuthenticodeSignature');
+  const sigVerifyIdx = batchHeader.indexOf('$verify=Get-AuthenticodeSignature');
+  const stopProcIdx = batchHeader.indexOf('Stop-Process -Force');
+  const backupIdx = batchHeader.indexOf(':inst_skip_backup');
+  const installAtomicIdx = batchHeader.indexOf('Install-Atomic');
+  const rollbackIdx = batchHeader.indexOf(':inst_rollback');
+  const rollbackUpgradeIdx = batchHeader.indexOf(':inst_rollback_upgrade');
+  const rollbackFailedIdx = batchHeader.indexOf(':inst_rollback_failed');
+
+  assert.ok(compileIdx > 0 && signIdx > compileIdx, 'Signing must occur after staged compilation');
+  assert.ok(sigVerifyIdx > signIdx, 'Authenticode verification must occur after signing');
+  assert.ok(stopProcIdx > sigVerifyIdx, 'Existing app must not be terminated before compile & sign verification succeed');
+  assert.ok(backupIdx > stopProcIdx, 'Upgrade backup must happen after stopping existing process');
+  assert.ok(installAtomicIdx > backupIdx, 'Atomic replacement must happen after backup');
+  assert.ok(rollbackIdx > installAtomicIdx);
+  assert.ok(rollbackUpgradeIdx > rollbackIdx);
+  assert.ok(rollbackFailedIdx > rollbackUpgradeIdx);
+
+  // Certificate suitability checks, bounded retries, and non-zero failure exits
+  assert.ok(batchHeader.includes('HasPrivateKey'));
+  assert.ok(batchHeader.includes('1.3.6.1.5.5.7.3.3'));
+  assert.ok(batchHeader.includes('for($attempt=1; $attempt -le 3; $attempt++)'));
+  assert.ok(batchHeader.includes('if %errorlevel% neq 0 goto :inst_sign_failed'));
+  assert.ok(batchHeader.includes('exit /b 3'));
+  assert.ok(batchHeader.includes('exit /b 6'));
+  assert.ok(batchHeader.includes('if exist "%CONFIG_DIR%\\apps.json" goto :inst_skip_config_copy'));
+
+  // Every goto target in the batch header must correspond to a defined :label
+  const definedLabels = new Set(
+    [...batchHeader.matchAll(/^:([A-Za-z0-9_]+)/gm)].map((m) => m[1].toLowerCase())
+  );
+  for (const m of batchHeader.matchAll(/\bgoto\s+:([A-Za-z0-9_]+)/gi)) {
+    assert.ok(
+      definedLabels.has(m[1].toLowerCase()),
+      `Missing batch label :${m[1]} referenced by goto`
+    );
+  }
+
+  // Disabled signing setting skips signing cleanly
+  const unsignedInstaller = generateWindowsInstallerBatchFile({
+    ...baseConfig,
+    settings: { ...baseConfig.settings, signInstalledBinary: false },
+  });
+  const unsignedHeader = unsignedInstaller.slice(0, unsignedInstaller.indexOf(':::BEGIN ThermSwitchG15.cs:::'));
+  assert.equal(unsignedHeader.includes('Set-AuthenticodeSignature'), false);
+  assert.ok(unsignedHeader.includes('Local Authenticode signing skipped'));
+});
+
+test('Findings 6.1 & 6.2: Generated C# compiles cleanly with csc.exe and passes native behavioural tests (WinVerifyTrust, QueryFullProcessImageName, path matching)', () => {
+  const csc64 = path.join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe');
+  const csc32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe');
+  const csc = fs.existsSync(csc64) ? csc64 : csc32;
+  assert.ok(fs.existsSync(csc), 'Expected .NET Framework 4.x csc.exe on Windows');
+
+  const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thermswitch-p1-'));
+  try {
+    const csPath = path.join(scratchDir, 'ThermSwitchG15.cs');
+    const exePath = path.join(scratchDir, 'ThermSwitchG15.exe');
+    const driverCsPath = path.join(scratchDir, 'TestDriver.cs');
+    const driverExePath = path.join(scratchDir, 'TestDriver.exe');
+
+    fs.writeFileSync(csPath, generateCSharpTrayApp(baseConfig), 'utf8');
+
+    execFileSync(csc, [
+      '/nologo',
+      '/warnaserror+',
+      '/target:winexe',
+      '/optimize+',
+      `/out:${exePath}`,
+      '/reference:System.Core.dll',
+      '/reference:System.Windows.Forms.dll',
+      '/reference:System.Drawing.dll',
+      '/reference:System.Management.dll',
+      '/reference:System.Web.Extensions.dll',
+      csPath,
+    ], { stdio: 'pipe' });
+
+    assert.ok(fs.existsSync(exePath), 'Compiled ThermSwitchG15.exe must exist');
+
+    const driverCs = `using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.Serialization;
+using System.Web.Script.Serialization;
+
+class TestDriver {
+    static void Require(bool cond, string msg) {
+        if (!cond) throw new Exception("Assertion failed: " + msg);
+    }
+
+    static int Main(string[] args) {
+        Assembly asm = Assembly.LoadFrom(args[0]);
+        Type sec = asm.GetType("ThermSwitchG15.SecuritySelfCheck", true);
+        BindingFlags bf = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+        MethodInfo matchPath = sec.GetMethod("MatchesExecutablePath", bf);
+        MethodInfo tryProcPath = sec.GetMethod("TryGetProcessImagePath", bf);
+        MethodInfo verifyAuth = sec.GetMethod("VerifyAuthenticode", bf);
+        MethodInfo readPub = sec.GetMethod("ReadPublisherName", bf);
+        MethodInfo matchPub = sec.GetMethod("MatchesExpectedPublisher", bf);
+
+        // 1. Path matching semantics (Finding 6.2)
+        Require((bool)matchPath.Invoke(null, new object[] { @"C:\\Games\\Game\\game.exe", "game.exe", @"C:\\Games\\Game", false }), "exact dir match");
+        Require((bool)matchPath.Invoke(null, new object[] { @"C:\\Games\\Game\\Bin\\win64\\game.exe", "game.exe", @"C:\\Games\\Game", false }), "child dir match");
+        Require(!(bool)matchPath.Invoke(null, new object[] { @"C:\\Games\\GameFake\\game.exe", "game.exe", @"C:\\Games\\Game", false }), "similar-prefix dir must reject");
+        Require(!(bool)matchPath.Invoke(null, new object[] { @"D:\\Backup\\C\\Games\\Game\\game.exe", "game.exe", @"C:\\Games\\Game", false }), "unrelated substring must reject");
+        Require((bool)matchPath.Invoke(null, new object[] { "c:/games/GAME/Bin/GAME.EXE", "game.exe", "C:/Games/Game/", false }), "case + mixed + trailing slash");
+        Require((bool)matchPath.Invoke(null, new object[] { @"\\\\?\\C:\\Games\\Game\\game.exe", "game.exe", @"C:\\Games\\Game", true }), "extended-length prefix exact match");
+        Require(!(bool)matchPath.Invoke(null, new object[] { @"C:\\Games\\Game\\sub\\game.exe", "game.exe", @"C:\\Games\\Game", true }), "exact path must reject child dir");
+        Require((bool)matchPath.Invoke(null, new object[] { @"\\\\srv\\share\\Games\\MyGame\\bin\\game.exe", "game.exe", @"\\\\srv\\share\\Games\\MyGame", false }), "UNC child dir match");
+        Require(!(bool)matchPath.Invoke(null, new object[] { @"\\\\srv\\share\\Games\\MyGameFake\\game.exe", "game.exe", @"\\\\srv\\share\\Games\\MyGame", false }), "UNC similar-prefix reject");
+        Require(!(bool)matchPath.Invoke(null, new object[] { "game.exe", "game.exe", @"C:\\Games\\Game", false }), "unresolved bare exe must reject");
+        Require(!(bool)matchPath.Invoke(null, new object[] { "", "game.exe", @"C:\\Games\\Game", false }), "empty path must reject");
+        Require(!(bool)matchPath.Invoke(null, new object[] { @"C:\\Games\\Game\\..\\GameFake\\game.exe", "game.exe", @"C:\\Games\\Game", false }), "traversal to sibling must reject");
+
+        // 2. Process image resolution via QueryFullProcessImageName (Finding 6.2)
+        string selfImg = (string)tryProcPath.Invoke(null, new object[] { Process.GetCurrentProcess() });
+        Require(!string.IsNullOrEmpty(selfImg) && selfImg.EndsWith("TestDriver.exe", StringComparison.OrdinalIgnoreCase), "TryGetProcessImagePath self resolution");
+
+        // 3. WinVerifyTrust Authenticode & exact publisher matching (Finding 6.1)
+        object unsignedRes = verifyAuth.Invoke(null, new object[] { args[0] });
+        int unsignedStatus = Convert.ToInt32(unsignedRes.GetType().GetField("Status").GetValue(unsignedRes));
+        Require(unsignedStatus == 1, "Unsigned exe must report Unsigned (1), got " + unsignedStatus);
+        Require((string)readPub.Invoke(null, new object[] { args[0] }) == "", "Unsigned exe must not report publisher");
+        Require(!(bool)matchPub.Invoke(null, new object[] { args[0], "ThermSwitch" }), "Unsigned exe must fail publisher match");
+
+        object missingRes = verifyAuth.Invoke(null, new object[] { Path.Combine(Path.GetDirectoryName(args[0]), "nonexistent.exe") });
+        int missingStatus = Convert.ToInt32(missingRes.GetType().GetField("Status").GetValue(missingRes));
+        Require(missingStatus == 5, "Missing exe must report Error (5), got " + missingStatus);
+
+        string signedSample = args.Length > 1 ? args[1] : "";
+        if (!string.IsNullOrEmpty(signedSample) && File.Exists(signedSample)) {
+            object signedRes = verifyAuth.Invoke(null, new object[] { signedSample });
+            int signedStatus = Convert.ToInt32(signedRes.GetType().GetField("Status").GetValue(signedRes));
+            string signedPub = (string)signedRes.GetType().GetField("PublisherName").GetValue(signedRes);
+            Require(signedStatus == 0, "Signed binary must verify Valid (0), got " + signedStatus);
+            Require(!string.IsNullOrEmpty(signedPub), "Signed binary must have verified publisher");
+            Require((bool)matchPub.Invoke(null, new object[] { signedSample, signedPub }), "Exact publisher match must succeed");
+            Require((bool)matchPub.Invoke(null, new object[] { signedSample, "  " + signedPub.ToLowerInvariant() + "  " }), "Case/whitespace-normalized exact publisher match must succeed");
+            Require(!(bool)matchPub.Invoke(null, new object[] { signedSample, signedPub.Substring(0, Math.Min(4, signedPub.Length)) }), "Partial substring publisher must reject");
+            Require(!(bool)matchPub.Invoke(null, new object[] { signedSample, "Fake " + signedPub + " Wrapper" }), "Publisher impersonation wrapper must reject");
+
+            // Tampered copy of signed binary must fail cryptographic Authenticode verification
+            string tamperedCopy = Path.Combine(Path.GetDirectoryName(args[0]), "tampered_sample.exe");
+            File.Copy(signedSample, tamperedCopy, true);
+            byte[] bytes = File.ReadAllBytes(tamperedCopy);
+            bytes[Math.Min(1024, bytes.Length - 1)] ^= 0xFF;
+            File.WriteAllBytes(tamperedCopy, bytes);
+            object tamperedRes = verifyAuth.Invoke(null, new object[] { tamperedCopy });
+            int tamperedStatus = Convert.ToInt32(tamperedRes.GetType().GetField("Status").GetValue(tamperedRes));
+            Require(tamperedStatus != 0, "Tampered signed binary must NOT verify Valid");
+            Require((string)readPub.Invoke(null, new object[] { tamperedCopy }) == "", "Tampered binary must not report trusted publisher");
+            Require(!(bool)matchPub.Invoke(null, new object[] { tamperedCopy, signedPub }), "Tampered binary must fail publisher lock even with matching embedded cert");
+
+            // P1-08: Timestomped + same-size modification of a cached binary must immediately invalidate cache
+            string cachedPath = Path.Combine(Path.GetDirectoryName(args[0]), "cache_invalidation_sample.exe");
+            File.Copy(signedSample, cachedPath, true);
+            DateTime origCreate = File.GetCreationTimeUtc(cachedPath);
+            DateTime origWrite = File.GetLastWriteTimeUtc(cachedPath);
+            long origLen = new FileInfo(cachedPath).Length;
+
+            object firstRes = verifyAuth.Invoke(null, new object[] { cachedPath });
+            Require(Convert.ToInt32(firstRes.GetType().GetField("Status").GetValue(firstRes)) == 0, "P1-08 initial copy must verify Valid");
+
+            using (var fs = new FileStream(cachedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
+                fs.Seek(Math.Min(1024L, origLen - 1), SeekOrigin.Begin);
+                int b = fs.ReadByte();
+                fs.Seek(Math.Min(1024L, origLen - 1), SeekOrigin.Begin);
+                fs.WriteByte((byte)(b ^ 0xFF));
+            }
+            File.SetCreationTimeUtc(cachedPath, origCreate);
+            File.SetLastWriteTimeUtc(cachedPath, origWrite);
+            Require(new FileInfo(cachedPath).Length == origLen, "P1-08 size must remain identical");
+
+            object postTamperRes = verifyAuth.Invoke(null, new object[] { cachedPath });
+            int postTamperStatus = Convert.ToInt32(postTamperRes.GetType().GetField("Status").GetValue(postTamperRes));
+            Require(postTamperStatus != 0, "P1-08 timestomped + same-size modified binary must NOT reuse cached Valid result");
+            Require(!(bool)matchPub.Invoke(null, new object[] { cachedPath, signedPub }), "P1-08 publisher match must reject timestomped replacement");
+        }
+
+        // 4. P1-11 & Phase 1A.1: Complete native configuration ingestion, strict restriction parsing, persistence, Quick Add, and filename consistency
+        Type ruleType = asm.GetType("ThermSwitchG15.AppRuleConfig", true);
+        object invalidConstructed = Activator.CreateInstance(ruleType, new object[] { "BadRule", "game.exe", @"C:\\Games\\..\\Windows", false, "", "performance", "default" });
+        Require((bool)ruleType.GetField("HasInvalidRestriction").GetValue(invalidConstructed), "Direct AppRuleConfig must flag traversal matchPath as invalid");
+        Require(!(bool)ruleType.GetField("Enabled").GetValue(invalidConstructed), "Invalid AppRuleConfig must be disabled");
+        Require((string)ruleType.GetField("MatchPath").GetValue(invalidConstructed) == "", "Invalid rule must not retain active MatchPath");
+
+        object mismatchConstructed = Activator.CreateInstance(ruleType, new object[] { "Mismatch", "demo.exe", @"C:\\Games\\other.exe", true, "", "performance", "default" });
+        Require((bool)ruleType.GetField("HasInvalidRestriction").GetValue(mismatchConstructed), "Correction E: mismatched .exe filename in matchPath must flag invalid");
+        Require(!(bool)matchPath.Invoke(null, new object[] { @"C:\\Games\\other.exe", "demo.exe", @"C:\\Games\\other.exe", true }), "Correction E: MatchesExecutablePath must reject mismatched filename");
+
+        Type trayCtxType = asm.GetType("ThermSwitchG15.StandaloneTrayApp", true);
+        MethodInfo parseRules = trayCtxType.GetMethod("ParseConfiguredRules", bf, null, new Type[] { typeof(object), typeof(int).MakeByRefType(), typeof(List<string>) }, null);
+        string longPath = @"C:\\" + new string('a', 230);
+        string sampleAppsJson = @"{ ""apps"": [
+            { ""name"": ""UnrestrictedOK"", ""executable"": ""ok1.exe"", ""targetPreset"": ""performance"", ""exitPreset"": ""default"", ""enabled"": true },
+            { ""name"": ""ScopedOK"", ""executable"": ""ok2.exe"", ""matchPath"": ""C:\\\\Games\\\\Valid"", ""requireExactPath"": true, ""targetPreset"": ""g_mode"", ""exitPreset"": ""quiet"", ""enabled"": true },
+            { ""name"": ""BadTraversal"", ""executable"": ""bad1.exe"", ""matchPath"": ""C:\\\\Games\\\\..\\\\Windows"", ""targetPreset"": ""g_mode"", ""exitPreset"": ""default"", ""enabled"": true },
+            { ""name"": ""BadOverlength"", ""executable"": ""bad2.exe"", ""matchPath"": """ + longPath.Replace("\\\\", "\\\\\\\\") + @""", ""targetPreset"": ""g_mode"", ""exitPreset"": ""default"", ""enabled"": true },
+            { ""name"": ""BadExactNoPath"", ""executable"": ""bad3.exe"", ""matchPath"": """", ""requireExactPath"": true, ""targetPreset"": ""g_mode"", ""exitPreset"": ""default"", ""enabled"": true },
+            { ""name"": ""BadNumericBool"", ""executable"": ""bad4.exe"", ""requireExactPath"": 1, ""targetPreset"": ""g_mode"", ""exitPreset"": ""default"", ""enabled"": true },
+            { ""name"": ""BadStringBool"", ""executable"": ""bad5.exe"", ""matchPath"": ""C:\\\\Games\\\\Valid"", ""requireExactPath"": ""invalid"", ""targetPreset"": ""g_mode"", ""exitPreset"": ""default"", ""enabled"": true },
+            { ""name"": ""BadWhitespacePath"", ""executable"": ""bad6.exe"", ""matchPath"": ""   "", ""targetPreset"": ""g_mode"", ""exitPreset"": ""default"", ""enabled"": true },
+            { ""name"": ""BadExeMismatch"", ""executable"": ""bad7.exe"", ""matchPath"": ""C:\\\\Games\\\\other.exe"", ""targetPreset"": ""g_mode"", ""exitPreset"": ""default"", ""enabled"": true }
+        ] }";
+        var ser = new JavaScriptSerializer();
+        var rootMap = (Dictionary<string, object>)ser.DeserializeObject(sampleAppsJson);
+        var diagnostics = new List<string>();
+        object[] invokeArgs = new object[] { rootMap["apps"], 0, diagnostics };
+        var parsedRules = (IList)parseRules.Invoke(null, invokeArgs);
+        int rejectedCount = (int)invokeArgs[1];
+
+        Require(parsedRules.Count == 9, "Correction D: all 9 rules preserved in list (2 active + 7 disabled/invalid), got " + parsedRules.Count);
+        Require(rejectedCount == 7, "Correction A/D/E: must flag all 7 invalid/malformed rules, got " + rejectedCount);
+        Require(diagnostics.Count == 7, "Must emit diagnostics for all 7 invalid rules");
+
+        int activeAfterParse = 0;
+        foreach (object r in parsedRules) {
+            bool en = (bool)ruleType.GetField("Enabled").GetValue(r);
+            bool inv = (bool)ruleType.GetField("HasInvalidRestriction").GetValue(r);
+            if (en && !inv) activeAfterParse++;
+            string exe = (string)ruleType.GetField("Executable").GetValue(r);
+            if (exe.StartsWith("bad")) {
+                Require(!en && inv, "Invalid rule " + exe + " must stay disabled and flagged invalid");
+            }
+        }
+        Require(activeAfterParse == 2, "Only the 2 valid rules may be active, got " + activeAfterParse);
+
+        // Correction D: Test real PersistAppsJsonAtomic -> reload round-trip preserves invalid rules without weakening them
+        object appStub = FormatterServices.GetUninitializedObject(trayCtxType);
+        BindingFlags instBf = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        string testCfgDir = Path.Combine(Path.GetDirectoryName(args[0]), "cfg_roundtrip");
+        Directory.CreateDirectory(testCfgDir);
+        string testAppsPath = Path.Combine(testCfgDir, "apps.json");
+        trayCtxType.GetField("_appsJsonPath", instBf).SetValue(appStub, testAppsPath);
+        trayCtxType.GetField("_diagLogPath", instBf).SetValue(appStub, Path.Combine(testCfgDir, "thermswitch.log"));
+        trayCtxType.GetField("_diagLogLock", instBf).SetValue(appStub, new object());
+        trayCtxType.GetField("_isShuttingDown", instBf).SetValue(appStub, true);
+        trayCtxType.GetField("_defaultAppPreset", instBf).SetValue(appStub, "performance");
+        trayCtxType.GetField("_defaultExitPreset", instBf).SetValue(appStub, "balanced");
+        trayCtxType.GetField("_batteryFallbackPreset", instBf).SetValue(appStub, "balanced");
+        trayCtxType.GetField("_batteryIdlePreset", instBf).SetValue(appStub, "quiet");
+        trayCtxType.GetField("_tempAutoBoostPreset", instBf).SetValue(appStub, "performance");
+        trayCtxType.GetField("_overlayHotkey", instBf).SetValue(appStub, "Alt+G");
+        trayCtxType.GetField("_overlayCorner", instBf).SetValue(appStub, "top-right");
+        trayCtxType.GetField("_gModeKeyBinding", instBf).SetValue(appStub, "F9");
+        trayCtxType.GetField("_watchedRules", instBf).SetValue(appStub, parsedRules);
+
+        Func<string> saveSnapshot = () => (string)trayCtxType.GetMethod("PersistAppsJsonAtomic", instBf).Invoke(appStub, new object[] {
+            trayCtxType.GetField("_watchedRules", instBf).GetValue(appStub),
+            trayCtxType.GetMethod("GetSettingsSnapshot", instBf).Invoke(appStub, null)
+        });
+        Require(saveSnapshot() == "", "Expected successful snapshot save");
+        Require(File.Exists(testAppsPath), "PersistAppsJsonAtomic must write apps.json");
+        string savedJson = File.ReadAllText(testAppsPath);
+        var savedMap = (Dictionary<string, object>)ser.DeserializeObject(savedJson);
+        var reloadDiags = new List<string>();
+        object[] reloadArgs = new object[] { savedMap["apps"], 0, reloadDiags };
+        var reloadedRules = (IList)parseRules.Invoke(null, reloadArgs);
+        Require((int)reloadArgs[1] == 7, "Correction D: reloaded saved config must STILL flag all 7 invalid rules, got " + reloadArgs[1]);
+        Require(reloadedRules.Count == 9, "Correction D: reloaded saved config must retain all 9 rules without dropping invalid rows");
+
+        // Correction B: QuickAddWatchedApp with unavailable, traversal, overlength, and valid paths
+        IList qaList = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(ruleType));
+        trayCtxType.GetField("_watchedRules", instBf).SetValue(appStub, qaList);
+        MethodInfo quickAdd = trayCtxType.GetMethod("QuickAddWatchedApp", instBf);
+        quickAdd.Invoke(appStub, new object[] { "NoPath", "nopath.exe", "", true });
+        Require(qaList.Count == 0, "Correction B: QuickAdd with unavailable path must decline adding unrestricted rule");
+        quickAdd.Invoke(appStub, new object[] { "BadTrav", "badtrav.exe", @"C:\\Games\\..\\Windows", false });
+        Require(qaList.Count == 0, "Correction B: QuickAdd with invalid traversal path must reject");
+        quickAdd.Invoke(appStub, new object[] { "TooLong", "toolong.exe", longPath, false });
+        Require(qaList.Count == 0, "Correction B: QuickAdd with overlength path must reject");
+        quickAdd.Invoke(appStub, new object[] { "ValidGame", "validgame.exe", @"C:\\Games\\ValidGame", false });
+        Require(qaList.Count == 1, "Correction B: QuickAdd with valid path must succeed");
+
+        // 5. Phase 1A.2 (G1, G2, G3, G5): Native explicit repair identity, capacity=256, preset preservation, and whitespace rejection
+        // G5: Direct AppRuleConfig & AddRuleFromUi whitespace-only restriction rejection
+        object wsConstructed = Activator.CreateInstance(ruleType, new object[] { "WhitespaceDirect", "ws.exe", "   ", false, "", "performance", "default" });
+        Require((bool)ruleType.GetField("HasInvalidRestriction").GetValue(wsConstructed), "G5: direct AppRuleConfig with whitespace matchPath must flag invalid");
+        Require(!(bool)ruleType.GetField("Enabled").GetValue(wsConstructed), "G5: direct AppRuleConfig with whitespace matchPath must be disabled");
+
+        IList g1List = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(ruleType));
+        object invSame1 = Activator.CreateInstance(ruleType, new object[] { "Inv1", "game.exe", @"C:\\Games\\..\\A", false, "", "g_mode", "keep" });
+        object invSame2 = Activator.CreateInstance(ruleType, new object[] { "Inv2", "game.exe", @"C:\\Games\\..\\B", false, "", "quiet", "balanced" });
+        g1List.Add(invSame1);
+        g1List.Add(invSame2);
+        trayCtxType.GetField("_watchedRules", instBf).SetValue(appStub, g1List);
+        MethodInfo addRule = trayCtxType.GetMethod("AddRuleFromUi", instBf);
+
+        string wsErr = (string)addRule.Invoke(appStub, new object[] { "WS", "ws.exe", "   ", false, "", "performance", "default" });
+        Require(!string.IsNullOrEmpty(wsErr), "G5: AddRuleFromUi must reject whitespace-only matchPath");
+        Require(g1List.Count == 2, "G5: rejected whitespace AddRuleFromUi must not modify rules");
+
+        // G1: Normal AddRuleFromUi must preserve existing invalid rules sharing same executable
+        string addValidErr = (string)addRule.Invoke(appStub, new object[] { "ValidGame", "game.exe", @"D:\\ValidGame", true, "", "performance", "quiet" });
+        Require(addValidErr == "", "G1: normal AddRuleFromUi must succeed alongside invalid same-exe rules, got: " + addValidErr);
+        Require(g1List.Count == 3, "G1: normal AddRuleFromUi must preserve both existing invalid rules, got " + g1List.Count);
+
+        // G1 + G3: RepairRuleFromUi targets exact rule via InternalId, preserves other invalid same-exe rule, survives exe rename, and fails cleanly
+        MethodInfo repairRule = trayCtxType.GetMethod("RepairRuleFromUi", instBf);
+        Require(repairRule != null, "G1: RepairRuleFromUi method must exist");
+        string id1 = (string)ruleType.GetField("InternalId").GetValue(invSame1);
+        string id2 = (string)ruleType.GetField("InternalId").GetValue(invSame2);
+        string badRepairErr = (string)repairRule.Invoke(appStub, new object[] { id1, "Inv1", "game.exe", @"C:\\Still\\..\\Bad", false, "", "g_mode", "keep" });
+        Require(!string.IsNullOrEmpty(badRepairErr), "G1: failed repair validation must return error");
+        Require((bool)ruleType.GetField("HasInvalidRestriction").GetValue(g1List[0]), "G1: failed repair must leave original invalid rule untouched");
+
+        string goodRepairErr = (string)repairRule.Invoke(appStub, new object[] { id1, "Inv1 Repaired", "fixedgame.exe", @"C:\\Games\\Fixed", true, "", "g_mode", "keep" });
+        Require(goodRepairErr == "", "G1: valid repair changing exe must succeed, got: " + goodRepairErr);
+        Require(g1List.Count == 3, "G1: repair must replace in-place keeping total count 3");
+        Require((string)ruleType.GetField("Executable").GetValue(g1List[0]) == "fixedgame.exe", "G1: repaired rule at index 0 must reflect new exe");
+        Require((string)ruleType.GetField("LaunchPreset").GetValue(g1List[0]) == "g_mode", "G3: repaired rule must preserve g_mode launch preset");
+        Require((string)ruleType.GetField("ExitPreset").GetValue(g1List[0]) == "keep", "G3: repaired rule must preserve keep exit preset");
+        Require((string)ruleType.GetField("InternalId").GetValue(g1List[1]) == id2 && (bool)ruleType.GetField("HasInvalidRestriction").GetValue(g1List[1]), "G1: second invalid same-exe rule must remain untouched");
+
+        // G3 + G1: MainDashboardForm repair UI restores Launch/Exit presets and handles cancel cleanly
+        Type formType = asm.GetType("ThermSwitchG15.MainDashboardForm", true);
+        object form = Activator.CreateInstance(formType, new object[] { appStub });
+        try {
+            var rulesLv = (System.Windows.Forms.ListView)formType.GetField("_rulesList", instBf).GetValue(form);
+            IntPtr lvHandle = rulesLv.Handle;
+            if (lvHandle == IntPtr.Zero) throw new Exception("ListView handle missing");
+            rulesLv.Items[1].Selected = true; // invSame2 (quiet / balanced)
+            formType.GetMethod("LoadSelectedRuleIntoForm", instBf).Invoke(form, null);
+            var launchCombo = formType.GetField("_ruleLaunchCombo", instBf).GetValue(form);
+            var exitCombo = formType.GetField("_ruleExitCombo", instBf).GetValue(form);
+            Require((int)launchCombo.GetType().GetProperty("SelectedIndex").GetValue(launchCombo, null) == 0, "G3: LoadSelectedRuleIntoForm must restore quiet (index 0)");
+            Require((int)exitCombo.GetType().GetProperty("SelectedIndex").GetValue(exitCombo, null) == 1, "G3: LoadSelectedRuleIntoForm must restore balanced (index 1)");
+
+            // H1: a failed form submission or deletion must keep the current repair selected.
+            var editId = formType.GetField("_repairingRuleId", instBf);
+            var feedback = (System.Windows.Forms.Control)formType.GetField("_ruleErrorLabel", instBf).GetValue(form);
+            ((System.Windows.Forms.TextBox)formType.GetField("_ruleFolderBox", instBf).GetValue(form)).Text = "C:/Fixed";
+            using (var locked = new FileStream(testAppsPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                formType.GetMethod("SubmitNewRule", instBf).Invoke(form, null);
+                Require(feedback.Text.Contains("Not saved") && (string)editId.GetValue(form) == id2, "H1: failed submit lost repair or feedback");
+                feedback.Text = "";
+                formType.GetMethod("DeleteSelectedRule", instBf).Invoke(form, null);
+                Require(feedback.Text.Contains("Not saved") && (string)editId.GetValue(form) == id2, "H1: failed delete lost repair or feedback");
+                Require(g1List.Count == 3 && Object.ReferenceEquals(g1List[1], invSame2), "H1: failed repair changed original rule");
+            }
+
+            // Cancel repair clears repair context so subsequent Add adds a new rule instead of overwriting invSame2
+            formType.GetMethod("CancelRuleEdit", instBf).Invoke(form, null);
+            ((System.Windows.Forms.TextBox)formType.GetField("_ruleNameBox", instBf).GetValue(form)).Text = "AfterCancel";
+            ((System.Windows.Forms.TextBox)formType.GetField("_ruleExeBox", instBf).GetValue(form)).Text = "aftercancel.exe";
+            ((System.Windows.Forms.TextBox)formType.GetField("_ruleFolderBox", instBf).GetValue(form)).Text = "";
+            ((System.Windows.Forms.CheckBox)formType.GetField("_ruleExactPathCheck", instBf).GetValue(form)).Checked = false;
+            formType.GetMethod("SubmitNewRule", instBf).Invoke(form, null);
+            Require(g1List.Count == 4, "G1: SubmitNewRule after CancelRuleEdit must add a new rule (count 4), leaving invSame2 intact");
+            Require((bool)ruleType.GetField("HasInvalidRestriction").GetValue(g1List[1]), "G1: cancelled repair must leave invSame2 untouched");
+        } finally {
+            ((IDisposable)form).Dispose();
+        }
+
+        // G2: Consistent total capacity = 256 across Add, QuickAdd, Repair, ParseConfiguredRules, and PersistAppsJsonAtomic
+        IList capList = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(ruleType));
+        for (int i = 0; i < 250; i++) {
+            capList.Add(Activator.CreateInstance(ruleType, new object[] { "App" + i, "app" + i + ".exe", "", false, "", "performance", "default" }));
+        }
+        for (int i = 0; i < 6; i++) {
+            capList.Add(Activator.CreateInstance(ruleType, new object[] { "InvCap" + i, "invcap" + i + ".exe", @"C:\\Bad\\..\\" + i, false, "", "g_mode", "keep" }));
+        }
+        trayCtxType.GetField("_watchedRules", instBf).SetValue(appStub, capList);
+        string capErr = (string)addRule.Invoke(appStub, new object[] { "Overflow", "overflow.exe", "", false, "", "performance", "default" });
+        Require(!string.IsNullOrEmpty(capErr), "G2: AddRuleFromUi must refuse rule #257 when 250 valid + 6 invalid = 256 rules exist");
+        Require(capList.Count == 256, "G2: total count must stay 256 after rejected Add");
+
+        quickAdd.Invoke(appStub, new object[] { "QaOverflow", "qaoverflow.exe", @"C:\\Games\\QA", false });
+        Require(capList.Count == 256, "G2: QuickAdd must refuse rule #257 at capacity 256");
+
+        string capRepairId = (string)ruleType.GetField("InternalId").GetValue(capList[250]);
+        string capRepairErr = (string)repairRule.Invoke(appStub, new object[] { capRepairId, "RepairedCap", "invcap0.exe", @"C:\\Games\\Repaired0", true, "", "g_mode", "keep" });
+        Require(capRepairErr == "", "G2: RepairRuleFromUi must succeed at max capacity 256, got: " + capRepairErr);
+        Require(capList.Count == 256, "G2: Repair at max capacity must keep total count 256");
+
+        // G2: External config > 256 rules emits diagnostics and preserves excess rules across PersistAppsJsonAtomic
+        var bigApps = new object[260];
+        for (int i = 0; i < 260; i++) {
+            bigApps[i] = new Dictionary<string, object> {
+                { "name", "Big" + i },
+                { "executable", "big" + i + ".exe" },
+                { "targetPreset", "performance" },
+                { "exitPreset", "default" },
+                { "enabled", true }
+            };
+        }
+        string bigJsonPath = Path.Combine(testCfgDir, "big_apps.json");
+        trayCtxType.GetField("_appsJsonPath", instBf).SetValue(appStub, bigJsonPath);
+        string bigJson = ser.Serialize(new Dictionary<string, object> { { "apps", bigApps } });
+        File.WriteAllText(bigJsonPath, bigJson);
+        trayCtxType.GetMethod("ReloadExternalConfig", instBf).Invoke(appStub, null);
+        IList loadedBig = (IList)trayCtxType.GetField("_watchedRules", instBf).GetValue(appStub);
+        Require(loadedBig.Count == 256, "G2: ReloadExternalConfig must cap active/stored list at 256, got " + loadedBig.Count);
+        Require((int)trayCtxType.GetField("_excessConfigRuleCount", instBf).GetValue(appStub) == 4, "G2: must track 4 excess rules");
+        Require(saveSnapshot() == "", "Expected successful snapshot save");
+        var savedBigMap = (Dictionary<string, object>)ser.DeserializeObject(File.ReadAllText(bigJsonPath));
+        Require(((object[])savedBigMap["apps"]).Length == 260, "G2: unrelated save must preserve all 260 rules in apps.json without destroying excess rules");
+
+        // Exercise exact byte boundaries with multibyte data in a preserved excess row.
+        var overflow = (List<Dictionary<string, object>>)trayCtxType.GetField("_preservedExcessApps", instBf).GetValue(appStub);
+        overflow[0]["note"] = new string((char)0x4e2d, 1000);
+        Require(saveSnapshot() == "", "H1: could not measure baseline");
+        int padding = 131072 - (int)new FileInfo(bigJsonPath).Length;
+        overflow[0]["note"] += new string('x', padding);
+        Require(saveSnapshot() == "" && new FileInfo(bigJsonPath).Length == 131072, "H1: exact limit must fit");
+        overflow[0]["note"] += "x";
+        Require(saveSnapshot().Contains("128") && new FileInfo(bigJsonPath).Length == 131072, "H1: one extra byte must fail");
+
+        MethodInfo reload = trayCtxType.GetMethod("ReloadExternalConfig", instBf);
+        FieldInfo rulesField = trayCtxType.GetField("_watchedRules", instBf);
+        MethodInfo remove = trayCtxType.GetMethod("RemoveRuleAtFromUi", instBf);
+        // H3: a quarantined rule must remember explicit intent across unrelated saves.
+        foreach (object intent in new object[] { false, true, null }) {
+            File.WriteAllText(bigJsonPath, ser.Serialize(new { apps = new [] {
+                new { executable = "demo.exe", enabled = intent, matchPath = "relative" }
+            } }));
+            reload.Invoke(appStub, null);
+            Require(saveSnapshot() == "", "Expected successful snapshot save");
+            reload.Invoke(appStub, null);
+            IList current = (IList)rulesField.GetValue(appStub);
+            Require(!(bool)ruleType.GetField("Enabled").GetValue(current[0]), "H3: invalid rule active");
+            string id = (string)ruleType.GetField("InternalId").GetValue(current[0]);
+            string err = (string)repairRule.Invoke(appStub, new object[] { id, "Fixed", "demo.exe", "C:/Games", true, "Studio", "g_mode", "keep" });
+            Require(err == "", "H3: repair failed " + err);
+            reload.Invoke(appStub, null);
+            current = (IList)rulesField.GetValue(appStub);
+            Require((bool)ruleType.GetField("Enabled").GetValue(current[0]) == Object.Equals(intent, true), "H3: repair changed intended enabled state");
+        }
+
+        // Compact input fits, but reserializing all rows and settings would exceed 128 KiB.
+        foreach (string note in new [] { new string('x', 110000), new string((char)0x4e2d, 35000) }) {
+            var compact = new List<object>();
+            for (int i = 0; i < 256; ++i) compact.Add(new { executable = "demo" + i + ".exe" });
+            compact.Add(new { executable = "excess.exe", note });
+            string original = ser.Serialize(new { apps = compact });
+            File.WriteAllText(bigJsonPath, original);
+            Require(new FileInfo(bigJsonPath).Length <= 131072, "H1: input must fit");
+            reload.Invoke(appStub, null);
+            IList before = (IList)rulesField.GetValue(appStub);
+            object first = before[0];
+            string id = (string)ruleType.GetField("InternalId").GetValue(first);
+            string err = (string)repairRule.Invoke(appStub, new object[] { id, "Changed", "changed.exe", "", false, "", "quiet", "keep" });
+            Require(!string.IsNullOrEmpty(err) && err.Contains("128"), "H1: oversized repair must report failure");
+            Require(Object.ReferenceEquals(first, ((IList)rulesField.GetValue(appStub))[0]), "H1: preserve repair identity");
+            Require(!string.IsNullOrEmpty((string)remove.Invoke(appStub, new object[] { 0 })), "H1: oversized delete must fail");
+            var idle = trayCtxType.GetField("_defaultExitPreset", instBf);
+            object previousIdle = idle.GetValue(appStub);
+            var draft = trayCtxType.GetMethod("GetSettingsSnapshot", instBf).Invoke(appStub, null);
+            draft.GetType().GetField("IdlePreset").SetValue(draft, Object.Equals(previousIdle, "quiet") ? "balanced" : "quiet");
+            string settingsError = (string)trayCtxType.GetMethod("ApplySettingsFromUi", instBf).Invoke(appStub, new object[] { draft });
+            Require(settingsError.Contains("128") && Object.Equals(previousIdle, idle.GetValue(appStub)), "H1: failed settings save changed live settings");
+            Require(before.Count == 256 && File.ReadAllText(bigJsonPath) == original, "H1: failed writes must preserve all rows");
+        }
+
+        // Fail the final replacement after the backup and hash writes. Retry after unlocking.
+        File.WriteAllText(bigJsonPath, ser.Serialize(new { apps = new [] { new { executable = "one.exe", enabled = true } } }));
+        reload.Invoke(appStub, null);
+        trayCtxType.GetField("_configIntegrityBackup", instBf).SetValue(appStub, true);
+        Require(saveSnapshot() == "", "H1: baseline save");
+        var disk = new Dictionary<string, string>();
+        foreach (string suffix in new [] { "", ".sha256", ".bak", ".bak.sha256" })
+            disk[bigJsonPath + suffix] = Convert.ToBase64String(File.ReadAllBytes(bigJsonPath + suffix));
+        object[] addition = { "Two", "two.exe", "", false, "", "performance", "default" };
+        using (var locked = new FileStream(bigJsonPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            Require(!string.IsNullOrEmpty((string)addRule.Invoke(appStub, addition)), "H1: locked add reported success");
+            quickAdd.Invoke(appStub, new object[] { "Three", "three.exe", "C:/Games", false });
+            Require(((IList)rulesField.GetValue(appStub)).Count == 1, "H1: uncommitted rule became active");
+        }
+        foreach (var pair in disk)
+            Require(pair.Value == Convert.ToBase64String(File.ReadAllBytes(pair.Key)), "H1: rollback failed for " + pair.Key);
+        Require((string)addRule.Invoke(appStub, addition) == "", "H1: retry failed");
+        reload.Invoke(appStub, null);
+        Require(((IList)rulesField.GetValue(appStub)).Count == 2, "H1: retry did not persist");
+
+        // G4 end-to-end: Browser stored config -> loadStoredConfig -> generateAppsJsonConfig -> native C# ParseConfiguredRules
+        if (args.Length > 2 && File.Exists(args[2])) {
+            var webMap = (Dictionary<string, object>)ser.DeserializeObject(File.ReadAllText(args[2]));
+            var webDiags = new List<string>();
+            object[] webArgs = new object[] { webMap["apps"], 0, webDiags };
+            IList webIngested = (IList)parseRules.Invoke(null, webArgs);
+            Require(webIngested.Count == 5, "G4 E2E: expected all 5 web-exported rules, got " + webIngested.Count);
+            Require((int)webArgs[1] == 4, "G4 E2E: expected 4 malformed/invalid rules from web export to be flagged invalid in native C#, got " + webArgs[1]);
+            int webInvalid = 0;
+            foreach (object r in webIngested) {
+                if ((bool)ruleType.GetField("HasInvalidRestriction").GetValue(r)) {
+                    Require(!(bool)ruleType.GetField("Enabled").GetValue(r), "G4 E2E: invalid web-exported rule must stay disabled in native C#");
+                    webInvalid++;
+                }
+            }
+            Require(webInvalid == 4, "G4 E2E: expected 4 disabled invalid rules in native C#, got " + webInvalid);
+        }
+        return 0;
+    }
+}`;
+    const webExportJsonPath = path.join(scratchDir, 'web_exported_apps.json');
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    try {
+      const storedRaw = JSON.stringify({
+        rules: [
+          { id: 'w1', name: 'ValidWeb', executable: 'validweb.exe', matchPath: 'C:\\Games\\Web', requireExactPath: 'true', targetPreset: 'performance', exitPreset: 'quiet', enabled: 'true' },
+          { id: 'w2', name: 'BadBool', executable: 'badbool.exe', requireExactPath: 1, targetPreset: 'g_mode', exitPreset: 'quiet', enabled: true },
+          { id: 'w3', name: 'BadWs', executable: 'badws.exe', matchPath: '   ', targetPreset: 'g_mode', exitPreset: 'quiet', enabled: true },
+          { id: 'w4', name: 'BadType', executable: 'badtype.exe', matchPath: 99, targetPreset: 'g_mode', exitPreset: 'quiet', enabled: true },
+          { id: 'w5', name: 'BadTrav', executable: 'badtrav.exe', matchPath: 'C:\\Games\\..\\Win', targetPreset: 'g_mode', exitPreset: 'quiet', enabled: true },
+        ],
+        settings: DEFAULT_SETTINGS,
+      });
+      (globalThis as { window?: unknown }).window = {
+        localStorage: { getItem: (k: string) => (k === STORAGE_KEY ? storedRaw : null) },
+      };
+      const loadedWebCfg = loadStoredConfig();
+      fs.writeFileSync(webExportJsonPath, generateAppsJsonConfig(loadedWebCfg), 'utf8');
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+    }
+
+    fs.writeFileSync(driverCsPath, driverCs, 'utf8');
+    execFileSync(csc, ['/nologo', '/warnaserror+', '/reference:System.Web.Extensions.dll', `/out:${driverExePath}`, driverCsPath], { stdio: 'pipe' });
+    execFileSync(driverExePath, [exePath, process.execPath, webExportJsonPath], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(scratchDir, { recursive: true, force: true });
+  }
+});
+
+test('Finding 6.2: PowerShell companion parses cleanly and enforces normalized directory-boundary matching', () => {
+  const psScript = generatePowerShellScript(baseConfig);
+  const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thermswitch-ps-'));
+  try {
+    const psPath = path.join(scratchDir, 'ThermSwitchG15.ps1');
+    fs.writeFileSync(psPath, psScript, 'utf8');
+
+    // Parse full script AST and extract helper functions up to $ExternalConfigPath for behavioural checks
+    const driver = `
+$ErrorActionPreference = 'Stop'
+$text = [System.IO.File]::ReadAllText('${psPath.replace(/'/g, "''")}', [System.Text.Encoding]::UTF8)
+$tokens = $null; $errs = $null
+$null = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
+if ($errs.Count -ne 0) { throw ('PS parse errors: ' + ($errs | Out-String)) }
+
+$cut = $text.IndexOf('$ExternalConfigPath =')
+if ($cut -le 0) { throw 'Could not locate function slice boundary' }
+$helpers = $text.Substring(0, $cut)
+. ([scriptblock]::Create($helpers))
+
+$ruleDir = @{ Exe = 'game.exe'; MatchPath = 'C:\\Games\\Game'; RequireExactPath = $false; ExpectedPublisher = '' }
+$ruleExact = @{ Exe = 'game.exe'; MatchPath = 'C:\\Games\\Game'; RequireExactPath = $true; ExpectedPublisher = '' }
+
+if (-not (Test-RulePathMatch $ruleDir 'C:\\Games\\Game\\game.exe')) { throw 'dir exact fail' }
+if (-not (Test-RulePathMatch $ruleDir 'c:/games/GAME/sub/game.exe')) { throw 'dir child fail' }
+if (Test-RulePathMatch $ruleDir 'C:\\Games\\GameFake\\game.exe') { throw 'similar prefix should reject' }
+if (Test-RulePathMatch $ruleDir 'D:\\Temp\\C\\Games\\Game\\game.exe') { throw 'substring should reject' }
+if (Test-RulePathMatch $ruleDir 'game.exe') { throw 'unresolved path should reject' }
+if (Test-RulePathMatch $ruleExact 'C:\\Games\\Game\\sub\\game.exe') { throw 'exact path should reject child' }
+if (-not (Test-RulePathMatch $ruleExact 'C:\\Games\\Game\\game.exe')) { throw 'exact dir fail' }
+if (-not (Test-RulePathMatch $ruleExact '\\\\?\\C:\\Games\\Game\\game.exe')) { throw 'extended prefix exact fail' }
+
+# P1-08: Timestomped + same-size modification invalidates PowerShell publisher cache immediately
+$psSignedCopy = '${path.join(scratchDir, 'ps_cache_sample.exe').replace(/'/g, "''")}'
+Copy-Item -LiteralPath '${process.execPath.replace(/'/g, "''")}' -Destination $psSignedCopy -Force
+$origCreate = [System.IO.File]::GetCreationTimeUtc($psSignedCopy)
+$origWrite = [System.IO.File]::GetLastWriteTimeUtc($psSignedCopy)
+$sig = Get-AuthenticodeSignature -FilePath $psSignedCopy
+$pubName = $sig.SignerCertificate.GetNameInfo('SimpleName', $false)
+if (-not (Test-RulePublisherMatch $psSignedCopy $pubName)) { throw 'PS signed binary should initially verify' }
+
+$fs = [System.IO.File]::Open($psSignedCopy, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+try {
+    $fs.Seek(1024, [System.IO.SeekOrigin]::Begin) | Out-Null
+    $b = $fs.ReadByte()
+    $fs.Seek(1024, [System.IO.SeekOrigin]::Begin) | Out-Null
+    $fs.WriteByte([byte]($b -bxor 0xFF))
+} finally {
+    $fs.Dispose()
+}
+[System.IO.File]::SetCreationTimeUtc($psSignedCopy, $origCreate)
+[System.IO.File]::SetLastWriteTimeUtc($psSignedCopy, $origWrite)
+if (Test-RulePublisherMatch $psSignedCopy $pubName) { throw 'P1-08 PS cache must invalidate after timestomped in-place modification' }
+
+# P1-11 & Phase 1A.1 (A, C, E): PowerShell config ingestion rejects malformed booleans/paths/mismatches and handles empty/missing apps arrays
+$psCfgJson = '${path.join(scratchDir, 'apps.json').replace(/'/g, "''")}'
+$longPsPath = 'C:\\' + ('a' * 230)
+$cfgObj = @{
+    apps = @(
+        @{ name = 'ValidUnrestricted'; executable = 'ok1.exe'; targetPreset = 'performance'; exitPreset = 'default'; enabled = $true },
+        @{ name = 'ValidScoped'; executable = 'ok2.exe'; matchPath = 'C:\\Games\\Valid'; requireExactPath = $true; targetPreset = 'g_mode'; exitPreset = 'quiet'; enabled = $true },
+        @{ name = 'BadTraversal'; executable = 'bad1.exe'; matchPath = 'C:\\Games\\..\\Windows'; targetPreset = 'g_mode'; exitPreset = 'default'; enabled = $true },
+        @{ name = 'BadOverlength'; executable = 'bad2.exe'; matchPath = $longPsPath; targetPreset = 'g_mode'; exitPreset = 'default'; enabled = $true },
+        @{ name = 'BadExactNoPath'; executable = 'bad3.exe'; matchPath = ''; requireExactPath = $true; targetPreset = 'g_mode'; exitPreset = 'default'; enabled = $true },
+        @{ name = 'BadNumericBool'; executable = 'bad4.exe'; requireExactPath = 1; targetPreset = 'g_mode'; exitPreset = 'default'; enabled = $true },
+        @{ name = 'BadStringBool'; executable = 'bad5.exe'; matchPath = 'C:\\Games\\Valid'; requireExactPath = 'invalid'; targetPreset = 'g_mode'; exitPreset = 'default'; enabled = $true },
+        @{ name = 'BadWhitespace'; executable = 'bad6.exe'; matchPath = '   '; targetPreset = 'g_mode'; exitPreset = 'default'; enabled = $true },
+        @{ name = 'BadExeMismatch'; executable = 'bad7.exe'; matchPath = 'C:\\Games\\other.exe'; targetPreset = 'g_mode'; exitPreset = 'default'; enabled = $true }
+    )
+}
+$cfgObj | ConvertTo-Json -Depth 4 | Set-Content -Path $psCfgJson -Encoding UTF8
+$cfgEnd = $text.IndexOf('$script:CurrentPreset =')
+$cfgSlice = '$ExternalConfigPath = ''' + $psCfgJson + '''' + [Environment]::NewLine + $text.Substring($text.IndexOf('if (Test-Path $ExternalConfigPath)'), $cfgEnd - $text.IndexOf('if (Test-Path $ExternalConfigPath)'))
+. ([scriptblock]::Create($cfgSlice)) 3>$null
+if ($WatchedApps.Count -ne 2) { throw ('P1-11 PS expected 2 valid rules, got ' + $WatchedApps.Count) }
+if ($WatchedApps | Where-Object { $_.Exe -like 'bad*' }) { throw 'P1-11 PS must reject invalid rules instead of weakening them' }
+
+# Correction C: Explicit empty apps array replaces embedded rules with 0 rules
+$WatchedApps = @(@{ Exe = 'embedded.exe'; MatchPath = ''; RequireExactPath = $false; ExpectedPublisher = ''; HasInvalidRestriction = $false; Launch = 'performance'; Exit = 'default' })
+'{"apps":[]}' | Set-Content -Path $psCfgJson -Encoding UTF8
+. ([scriptblock]::Create($cfgSlice)) 3>$null
+if ($WatchedApps.Count -ne 0) { throw ('Correction C: explicit empty apps array must clear embedded rules, got ' + $WatchedApps.Count) }
+
+# Correction C: Missing apps property preserves embedded rules
+$WatchedApps = @(@{ Exe = 'embedded.exe'; MatchPath = ''; RequireExactPath = $false; ExpectedPublisher = ''; HasInvalidRestriction = $false; Launch = 'performance'; Exit = 'default' })
+'{"settings":{"idlePreset":"quiet"}}' | Set-Content -Path $psCfgJson -Encoding UTF8
+. ([scriptblock]::Create($cfgSlice)) 3>$null
+if ($WatchedApps.Count -ne 1 -or $WatchedApps[0].Exe -ne 'embedded.exe') { throw 'Correction C: missing apps property must preserve embedded rules' }
+
+# Correction E: Test-RulePathMatch rejects mismatched executable/full-path
+$ruleMismatch = @{ Exe = 'demo.exe'; MatchPath = 'C:\\Games\\other.exe'; RequireExactPath = $true; ExpectedPublisher = '' }
+if (Test-RulePathMatch $ruleMismatch 'C:\\Games\\other.exe') { throw 'Correction E PS: mismatched full path must reject' }
+
+# G2: PowerShell enforces 256-rule cap
+$bigArr = @()
+for ($i = 0; $i -lt 260; $i++) {
+    $bigArr += @{ name = ('Big' + $i); executable = ('big' + $i + '.exe'); targetPreset = 'performance'; exitPreset = 'default'; enabled = $true }
+}
+@{ apps = $bigArr } | ConvertTo-Json -Depth 4 | Set-Content -Path $psCfgJson -Encoding UTF8
+. ([scriptblock]::Create($cfgSlice)) 3>$null
+if ($WatchedApps.Count -ne 256) { throw ('G2 PS expected cap at 256 rules, got ' + $WatchedApps.Count) }
+`;
+    const driverPath = path.join(scratchDir, 'check.ps1');
+    fs.writeFileSync(driverPath, driver, 'utf8');
+    execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', driverPath], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(scratchDir, { recursive: true, force: true });
+  }
 });
 

@@ -37,9 +37,26 @@ export interface RuleValidationResult {
   };
 }
 
+export type SimulatedPublisherTrust = 'synthetic-verified' | 'unknown' | 'untrusted';
+
+export interface SimulatedProcessEntry {
+  /** Executable filename or full Windows path */
+  target: string;
+  /**
+   * Synthetic publisher string for browser simulation and unit tests.
+   * Does NOT represent real OS Windows Authenticode verification.
+   */
+  simulatedPublisher?: string;
+  /** Explicit trust tag distinguishing verified synthetic test identity from unknown/untrusted */
+  publisherTrust?: SimulatedPublisherTrust;
+}
+
+export type RunningProcessInput = string | SimulatedProcessEntry;
+
 export interface PresetResolution {
   activePreset: ThermalPreset;
   matchedRules: AppRule[];
+  winningRule?: AppRule;
   isAppActive: boolean;
   batteryBlocked: boolean;
   failSafeTriggered: boolean;
@@ -47,7 +64,158 @@ export interface PresetResolution {
 }
 
 const INVALID_EXE_CHARS = /[<>:"|?*]/;
-const INVALID_PATH_CHARS = /[<>"|?*]/;
+const INVALID_PATH_CHARS = /[<>"|?*\x00-\x1f]/;
+
+/**
+ * Strips Windows extended-length path prefixes (\\?\, \\.\, \\?\UNC\, \\.\UNC\)
+ * and normalizes slashes. Does not resolve filesystem junctions or symlinks.
+ */
+function preprocessWindowsPath(rawInput: string): string {
+  let s = rawInput.trim().replace(/^["']|["']$/g, '').trim();
+  if (!s) return '';
+  s = s.replace(/\//g, '\\');
+
+  if (/^\\\\[?.]\\unc\\/i.test(s)) {
+    s = '\\\\' + s.slice(8);
+  } else if (/^\\\\[?.]\\[a-zA-Z]:/.test(s)) {
+    s = s.slice(4);
+  }
+  return s;
+}
+
+function splitRootAndSegments(preprocessed: string): {
+  valid: boolean;
+  root: string;
+  segments: string[];
+  hasTraversal: boolean;
+} {
+  if (!preprocessed || INVALID_PATH_CHARS.test(preprocessed)) {
+    return { valid: false, root: '', segments: [], hasTraversal: false };
+  }
+
+  let root = '';
+  let rest = '';
+
+  if (/^[a-zA-Z]:(?:\\|$)/.test(preprocessed)) {
+    if (preprocessed.length === 2) {
+      return { valid: false, root: '', segments: [], hasTraversal: false };
+    }
+    root = preprocessed.slice(0, 3); // e.g. C:\
+    rest = preprocessed.slice(3);
+  } else if (preprocessed.startsWith('\\\\')) {
+    const trimmedUnc = preprocessed.slice(2).replace(/^\\+/, '');
+    const parts = trimmedUnc.split('\\').filter((p) => p.length > 0);
+    if (parts.length < 2 || parts[0].includes(':') || parts[1].includes(':')) {
+      return { valid: false, root: '', segments: [], hasTraversal: false };
+    }
+    root = `\\\\${parts[0]}\\${parts[1]}`;
+    rest = parts.slice(2).join('\\');
+  } else {
+    return { valid: false, root: '', segments: [], hasTraversal: false };
+  }
+
+  // Reject colons outside the drive root (e.g. NTFS alternate data streams)
+  if (rest.includes(':')) {
+    return { valid: false, root: '', segments: [], hasTraversal: false };
+  }
+
+  const rawParts = rest.split('\\').filter((p) => p.length > 0);
+  const resolved: string[] = [];
+  let hasTraversal = false;
+
+  for (const part of rawParts) {
+    if (part === '.') continue;
+    if (part === '..') {
+      hasTraversal = true;
+      if (resolved.length === 0) {
+        return { valid: false, root: '', segments: [], hasTraversal: true };
+      }
+      resolved.pop();
+      continue;
+    }
+    resolved.push(part);
+  }
+
+  return { valid: true, root, segments: resolved, hasTraversal };
+}
+
+/**
+ * Normalizes a rooted Windows drive or UNC path lexically (slashes, extended-length
+ * prefixes, trailing separators, and '.' segments).
+ * Limitation: Pure lexical normalization does not resolve filesystem junctions,
+ * symlinks, hardlinks, SUBST drives, or 8.3 short aliases.
+ */
+export function normalizeWindowsPath(
+  rawInput?: string,
+  options?: { rejectTraversal?: boolean }
+): string | undefined {
+  if (!rawInput) return undefined;
+  const preprocessed = preprocessWindowsPath(rawInput);
+  if (!preprocessed) return undefined;
+
+  const parsed = splitRootAndSegments(preprocessed);
+  if (!parsed.valid) return undefined;
+  if (options?.rejectTraversal && parsed.hasTraversal) return undefined;
+
+  if (parsed.segments.length === 0) {
+    return parsed.root;
+  }
+  if (parsed.root.endsWith('\\')) {
+    return `${parsed.root}${parsed.segments.join('\\')}`;
+  }
+  return `${parsed.root}\\${parsed.segments.join('\\')}`;
+}
+
+export function normalizeMatchPath(rawInput?: string): string | undefined {
+  if (!rawInput) return undefined;
+  const preprocessed = preprocessWindowsPath(rawInput);
+  if (!preprocessed) return undefined;
+
+  if (preprocessed.includes('..') || INVALID_PATH_CHARS.test(preprocessed)) {
+    const collapsed = preprocessed.replace(/\\+$/, '');
+    return collapsed.length > 0 ? collapsed : undefined;
+  }
+
+  const normalized = normalizeWindowsPath(preprocessed, { rejectTraversal: true });
+  if (normalized) return normalized;
+
+  const collapsed = preprocessed.replace(/\\+$/, '');
+  return collapsed.length > 0 ? collapsed : undefined;
+}
+
+export function normalizeExpectedPublisher(rawInput?: string): string | undefined {
+  if (!rawInput) return undefined;
+  const trimmed = rawInput.trim().replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ');
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function isWindowsPathUnderDirectory(candidateDir: string, ruleDir: string): boolean {
+  const normCand = normalizeWindowsPath(candidateDir);
+  const normRule = normalizeWindowsPath(ruleDir);
+  if (!normCand || !normRule) return false;
+
+  const candLower = normCand.toLowerCase();
+  const ruleLower = normRule.toLowerCase();
+
+  if (candLower === ruleLower) return true;
+  const prefix = ruleLower.endsWith('\\') ? ruleLower : `${ruleLower}\\`;
+  return candLower.startsWith(prefix);
+}
+
+export function getSimulatedProcessTarget(rule: Pick<AppRule, 'executable' | 'matchPath' | 'requireExactPath'>): string {
+  if (!rule.matchPath) {
+    return rule.requireExactPath ? '' : rule.executable;
+  }
+  const normMatch = normalizeWindowsPath(rule.matchPath, { rejectTraversal: true });
+  if (!normMatch || normMatch.length > 220) return '';
+  if (normMatch.toLowerCase().endsWith('.exe')) {
+    const lastSlash = normMatch.lastIndexOf('\\');
+    const fileName = lastSlash >= 0 ? normMatch.slice(lastSlash + 1) : '';
+    if (fileName.toLowerCase() !== rule.executable.toLowerCase()) return '';
+    return normMatch;
+  }
+  return normMatch.endsWith('\\') ? `${normMatch}${rule.executable}` : `${normMatch}\\${rule.executable}`;
+}
 
 export function normalizeExecutableName(rawInput: string): string {
   const trimmed = rawInput.trim().replace(/^["']|["']$/g, '');
@@ -68,18 +236,6 @@ export function normalizeExecutableName(rawInput: string): string {
   return baseName;
 }
 
-export function normalizeMatchPath(rawInput?: string): string | undefined {
-  if (!rawInput) return undefined;
-  const trimmed = rawInput.trim().replace(/^["']|["']$/g, '').replace(/\//g, '\\').replace(/\\+$/, '');
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-export function normalizeExpectedPublisher(rawInput?: string): string | undefined {
-  if (!rawInput) return undefined;
-  const trimmed = rawInput.trim().replace(/[\r\n\t]+/g, ' ');
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
 export function validateAppRule(
   draft: {
     name: string;
@@ -87,6 +243,7 @@ export function validateAppRule(
     matchPath?: string;
     requireExactPath?: boolean;
     expectedPublisher?: string;
+    confirmRepair?: boolean;
   },
   existingRules: AppRule[],
   editingRuleId?: string
@@ -128,16 +285,37 @@ export function validateAppRule(
     }
   }
 
-  if (draft.requireExactPath && !normalizedMatchPath) {
+  if (draft.matchPath && !draft.matchPath.trim()) {
+    errors.matchPath = 'Enter a folder or clear the field completely for any folder.';
+  } else if (draft.requireExactPath && !normalizedMatchPath) {
     errors.matchPath = 'Enter the install folder or full path when Exact Path Anti-Spoofing is enabled.';
   } else if (normalizedMatchPath) {
     if (normalizedMatchPath.length > 220) {
       errors.matchPath = 'Folder path filter must be 220 characters or fewer.';
-    } else if (normalizedMatchPath.includes('..')) {
+    } else if (
+      normalizedMatchPath.split(/[\\/]/).includes('..') ||
+      normalizedMatchPath.includes('..')
+    ) {
       errors.matchPath = 'Folder filter cannot contain parent directory traversal (..).';
     } else if (INVALID_PATH_CHARS.test(normalizedMatchPath)) {
       errors.matchPath = 'Folder filter contains invalid Windows path characters.';
+    } else {
+      const normPath = normalizeWindowsPath(normalizedMatchPath, { rejectTraversal: true });
+      if (!normPath) {
+        errors.matchPath = 'Enter a rooted Windows folder or .exe path (for example, C:\\Games\\MyGame).';
+      } else if (normPath.toLowerCase().endsWith('.exe') && !errors.executable) {
+        const lastSlash = normPath.lastIndexOf('\\');
+        const fullFile = lastSlash >= 0 ? normPath.slice(lastSlash + 1) : '';
+        if (fullFile.toLowerCase() !== normalizedExe.toLowerCase()) {
+          errors.matchPath = 'Full executable path filename must match the configured executable name.';
+        }
+      }
     }
+  }
+
+  if (!errors.matchPath && editingRuleId && !draft.confirmRepair &&
+      existingRules.some(rule => rule.id === editingRuleId && rule.invalidRestrictionReason)) {
+    errors.matchPath = 'Confirm the replacement restrictions before saving this rule.';
   }
 
   if (normalizedExpectedPublisher) {
@@ -352,28 +530,55 @@ export function verifyExecutableIdentity(
   candidatePathOrExe: string,
   candidatePublisher?: string
 ): boolean {
-  const normalizedExe = normalizeExecutableName(candidatePathOrExe).toLowerCase();
-  if (normalizedExe !== rule.executable.toLowerCase()) return false;
+  if (!candidatePathOrExe || !candidatePathOrExe.trim()) return false;
+  if (INVALID_PATH_CHARS.test(preprocessWindowsPath(candidatePathOrExe))) return false;
 
-  if (rule.matchPath) {
-    const cleanRulePath = rule.matchPath.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
-    const hasPath = candidatePathOrExe.includes('\\') || candidatePathOrExe.includes('/');
-    if (rule.requireExactPath) {
-      if (!hasPath) return false;
-      const cleanCandidate = candidatePathOrExe.replace(/\//g, '\\').toLowerCase();
-      const expectedFull = cleanRulePath.endsWith('.exe')
-        ? cleanRulePath
-        : `${cleanRulePath}\\${rule.executable.toLowerCase()}`;
-      if (cleanCandidate !== expectedFull) return false;
-    } else if (hasPath) {
-      const normalizedEntryPath = candidatePathOrExe.replace(/\//g, '\\').toLowerCase();
-      if (!normalizedEntryPath.includes(cleanRulePath)) return false;
+  const normalizedExe = normalizeExecutableName(candidatePathOrExe).toLowerCase();
+  if (!normalizedExe || normalizedExe !== rule.executable.toLowerCase()) return false;
+
+  const requiresPathCheck = Boolean(rule.matchPath) || Boolean(rule.requireExactPath);
+  const requiresPublisherCheck = Boolean(rule.expectedPublisher);
+
+  if (requiresPathCheck || requiresPublisherCheck) {
+    // Reject unresolved paths whenever a rule requires path or publisher verification.
+    const normCandidate = normalizeWindowsPath(candidatePathOrExe);
+    if (!normCandidate) return false;
+
+    const lastSlash = normCandidate.lastIndexOf('\\');
+    if (lastSlash < 0) return false;
+    const candidateFile = normCandidate.slice(lastSlash + 1).toLowerCase();
+    if (candidateFile !== rule.executable.toLowerCase()) return false;
+
+    if (requiresPathCheck) {
+      if (!rule.matchPath) return false;
+      const normRulePath = normalizeWindowsPath(rule.matchPath, { rejectTraversal: true });
+      if (!normRulePath || normRulePath.length > 220) return false;
+
+      const candLower = normCandidate.toLowerCase();
+      const ruleLower = normRulePath.toLowerCase();
+
+      if (ruleLower.endsWith('.exe')) {
+        if (candLower !== ruleLower) return false;
+      } else if (rule.requireExactPath) {
+        const expectedFull = ruleLower.endsWith('\\')
+          ? `${ruleLower}${rule.executable.toLowerCase()}`
+          : `${ruleLower}\\${rule.executable.toLowerCase()}`;
+        if (candLower !== expectedFull) return false;
+      } else {
+        const candidateDir =
+          lastSlash === 2 && normCandidate[1] === ':'
+            ? normCandidate.slice(0, 3)
+            : normCandidate.slice(0, lastSlash);
+        if (!isWindowsPathUnderDirectory(candidateDir, normRulePath)) return false;
+      }
     }
   }
 
   if (rule.expectedPublisher) {
-    if (!candidatePublisher) return false;
-    if (!candidatePublisher.toLowerCase().includes(rule.expectedPublisher.toLowerCase())) {
+    const normExpected = normalizeExpectedPublisher(rule.expectedPublisher);
+    const normActual = normalizeExpectedPublisher(candidatePublisher);
+    if (!normExpected || !normActual) return false;
+    if (normActual.toLowerCase() !== normExpected.toLowerCase()) {
       return false;
     }
   }
@@ -381,21 +586,124 @@ export function verifyExecutableIdentity(
   return true;
 }
 
-function matchesRunningEntry(rule: AppRule, rawEntry: string): boolean {
-  const normalizedExe = normalizeExecutableName(rawEntry).toLowerCase();
-  if (normalizedExe !== rule.executable.toLowerCase()) return false;
-  if (!rule.matchPath) return true;
-  if (rawEntry.includes('\\') || rawEntry.includes('/')) {
-    return verifyExecutableIdentity(
-      { ...rule, expectedPublisher: undefined },
-      rawEntry
-    );
+export function normalizeRunningProcessInput(entry: RunningProcessInput): {
+  target: string;
+  simulatedPublisher?: string;
+  publisherTrust: SimulatedPublisherTrust;
+} {
+  if (typeof entry === 'string') {
+    return { target: entry, simulatedPublisher: undefined, publisherTrust: 'unknown' };
   }
-  return true;
+  return {
+    target: entry.target,
+    simulatedPublisher: entry.simulatedPublisher,
+    publisherTrust: entry.publisherTrust ?? 'unknown',
+  };
+}
+
+export function createSimulatedProcessForRule(rule: AppRule): SimulatedProcessEntry {
+  const target = getSimulatedProcessTarget(rule);
+  const pub = normalizeExpectedPublisher(rule.expectedPublisher);
+  if (pub) {
+    return {
+      target,
+      simulatedPublisher: pub,
+      publisherTrust: 'synthetic-verified',
+    };
+  }
+  return {
+    target,
+    publisherTrust: 'unknown',
+  };
+}
+
+export function matchesRunningEntry(rule: AppRule, rawEntry: RunningProcessInput): boolean {
+  if (rule.invalidRestrictionReason) return false;
+  const normalizedInput = normalizeRunningProcessInput(rawEntry);
+  const candidateTarget = normalizedInput.target;
+  if (!candidateTarget || !candidateTarget.trim()) return false;
+
+  if (rule.expectedPublisher) {
+    // Publisher-restricted rules must NEVER match unknown/untrusted or string-only entries.
+    if (normalizedInput.publisherTrust !== 'synthetic-verified') {
+      return false;
+    }
+    if (rule.matchPath || rule.requireExactPath) {
+      return verifyExecutableIdentity(rule, candidateTarget, normalizedInput.simulatedPublisher);
+    }
+    const normalizedExe = normalizeExecutableName(candidateTarget).toLowerCase();
+    if (!normalizedExe || normalizedExe !== rule.executable.toLowerCase()) return false;
+    const normExpected = normalizeExpectedPublisher(rule.expectedPublisher);
+    const normActual = normalizeExpectedPublisher(normalizedInput.simulatedPublisher);
+    return Boolean(normExpected && normActual && normActual.toLowerCase() === normExpected.toLowerCase());
+  }
+
+  if (rule.matchPath || rule.requireExactPath) {
+    return verifyExecutableIdentity(rule, candidateTarget);
+  }
+  const normalizedExe = normalizeExecutableName(candidateTarget).toLowerCase();
+  return normalizedExe.length > 0 && normalizedExe === rule.executable.toLowerCase();
+}
+
+export function isRuleSimulatedRunning(
+  rule: AppRule,
+  runningEntries: RunningProcessInput[]
+): boolean {
+  if (!rule.enabled || rule.invalidRestrictionReason) return false;
+  return runningEntries.some((entry) => matchesRunningEntry(rule, entry));
+}
+
+export function toggleRuleSimulatedProcess(params: {
+  rule: AppRule;
+  runningEntries: RunningProcessInput[];
+}): { nextRunning: RunningProcessInput[]; stopped: boolean } {
+  const { rule, runningEntries } = params;
+  const currentlyRunning = isRuleSimulatedRunning(rule, runningEntries);
+  if (currentlyRunning) {
+    return {
+      nextRunning: runningEntries.filter((entry) => !matchesRunningEntry(rule, entry)),
+      stopped: true,
+    };
+  }
+  if (!rule.enabled) {
+    return { nextRunning: runningEntries, stopped: false };
+  }
+  const candidate = createSimulatedProcessForRule(rule);
+  if (!candidate.target || !matchesRunningEntry(rule, candidate)) {
+    return { nextRunning: runningEntries, stopped: false };
+  }
+  return {
+    nextRunning: [...runningEntries, candidate],
+    stopped: false,
+  };
+}
+
+export function reconcileRunningEntriesAfterRuleEdit(
+  previousRule: AppRule,
+  updatedRule: AppRule,
+  nextRules: AppRule[],
+  runningEntries: RunningProcessInput[]
+): RunningProcessInput[] {
+  return runningEntries.filter((entry) => {
+    if (!matchesRunningEntry(previousRule, entry)) return true;
+    if (updatedRule.enabled && matchesRunningEntry(updatedRule, entry)) return true;
+    return nextRules.some((r) => r.enabled && r.id !== updatedRule.id && matchesRunningEntry(r, entry));
+  });
+}
+
+export function removeDeletedRuleFromRunning(
+  removedRule: AppRule,
+  remainingRules: AppRule[],
+  runningEntries: RunningProcessInput[]
+): RunningProcessInput[] {
+  return runningEntries.filter((entry) => {
+    if (!matchesRunningEntry(removedRule, entry)) return true;
+    return remainingRules.some((r) => r.enabled && matchesRunningEntry(r, entry));
+  });
 }
 
 export function resolveActivePreset(params: {
-  runningExecutables: string[];
+  runningExecutables: RunningProcessInput[];
   rules: AppRule[];
   settings: WatcherSettings;
   onBattery: boolean;
@@ -471,7 +779,9 @@ export function resolveActivePreset(params: {
 
   const matchedRules = rules.filter(
     (rule) =>
-      rule.enabled && runningExecutables.some((entry) => matchesRunningEntry(rule, entry))
+      rule.enabled &&
+      !rule.invalidRestrictionReason &&
+      runningExecutables.some((entry) => matchesRunningEntry(rule, entry))
   );
 
   if (matchedRules.length === 0) {
@@ -523,6 +833,7 @@ export function resolveActivePreset(params: {
     return {
       activePreset: guarded.preset,
       matchedRules,
+      winningRule: chosenRule,
       isAppActive: true,
       batteryBlocked: true,
       failSafeTriggered: guarded.triggered,
@@ -532,19 +843,22 @@ export function resolveActivePreset(params: {
     };
   }
 
+  const syntheticPublisherMatched = Boolean(chosenRule.expectedPublisher);
   const guarded = applyThermalFailSafe(targetPreset, currentSensors, settings.biosFailSafeGuard);
   const othersCount = matchedRules.length - 1;
   const suffix = othersCount > 0 ? ` (+${othersCount} other active)` : '';
+  const pubNote = syntheticPublisherMatched ? ' [synthetic publisher identity]' : '';
 
   return {
     activePreset: guarded.preset,
     matchedRules,
+    winningRule: chosenRule,
     isAppActive: true,
     batteryBlocked: false,
     failSafeTriggered: guarded.triggered,
     reason: guarded.triggered
       ? `Thermal fail-safe held ${PRESET_CATALOG[guarded.preset].label} for ${chosenRule.executable}.`
-      : `Detected ${chosenRule.executable}${suffix}. Switched to ${PRESET_CATALOG[guarded.preset].label}.`,
+      : `Detected ${chosenRule.executable}${suffix}${pubNote}. Switched to ${PRESET_CATALOG[guarded.preset].label}.`,
   };
 }
 
@@ -786,6 +1100,113 @@ function sanitizeOverlayCorner(value: unknown): OverlayCorner {
   return DEFAULT_SETTINGS.overlayCorner;
 }
 
+function parseOptionalStrictBool(
+  value: unknown,
+  defaultValue: boolean
+): { valid: boolean; parsed: boolean } {
+  if (value === undefined || value === null) {
+    return { valid: true, parsed: defaultValue };
+  }
+  if (typeof value === 'boolean') {
+    return { valid: true, parsed: value };
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed === 'true') return { valid: true, parsed: true };
+    if (trimmed === 'false') return { valid: true, parsed: false };
+  }
+  return { valid: false, parsed: defaultValue };
+}
+
+function parseStoredRule(raw: unknown, idx: number): AppRule {
+  const stored = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  // Revalidate the original restriction, including quarantined rows saved by older builds.
+  const r = {
+    ...stored,
+    matchPath: stored.rawMatchPathValue ?? stored.matchPath,
+    requireExactPath: stored.rawRequireExactPathValue ?? stored.requireExactPath,
+  } as Record<string, unknown>;
+  const id = typeof r.id === 'string' && r.id ? r.id : `rule-${idx + 1}`;
+  const name = typeof r.name === 'string' ? r.name : 'App';
+  const executable =
+    typeof r.executable === 'string' ? normalizeExecutableName(r.executable) : 'app.exe';
+  const expectedPublisher =
+    typeof r.expectedPublisher === 'string'
+      ? normalizeExpectedPublisher(r.expectedPublisher)
+      : undefined;
+  const targetPreset = sanitizePreset(r.targetPreset, 'performance');
+  const exitPreset = sanitizeExitChoice(r.exitPreset);
+
+  const enabledParsed = parseOptionalStrictBool(r.enabled, true);
+  const reqExactParsed = parseOptionalStrictBool(r.requireExactPath, false);
+  const intendedEnabled = r.intendedEnabled === undefined
+    ? parseOptionalStrictBool(r.enabled, false).parsed
+    : r.intendedEnabled === true;
+
+  let invalidReason: string | undefined;
+  let normalizedMatchPath: string | undefined;
+  let rawMatchPathValue: unknown;
+  let rawRequireExactPathValue: unknown;
+
+  if (!reqExactParsed.valid) {
+    invalidReason = 'Malformed requireExactPath boolean value';
+    rawRequireExactPathValue = r.requireExactPath;
+  }
+
+  const hasMatchProp = Object.prototype.hasOwnProperty.call(r, 'matchPath') &&
+    r.matchPath !== undefined &&
+    r.matchPath !== null &&
+    r.matchPath !== '';
+
+  if (hasMatchProp) {
+    if (typeof r.matchPath !== 'string') {
+      invalidReason = invalidReason ?? 'Malformed matchPath type';
+      rawMatchPathValue = r.matchPath;
+    } else if (r.matchPath.length > 0 && r.matchPath.trim().length === 0) {
+      invalidReason = invalidReason ?? 'Whitespace-only matchPath restriction';
+      normalizedMatchPath = r.matchPath;
+      rawMatchPathValue = r.matchPath;
+    } else {
+      const norm = normalizeWindowsPath(r.matchPath, { rejectTraversal: true });
+      if (!norm || norm.length > 220) {
+        invalidReason = invalidReason ?? 'Invalid or overlength matchPath restriction';
+        normalizedMatchPath = r.matchPath.trim();
+        rawMatchPathValue = r.matchPath;
+      } else if (norm.toLowerCase().endsWith('.exe')) {
+        const lastSlash = norm.lastIndexOf('\\');
+        const fullFile = lastSlash >= 0 ? norm.slice(lastSlash + 1) : '';
+        if (fullFile.toLowerCase() !== executable.toLowerCase()) {
+          invalidReason = invalidReason ?? 'Full path filename does not match executable';
+          normalizedMatchPath = r.matchPath.trim();
+          rawMatchPathValue = r.matchPath;
+        } else {
+          normalizedMatchPath = norm;
+        }
+      } else {
+        normalizedMatchPath = norm;
+      }
+    }
+  } else if (reqExactParsed.valid && reqExactParsed.parsed) {
+    invalidReason = invalidReason ?? 'requireExactPath enabled without matchPath';
+    rawRequireExactPathValue = r.requireExactPath;
+  }
+
+  return {
+    id,
+    name,
+    executable,
+    matchPath: normalizedMatchPath,
+    requireExactPath: reqExactParsed.valid ? reqExactParsed.parsed : false,
+    expectedPublisher,
+    targetPreset,
+    exitPreset,
+    enabled: invalidReason ? false : (enabledParsed.valid ? enabledParsed.parsed : false),
+    ...(invalidReason ? { invalidRestrictionReason: invalidReason, intendedEnabled } : {}),
+    ...(rawMatchPathValue !== undefined ? { rawMatchPathValue } : {}),
+    ...(rawRequireExactPathValue !== undefined ? { rawRequireExactPathValue } : {}),
+  };
+}
+
 export function loadStoredConfig(): AppConfig {
   if (typeof window === 'undefined' || !window.localStorage) {
     return { rules: SEED_APP_RULES, settings: DEFAULT_SETTINGS };
@@ -798,20 +1219,7 @@ export function loadStoredConfig(): AppConfig {
     }
     const parsed = JSON.parse(raw) as Partial<AppConfig>;
     const rawRules = Array.isArray(parsed.rules) ? parsed.rules : SEED_APP_RULES;
-    const rules: AppRule[] = rawRules.map((r, idx) => ({
-      id: typeof r.id === 'string' && r.id ? r.id : `rule-${idx + 1}`,
-      name: typeof r.name === 'string' ? r.name : 'App',
-      executable: typeof r.executable === 'string' ? normalizeExecutableName(r.executable) : 'app.exe',
-      matchPath: typeof r.matchPath === 'string' ? normalizeMatchPath(r.matchPath) : undefined,
-      requireExactPath: typeof r.requireExactPath === 'boolean' ? r.requireExactPath : false,
-      expectedPublisher:
-        typeof r.expectedPublisher === 'string'
-          ? normalizeExpectedPublisher(r.expectedPublisher)
-          : undefined,
-      targetPreset: sanitizePreset(r.targetPreset, 'performance'),
-      exitPreset: sanitizeExitChoice(r.exitPreset),
-      enabled: typeof r.enabled === 'boolean' ? r.enabled : true,
-    }));
+    const rules: AppRule[] = rawRules.map((r, idx) => parseStoredRule(r, idx));
 
     const s: Partial<WatcherSettings> = parsed.settings ?? {};
     const batteryFallback =
@@ -911,7 +1319,10 @@ export function loadStoredConfig(): AppConfig {
 export function saveStoredConfig(config: AppConfig): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+    const rules = config.rules.map(rule => rule.invalidRestrictionReason
+      ? { ...rule, enabled: false }
+      : rule);
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...config, rules }));
   } catch {
     // Ignore storage quota errors in restricted frames
   }
