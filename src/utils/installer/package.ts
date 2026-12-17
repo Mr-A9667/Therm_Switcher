@@ -99,7 +99,10 @@ try {
   $child.WaitForExit();
   $code=$child.ExitCode;
   $child.Dispose();
-  if($code -ne 0){[Console]::Error.WriteLine('ThermSwitch setup exited with code '+$code)};
+  if($code -ne 0){
+    $hint=@{2='Compilation failed.';5='Changes rolled back.';6='Setup stopped. Preserve recovery files in ProgramData\ThermSwitchInstaller.';7='Another setup is running.';8='Committed with warnings. Check installed state.';90='Development build. Setup disabled.'};
+    [Console]::Error.WriteLine('ThermSwitch setup exited with code '+$code+'. '+$hint[$code])
+  };
   exit $code
 } catch {
   $reason=$_.Exception.GetBaseException();

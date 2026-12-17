@@ -73,6 +73,47 @@ test('1C.2: reject untrusted owners, public recovery ACLs, redirected directorie
   Reject {Assert-MachinePath $root $true} 'Unsafe path'
 `));
 
+test('Windows ACL: legacy Uninstall inheritance is narrow and new registration is protected', t => probe(t, String.raw`
+  $prefix='O:BAG:SYD:AI(A;ID;KA;;;BA)(A;ID;KA;;;SY)(A;ID;KR;;;BU)'
+  $legacy=$prefix+'(A;ID;CCDCLCSWRPSDRC;;;S-1-5-13)(A;CIIOID;SDGWGR;;;S-1-5-13)'
+  $acl=New-RegistrationPolicy $legacy
+  Assert-RegistrationAcl $acl
+  $fresh=New-RegistrationPolicy $null
+  Require ($fresh.AreAccessRulesProtected -and $fresh.GetSecurityDescriptorSddlForm('Access') -notmatch 'S-1-5-13') 'unsafe new key'
+  foreach ($ace in '(A;;0x3001f;;;S-1-5-13)','(A;ID;0x7001f;;;S-1-5-13)','(A;ID;0x3001f;;;BU)','(A;ID;KA;;;WD)') {
+    Reject {New-RegistrationPolicy ($prefix+$ace)} 'Writable'
+  }
+  Reject {New-RegistrationPolicy ($legacy.Replace('O:BA','O:S-1-5-13'))} 'Untrusted'
+`));
+
+test('Windows ACL: only the requester inherited delete grant is accepted on menu resources', t => probe(t, String.raw`
+  $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  $prefix='O:SYG:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)'
+  foreach ($parent in $true,$false) {
+    $acl=if ($parent) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
+    $flags=if ($parent) { 'OICIID' } else { 'ID' }
+    $acl.SetSecurityDescriptorSddlForm($prefix+'(A;'+$flags+';DTSD;;;'+$sid+')')
+    Assert-Descriptor $acl $false $parent $true
+    Reject {Assert-Descriptor $acl $false $parent} 'Unsafe'
+    Reject {Assert-Descriptor $acl $true $parent $true} 'permissions'
+    foreach ($ace in ('(A;;DTSD;;;'+$sid+')'),'(A;ID;DTSD;;;BU)',('(A;ID;0x10042;;;'+$sid+')'),'(A;ID;WD;;;BU)','(A;ID;0x2;;;WD)') {
+      $acl.SetSecurityDescriptorSddlForm($prefix+$ace)
+      Reject {Assert-Descriptor $acl $false $parent $true} 'Unsafe'
+    }
+  }
+`));
+
+test('Windows ACL: rollback restores changed owner and group and rejects untrusted owners', t => probe(t, String.raw`
+  $acl=[Security.AccessControl.FileSecurity]::new()
+  $acl.SetSecurityDescriptorSddlForm('O:BAG:BA'+(Get-InstallPolicy $false))
+  Require $acl.AreAccessRulesProtected 'shortcut policy inherits delete rights'
+  Assert-Descriptor $acl $false $false
+  $expected='O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+  Set-RestoredDescriptor $acl $expected image
+  Assert-Same ($acl.GetSecurityDescriptorSddlForm('Owner,Group,Access')) $expected owner
+  Reject {Set-RestoredDescriptor $acl ($expected.Replace('O:SY','O:BU')) image} 'owner'
+`));
+
 test('1C.2: exclusive lock is busy until released, including after process exit', t => probe(t, String.raw`
   Use-ScratchAcl
   $first=Enter-RecoveryLock $root
@@ -419,6 +460,15 @@ test('1C.3B: unsupported credentials, other users and foreign task actions fail 
   $def=@{Principal=@{LogonType=3;UserId=$user.User.Value};Actions=$actions;Triggers=$triggers}
   foreach ($list in $actions,$triggers) { Add-Member -InputObject $list -MemberType ScriptMethod -Name Item -Value {param($n) $this[$n-1]} -Force }
   Assert-TaskIdentity $def $user
+  $def.Principal.UserId=$user.Name
+  $def.Settings=@{}
+  $scheduler=[pscustomobject]@{}
+  $scheduler | Add-Member ScriptMethod GetFolder { return $this }
+  $scheduler | Add-Member ScriptMethod NewTask { return $def }
+  $scheduler | Add-Member ScriptMethod RegisterTaskDefinition { $script:principal=$args[3] }
+  function Get-Scheduler {return $scheduler}
+  Set-StartupDefinition @{xml='legacy'} $false
+  Require ($principal -ceq $user.Name) 'legacy principal rewritten'
   foreach ($kind in 1,2,4,5,6) {
     $def.Principal.LogonType=$kind
     Reject { Assert-TaskIdentity $def $user } 'Unsupported'
@@ -706,6 +756,26 @@ test('1C.3C: a flushed unpublished commit cannot win over the last durable step'
   finishWorker,
 ]));
 
+test('Windows startup: committed disabled task permits upgrade but changed definition does not', t => probe(t,[
+  startWorker('after-Committed'),
+  worker('',String.raw`
+    $live.activation.enabled=$false
+    Require ((Recover) -eq 'Committed') 'disabled startup blocked upgrade'
+    Require (!$events.Count -and !$live.activation.enabled) 'preflight changed preference'
+    $live.activation.xml='foreign'
+    Require ((Recover) -eq 'CommittedWarning') 'foreign task accepted'
+  `),
+]));
+
+test('Windows startup: disabling during commit remains a conflict', t => probe(t,[
+  startWorker('Committed'),
+  worker('',String.raw`
+    $live.activation.enabled=$false
+    Reject {Recover} 'Unexpected integration state: activation'
+    Require (!$events.Count) 'changed conflicting task'
+  `),
+]));
+
 test('1C.4B: uncommitted settings edits remain conflicts and survive recovery', t => probe(t,[
   startWorker('Committed'),
   worker('',String.raw`
@@ -725,14 +795,17 @@ test('1C.4B: upgrade preserves edited seed and rechecks the new baseline after c
   $edit='{"apps":[],"settings":{}}'
   [IO.File]::WriteAllText($path+'.tmp',$edit)
   [IO.File]::Replace($path+'.tmp',$path,$path+'.old')
+  $live.activation.enabled=$false
   $entries=@{'apps.json'=1}
   function New-ProtectedStage { return [IO.Directory]::CreateDirectory($env:FIXTURE+'\scratch').FullName }
+  function Open-MenuDirectory { return [SetupOwnership]::Pin($env:FIXTURE,$false,$false) }
   function Get-Integrations { return @{registry=(Get-Registration);task=(With-Enabled $live.activation $live.activation.enabled)} }
   [IO.File]::WriteAllText($env:STAGE_EXE,'upgrade')
   function Invoke-Setup($destination,$history) {
     $root=$env:FIXTURE
     $next=Start-Preparation $destination $history $true LocalApplicationData $true
     Require ($next.record.kind -eq 'Upgrade') 'wrong operation'
+    Require (!$next.inventory.task.enabled) 'disabled state not captured'
     Invoke-InstallTransaction $next $true
     return 0
   }
@@ -750,6 +823,35 @@ test('1C.4B: stale registration cannot authorize replacing an unrelated legacy i
   Require ([IO.File]::ReadAllText($dir+'\'+$ownedFiles.image) -eq 'old image') 'image lost'
 `));
 
+test('Windows ACL: menu and staged link resist replacement and rollback leaves a foreign link intact', t => probe(t, removalWorker('',String.raw`
+  $menu=$env:FIXTURE+'\menu'
+  $null=[IO.Directory]::CreateDirectory($menu)
+  function Get-SetupRoot { return $menu }
+  $pin=Open-MenuDirectory
+  try {
+    try { [IO.Directory]::Move($menu,$menu+'.other') } catch [IO.IOException] {}
+    Require ([IO.Directory]::Exists($menu)) 'menu renamed under pin'
+    $env:START_MENU=$menu+'\ThermSwitch.lnk'
+    $tx=@{record=@{id='scratch'}}
+    $digest=New-ShortcutSource $tx
+    function Get-IntegrationValue($tx,$key) {
+      $tmp=[IO.Directory]::GetFiles($menu,'*.tmp')
+      Require ($tmp.Count -eq 1) 'missing staged link'
+      try { [IO.File]::Delete($tmp[0]) } catch [IO.IOException] {}
+      Require ([IO.File]::Exists($tmp[0])) 'staged link deleted'
+      if ([IO.File]::Exists($env:START_MENU)) { return Get-Digest (Read-Bounded $env:START_MENU) }
+    }
+    Set-Shortcut $tx $digest $null
+    [IO.File]::WriteAllText($tx.linkSource,'upgrade')
+    $next=Get-Digest (Read-Bounded $tx.linkSource)
+    Set-Shortcut $tx $next $digest
+    Assert-Same (Get-Digest (Read-Bounded $env:START_MENU)) $next shortcut
+    [IO.File]::WriteAllText($env:START_MENU,'foreign')
+    Reject {Set-Shortcut $tx $null $next} 'shortcut'
+    Require ([IO.File]::ReadAllText($env:START_MENU) -ceq 'foreign') 'deleted unrelated link'
+  } finally { $pin.Dispose() }
+`)));
+
 function removalWorker(boundary: string, script: string) {
   return worker(boundary, String.raw`
     # Install only scratch bytes and mocked registrations through the generated functions.
@@ -757,6 +859,7 @@ function removalWorker(boundary: string, script: string) {
     $adapterWrite=(Get-Command Set-IntegrationValue).ScriptBlock
     $removeFile=(Get-Command Remove-OwnedObject).ScriptBlock
     $script:requests=0
+    function New-ShortcutStream($temp,$rights) { return [IO.FileStream]::new($temp,'CreateNew',$rights,'Read',4096,'None') }
     function Write-Host($message) { $script:notice=$message }
     function Request-RemovalReset { $script:requests++; return !$resetFailure }
     function New-ShortcutSource($tx) {

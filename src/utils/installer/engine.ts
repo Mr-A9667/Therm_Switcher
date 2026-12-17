@@ -131,6 +131,7 @@ function Invoke-Setup($root,$history) {
         }
     }
     $folder = New-ProtectedStage
+    $menuPin = $null
     $cleanup = $true
     try {
         Set-Location -LiteralPath $folder
@@ -151,6 +152,7 @@ function Invoke-Setup($root,$history) {
             catch { [Console]::Error.WriteLine($_.Exception.Message); return 2 }
         }
         Initialize-ProcessApi $folder
+        $menuPin = Open-MenuDirectory
         $prepared = Start-Preparation $root $history $install $base $autoStart
         $cleanup = $false
         if ($install) {
@@ -164,6 +166,7 @@ function Invoke-Setup($root,$history) {
                 throw
             }
             if ($prepared.record.state -cne 'Committed') { throw 'Installation not committed.' }
+            Write-Host 'Installation complete. Open ThermSwitch from the Start Menu.'
             $cleanup = $true
             return 0
         } else {
@@ -172,6 +175,7 @@ function Invoke-Setup($root,$history) {
             return $status
         }
     } finally {
+        if ($menuPin) { $menuPin.Dispose() }
         Set-Location -LiteralPath $system
         [Environment]::CurrentDirectory = $system
         if ($cleanup) {
@@ -187,10 +191,13 @@ function Invoke-CheckedOperation($root,$history) {
     if ($last -and $last.state -cne 'RolledBack' -and
         !(!$install -and $last.operation -eq 'Install' -and $last.state -eq 'Committed')) {
         $stage = New-ProtectedStage
+        $menuPin = $null
         try {
             Initialize-ProcessApi $stage
+            $menuPin = Open-MenuDirectory
             $result = Invoke-Recovery $root $history
         } finally {
+            if ($menuPin) { $menuPin.Dispose() }
             try { [IO.Directory]::Delete($stage,$true) } catch { Write-Warning 'Recovery staging retained.' }
         }
         if ($result -eq 'CommittedWarning') { return 8 }

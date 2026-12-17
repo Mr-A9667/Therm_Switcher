@@ -144,14 +144,24 @@ using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 public static class SetupOwnership {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes {
+        public int length;
+        public IntPtr descriptor;
+        public int inherit;
+    }
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode)]
     private static extern int RegCreateKeyEx(SafeRegistryHandle parent, string name, int unused,
-        string cls, int options, int access, IntPtr security, out SafeRegistryHandle result, out int disposition);
-    public static void CreateRegistration(SafeRegistryHandle parent) {
+        string cls, int options, int access, ref SecurityAttributes security, out SafeRegistryHandle result, out int disposition);
+    public static void CreateRegistration(SafeRegistryHandle parent, byte[] descriptor) {
         SafeRegistryHandle key;
         int disposition;
-        int error = RegCreateKeyEx(parent, "ThermSwitchG15", 0, null, 0, 0x20019, IntPtr.Zero, out key, out disposition);
-        if (error != 0) throw new Win32Exception(error);
+        var pin = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+        try {
+            var sa = new SecurityAttributes { length = Marshal.SizeOf(typeof(SecurityAttributes)), descriptor = pin.AddrOfPinnedObject() };
+            int error = RegCreateKeyEx(parent, "ThermSwitchG15", 0, null, 0, 0x20019, ref sa, out key, out disposition);
+            if (error != 0) throw new Win32Exception(error);
+        } finally { pin.Free(); }
         key.Dispose();
         if (disposition != 1) throw new InvalidOperationException("Registration collision.");
     }
@@ -163,11 +173,15 @@ public static class SetupOwnership {
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, byte[] data, int length);
     public static void PublishSeed(SafeFileHandle file, string destination) {
-        // FILE_RENAME_INFO: ReplaceIfExists=false, aligned null RootDirectory,
+        PublishFile(file, destination, false);
+    }
+    public static void PublishFile(SafeFileHandle file, string destination, bool replace) {
+        // FILE_RENAME_INFO: ReplaceIfExists, aligned null RootDirectory,
         // byte length and a full UTF-16 path. No pathname lookup of the source.
         var name = Encoding.Unicode.GetBytes(destination);
         int lengthOffset = 2 * IntPtr.Size;
         var data = new byte[lengthOffset + 4 + name.Length + 2];
+        if (replace) data[0] = 1;
         BitConverter.GetBytes(name.Length).CopyTo(data, lengthOffset);
         name.CopyTo(data, lengthOffset + 4);
         if (!SetFileInformationByHandle(file, 3, data, data.Length)) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -175,7 +189,14 @@ public static class SetupOwnership {
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle file, [Out] uint[] info);
     public static SafeFileHandle Pin(string path, bool owned, bool moving) {
-        var h = CreateFile(path, owned ? 0x10080u : 0x80u, moving ? 7 : 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        return OpenPinned(path, owned ? 0x10080u : 0x80u, moving ? 7 : 3);
+    }
+    public static SafeFileHandle PinMenu(string path) {
+        // An attributes-only open does not prevent directory renames.
+        return OpenPinned(path, 0x81u, 3); // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+    }
+    private static SafeFileHandle OpenPinned(string path, uint access, int share) {
+        var h = CreateFile(path, access, share, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
         if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
         return h;
     }

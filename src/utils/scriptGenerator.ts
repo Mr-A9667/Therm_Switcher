@@ -158,7 +158,7 @@ Automatic restoration after interruption is not available yet.
 Quick Install:
 1. Extract this entire folder (${PACKAGE_FOLDER_NAME}) to any location.
 2. Double-click Install-ThermSwitchG15.bat and click Yes on the UAC prompt.
-3. ThermSwitch compiles natively into C:\\Program Files\\ThermSwitch and opens automatically.
+3. After installation in C:\\Program Files\\ThermSwitch, open ThermSwitch from the Start Menu.
 
 The installer compiles an unsigned executable locally. It does not create or trust certificates.
 Windows or your organization may block unsigned apps. Do not disable security protections.
@@ -9640,7 +9640,7 @@ export function generateAllArtifacts(config: AppConfig): GeneratedArtifact[] {
       id: 'install-bat',
       filename: 'Install-ThermSwitchG15.bat',
       label: 'Windows 11 Native Installer (.bat)',
-      summary: 'Requests administrator access, compiles an unsigned app locally, installs it in protected Program Files and opens ThermSwitch.',
+      summary: 'Requests administrator access, compiles an unsigned app locally and installs it in protected Program Files. Open ThermSwitch from the Start Menu.',
       content: generateWindowsInstallerBatchFile(config),
     },
     {

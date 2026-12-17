@@ -8,19 +8,37 @@ function Assert-Same($actual,$expected,$key) {
     if (!(Test-Same $actual $expected)) { throw ('Unexpected integration state: '+$key) }
 }
 
+function Assert-RegistrationAcl($acl) {
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+    if ($owner -notin $trustedOwners -or !$rules.Count) { throw 'Untrusted Installed Apps key.' }
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -in $trustedOwners -or
+            ($rule.PropagationFlags -band 2)) { continue }
+        # Legacy Uninstall child only. Never trust this SID as an owner or
+        # accept explicit grants, extra rights or a protected imitation.
+        if (!$acl.AreAccessRulesProtected -and $rule.IsInherited -and
+            $rule.IdentityReference.Value -eq 'S-1-5-13' -and [int]$rule.RegistryRights -eq 0x3001f -and
+            !$rule.InheritanceFlags -and !$rule.PropagationFlags) { continue }
+        if ([int]$rule.RegistryRights -band 0xD0006) { throw 'Writable Installed Apps key.' }
+    }
+}
+
+function New-RegistrationPolicy($original) {
+    $acl = [Security.AccessControl.RegistrySecurity]::new()
+    $sddl = if ($original) { $original } else { 'O:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;BU)' }
+    $acl.SetSecurityDescriptorSddlForm($sddl)
+    Assert-RegistrationAcl $acl
+    return $acl
+}
+
 function Get-Registration {
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($uninstallParent+'\'+$productKey)
     if (!$key) { return $null }
     try {
         $acl = $key.GetAccessControl()
-        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-        if ($owner -notin $trustedOwners -or $key.SubKeyCount) { throw 'Untrusted Installed Apps key.' }
-        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trustedOwners -and
-                !($rule.PropagationFlags -band 2) -and ([int]$rule.RegistryRights -band 0xD0006)) {
-                throw 'Writable Installed Apps key.'
-            }
-        }
+        if ($key.SubKeyCount) { throw 'Untrusted Installed Apps key.' }
+        Assert-RegistrationAcl $acl
         $values = [ordered]@{}
         foreach ($name in $registrationNames) {
             if ($name -notin $key.GetValueNames()) { continue }
@@ -117,6 +135,7 @@ function Set-StartupDefinition($entry,$exists) {
     if ($entry.xml) {
         $definition.XmlText = $entry.xml
         Assert-TaskIdentity $definition ([Security.Principal.WindowsIdentity]::GetCurrent())
+        $sid = $definition.Principal.UserId
     } else {
         $definition.RegistrationInfo.Source = $entry.tag
         $definition.Principal.UserId = $sid
@@ -202,23 +221,45 @@ function New-ShortcutSource($tx) {
     return Get-Digest (Read-Bounded $tx.linkSource)
 }
 
+function New-ShortcutStream($temp,$rights) {
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm('O:BA'+(Get-InstallPolicy $false))
+    return [IO.FileStream]::new($temp,'CreateNew',$rights,'Read',4096,'None',$acl)
+}
+
 function Set-Shortcut($tx,$digest,$before) {
     $path = $env:START_MENU
-    if (!$digest) { [IO.File]::Delete($path); return }
+    if (!$digest) {
+        $file = [IO.FileStream]::new($path,'Open',[Security.AccessControl.FileSystemRights]'Read,Delete','None',4096,'None')
+        try {
+            $null = [SetupOwnership]::Identity($file.SafeFileHandle,$false)
+            if ($file.Length -gt 16777216) { throw 'Unexpected shortcut size.' }
+            Assert-Same (Get-Digest ([IO.BinaryReader]::new($file).ReadBytes([int]$file.Length))) $before shortcut
+            [SetupOwnership]::RemoveOwned($file.SafeFileHandle)
+        } finally { $file.Dispose() }
+        return
+    }
     $source = if ($tx.undoing) { $tx.folder+'\shortcut' } else { $tx.linkSource }
     Assert-MachinePath $source $true
     $bytes = Read-Bounded $source
     if ((Get-Digest $bytes) -cne $digest) { throw 'Shortcut source changed.' }
     $temp = $path+'.'+$tx.record.id+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
-    $stream = [IO.File]::Open($temp,'CreateNew','Write','None')
+    $rights = [Security.AccessControl.FileSystemRights]'Read,Write,Delete'
+    $stream = if ($tx.undoing) { [IO.FileStream]::new($temp,'CreateNew',$rights,'Read',4096,'None') }
+              else { New-ShortcutStream $temp $rights }
     try {
-        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
-        Assert-MachinePath $temp
-        if ($tx.record.operation -eq 'Uninstall') { Restore-FileSecurity $tx shortcut $temp }
+        $stream.Write($bytes,0,$bytes.Length)
+        $stream.Flush($true)
+        if ($tx.undoing) { Restore-FileSecurity $tx shortcut $temp }
+        else { Assert-MachinePath $temp }
+        # DELETE_CHILD on the parent can override a protected link DACL.
+        # Keep the source open without delete sharing and publish by handle.
         Assert-Same (Get-IntegrationValue $tx shortcut) $before shortcut
-        if ($before) { [IO.File]::Replace($temp,$path,[Management.Automation.Language.NullString]::Value) }
-        else { [IO.File]::Move($temp,$path) }
-    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+        [SetupOwnership]::PublishFile($stream.SafeFileHandle,$path,[bool]$before)
+    } catch {
+        [SetupOwnership]::RemoveOwned($stream.SafeFileHandle)
+        throw
+    } finally { $stream.Dispose() }
 }
 
 function Protect-ConfigPath($tx,$path) {
@@ -343,7 +384,11 @@ function Set-IntegrationValue($tx,$key,$value,$before) {
         'registration' {
             $parent = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($uninstallParent,$true)
             try {
-                if ($value) { [SetupOwnership]::CreateRegistration($parent.Handle) }
+                if ($value) {
+                    $original = if ($tx.undoing) { $value }
+                    $acl = New-RegistrationPolicy $original
+                    [SetupOwnership]::CreateRegistration($parent.Handle,$acl.GetSecurityDescriptorBinaryForm())
+                }
                 else {
                     $child = $parent.OpenSubKey($productKey)
                     try {
@@ -481,7 +526,8 @@ function Assert-Postconditions($tx) {
     $after = $tx.plan.after
     if (!$after.acl_directory -or !$after.acl_image -or !$after.acl_removal -or !$after.configDirectory -or
         !$after.config -or !$after.registration -or !$after.shortcut -or
-        ($tx.plan.autoStart -and (!$after.activation.enabled -or !$after.activation.compliant)) -or
+        ($tx.plan.autoStart -and (!$after.activation.compliant -or
+            (!$after.activation.enabled -and $tx.record.state -cne 'Committed'))) -or
         (!$tx.plan.autoStart -and $after.activation)) { throw 'Incomplete integration evidence.' }
     foreach ($key in $integrationKeys) {
         if ($key -eq 'definition') { continue } # activation includes the full registered definition

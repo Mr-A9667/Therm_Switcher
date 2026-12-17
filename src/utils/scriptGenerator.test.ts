@@ -561,7 +561,9 @@ test('Finding 8.1: Installer checks staged compilation before stopping app, supp
   // The zero-initialized FILE_RENAME_INFO must not enable ReplaceIfExists.
   const publish = batchHeader.slice(batchHeader.indexOf('public static void PublishSeed'), batchHeader.indexOf('public static SafeFileHandle Pin'));
   assert.match(publish, /new byte\[[^\]]+\][\s\S]+SetFileInformationByHandle\(file, 3, data, data.Length\)/);
-  assert.doesNotMatch(publish, /data\[0\]\s*=/);
+  assert.match(publish, /PublishSeed\([^)]*\) \{\s*PublishFile\(file, destination, false\);\s*\}/);
+  assert.match(publish, /if \(replace\) data\[0\] = 1;/);
+  assert.doesNotMatch(seed, /::PublishFile\(/);
 
   // Every goto target in the batch header must correspond to a defined :label
   const definedLabels = new Set(

@@ -155,12 +155,23 @@ function Remove-OwnedObject($tx,$key) {
     } finally { $stream.Dispose() }
 }
 
+function Set-RestoredDescriptor($acl,$expected,$key) {
+    $sections = [Security.AccessControl.AccessControlSections]::Access
+    $saved = [Security.AccessControl.RawSecurityDescriptor]::new($expected)
+    foreach ($section in 'Owner','Group') {
+        if ($acl.GetSecurityDescriptorSddlForm($section) -cne $saved.GetSddlForm($section)) {
+            $sections = $sections -bor [Security.AccessControl.AccessControlSections]$section
+        }
+    }
+    $acl.SetSecurityDescriptorSddlForm($expected,$sections)
+    Assert-Descriptor $acl $false $false ($key -eq 'shortcut')
+}
+
 function Restore-FileSecurity($tx,$key,$path) {
     $expected = $tx.security.$key
     $acl = [IO.File]::GetAccessControl($path)
     if ($acl.GetSecurityDescriptorSddlForm('Owner,Group,Access') -ceq $expected) { return }
-    $acl.SetSecurityDescriptorSddlForm($expected,'Access')
-    Assert-Descriptor $acl $false $false
+    Set-RestoredDescriptor $acl $expected $key
     [IO.File]::SetAccessControl($path,$acl)
     Assert-Same ([IO.File]::GetAccessControl($path).GetSecurityDescriptorSddlForm('Owner,Group,Access')) $expected $key
 }

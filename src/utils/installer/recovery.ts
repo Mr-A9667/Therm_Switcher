@@ -18,7 +18,7 @@ function Get-ObjectAttributes($path) {
     catch [IO.DirectoryNotFoundException] { return $null }
 }
 
-function Assert-Descriptor($acl, $private, $parent) {
+function Assert-Descriptor($acl, $private, $parent, $menu=$false) {
     $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     if ($owner -notin $trustedOwners) { throw 'Untrusted owner.' }
     $rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
@@ -35,7 +35,12 @@ function Assert-Descriptor($acl, $private, $parent) {
         } elseif ($sid -notin $trustedOwners -and $rule.AccessControlType -eq 'Allow' -and
                   !($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {
             # ProgramData permits creating children. It must not allow replacing them.
-            $mask = if ($parent) { 0xD0040 } else { 0xD0156 }
+            # Common Programs may inherit delete-only rights for this account.
+            # Never permit creating replacements in that folder.
+            if ($menu -and !$acl.AreAccessRulesProtected -and $rule.IsInherited -and
+                $sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -and
+                [int]$rule.FileSystemRights -eq 0x10040) { continue }
+            $mask = if ($parent -and !$menu) { 0xD0040 } else { 0xD0156 }
             if ([int]$rule.FileSystemRights -band $mask) { throw 'Unsafe write or deletion rights.' }
         }
     }
@@ -51,7 +56,19 @@ function Assert-MachinePath($path, $private = $false, $parent = $false) {
     if ($attr -band [IO.FileAttributes]::Directory) {
         $acl = [IO.Directory]::GetAccessControl($path)
     } else { $acl = [IO.File]::GetAccessControl($path) }
-    Assert-Descriptor $acl $private $parent
+    $menu = [Environment]::GetFolderPath('CommonPrograms')
+    $menuObject = ($parent -and $path -eq $menu) -or $path -eq ($menu+'\ThermSwitch.lnk')
+    Assert-Descriptor $acl $private $parent $menuObject
+}
+
+function Open-MenuDirectory {
+    $menu = Get-SetupRoot 'CommonPrograms'
+    $pin = [SetupOwnership]::PinMenu($menu)
+    try {
+        $null = [SetupOwnership]::Identity($pin,$true)
+        Assert-Parents $menu
+        return $pin
+    } catch { $pin.Dispose(); throw }
 }
 
 function Assert-Parents($folder) {

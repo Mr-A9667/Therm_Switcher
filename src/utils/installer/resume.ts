@@ -284,6 +284,12 @@ function Read-IntegrationProgress($tx) {
         }
         $expected = $plan.after[$key]
         if ($outcome) { Assert-Same (Get-Fingerprint $expected) $outcome.evidence $key }
+        if ($key -eq 'activation' -and $tx.record.state -ceq 'Committed' -and $expected) {
+            # Task Manager may disable startup after commit. Only Enabled is mutable.
+            Assert-Same (With-Enabled $observed $true) $expected activation
+            $plan.after.activation = $observed
+            continue
+        }
         Assert-Same $observed $expected $key
         if (!(Test-Same $prior $expected)) { $plan.changed[$key] = $true }
     }
