@@ -30,7 +30,7 @@ function Get-Registration {
             }
             $values[$name] = [ordered]@{type=$type;value=$key.GetValue($name,$null,'DoNotExpandEnvironmentNames')}
         }
-        return [ordered]@{values=$values; security=$acl.GetSecurityDescriptorSddlForm('Owner,Group,Access')}
+        return [ordered]@{values=$values; extra=($key.ValueCount -gt $values.Count); security=$acl.GetSecurityDescriptorSddlForm('Owner,Group,Access')}
     } finally { $key.Dispose() }
 }
 
@@ -214,6 +214,7 @@ function Set-Shortcut($tx,$digest,$before) {
     try {
         try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
         Assert-MachinePath $temp
+        if ($tx.record.operation -eq 'Uninstall') { Restore-FileSecurity $tx shortcut $temp }
         Assert-Same (Get-IntegrationValue $tx shortcut) $before shortcut
         if ($before) { [IO.File]::Replace($temp,$path,[Management.Automation.Language.NullString]::Value) }
         else { [IO.File]::Move($temp,$path) }
@@ -404,7 +405,9 @@ function Restore-Startup($tx) {
     if ($tx.plan) {
         # Compare against the preparation inventory, independently of which
         # adapter calls reported success or how far the transaction got.
-        foreach ($name in @('configDirectory','config','shortcut','registration')+$registrationNames) {
+        $checks = @('shortcut','registration')+$registrationNames
+        if ($tx.record.operation -eq 'Install') { $checks += @('configDirectory','config') }
+        foreach ($name in $checks) {
             Assert-Same (Get-IntegrationValue $tx $name) $tx.plan.before[$name] $name
         }
         if ($tx.security.directory) {
@@ -472,6 +475,7 @@ function Apply-Integration($tx,$key) {
 }
 
 function Assert-Postconditions($tx) {
+    if ($tx.record.operation -ceq 'Uninstall') { Assert-RemovalPostconditions $tx; return }
     if (!$tx.plan -or !$tx.integrating) { throw 'Missing integration plan.' }
     Assert-InstalledFiles $tx $false
     $after = $tx.plan.after

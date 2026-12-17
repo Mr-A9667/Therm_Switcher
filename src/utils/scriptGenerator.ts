@@ -9118,39 +9118,7 @@ export function generateWindowsInstallerBatchFile(config: AppConfig): string {
 }
 
 export function generateWindowsUninstallerBatchFile(): string {
-  return buildLauncher(`@echo off
-setlocal DisableDelayedExpansion
-set "UNINSTALL_KEY=HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ThermSwitchG15"
-
-rem Reserved for verified handoff after process identity and exit checks.
-echo [2/4] Resetting Dell G15 5511 BIOS G-Mode OFF and Balanced (0xA0 / 0x97)...
-"%TS_PS%" -NoProfile -NonInteractive -Command "try { $wmi = Get-WmiObject -Namespace root\\wmi -Class AWCCWmiMethodFunction -ErrorAction SilentlyContinue | Select-Object -First 1; if ($wmi) { try { $wmi.SetGMode(0) | Out-Null } catch {}; Start-Sleep -Milliseconds 50; try { $r = $wmi.Thermal_Control(0xA001); if ($r.argr -ne 0) { $wmi.Thermal_Control(0x9701) | Out-Null } } catch { try { $wmi.Thermal_Control(0x9701) | Out-Null } catch {} } } } catch {}" >nul 2>&1
-
-echo [3/4] Removing scheduled login task, Start Menu shortcut, and Installed Apps entry...
-"%TS_SYS%\\schtasks.exe" /Delete /TN "ThermSwitchG15" /F >nul 2>&1
-if exist "%START_MENU%" del /F /Q "%START_MENU%"
-"%TS_SYS%\\reg.exe" delete "%UNINSTALL_KEY%" /f >nul 2>&1
-
-echo [4/4] Removing installed program folder %INSTALL_DIR%...
-if exist "%INSTALL_DIR%" rmdir /S /Q "%INSTALL_DIR%" >nul 2>&1
-
-echo.
-echo === Cleanup Verification ===
-echo [VERIFIED] Dell G15 BIOS reset requested (G-Mode OFF, Balanced 0xA0)
-
-"%TS_SYS%\\schtasks.exe" /Query /TN "ThermSwitchG15" >nul 2>&1
-if %errorlevel% neq 0 (echo [VERIFIED] Scheduled login task removed) else (echo [WARN] Scheduled task still exists)
-
-if not exist "%INSTALL_DIR%" (echo [VERIFIED] Program Files folder removed) else (echo [WARN] %INSTALL_DIR% still exists)
-
-echo.
-echo Removal is unverified.
-echo Note: Your rules file (apps.json) was kept in case you reinstall.
-echo.
-pause
-endlocal
-exit /b 0
-`);
+  return buildLauncher('rem transactional removal');
 }
 
 export function generatePowerShellScript(config: AppConfig): string {

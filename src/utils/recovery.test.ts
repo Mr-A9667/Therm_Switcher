@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DEFAULT_SETTINGS, SEED_APP_RULES } from '../types';
 import { generateWindowsInstallerBatchFile, generateWindowsUninstallerBatchFile } from './scriptGenerator';
 import { recovery } from './installer/recovery';
+import { installationEngine } from './installer/engine';
 
 const ps = path.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const config = { settings: DEFAULT_SETTINGS, rules: SEED_APP_RULES };
@@ -362,6 +363,12 @@ const integrated = files + String.raw`
     if (!$tx.undoing -and $key -eq 'DisplayVersion' -and $fault -in @('partial','undo')) { throw 'after write' }
   }
   function Assert-Parents {}
+  $checkOwnership=(Get-Command Assert-InstalledOwnership).ScriptBlock
+  function Assert-InstalledOwnership($history,$data,$integration) {
+    # The initial synthetic legacy fixture consists of plain text, not a PE.
+    if (!$history.Count -and $integration.registry.security -eq 'original') { return }
+    & $checkOwnership @PSBoundParameters
+  }
   function Get-Integrations {
     $registration=$null
     if ($live.registration) { $registration=@{security=$live.registration;values=@{DisplayVersion=$live.DisplayVersion}} }
@@ -573,10 +580,26 @@ test('1C.3C: committed result survives process loss, failed cleanup and later ch
   worker('',String.raw`
     Require ((Recover) -eq 'Committed') 'commit not verified'
     [IO.File]::WriteAllText($env:CONFIG_DIR+'\apps.json','user edit')
+    Require ((Recover) -eq 'Committed') 'ordinary edit blocked upgrade'
+    $live.DisplayIcon.value='foreign'
     Require ((Recover) -eq 'CommittedWarning') 'drift missed'
     Require ((Get-RecoveryHistory $store)[0].state -eq 'Committed') 'commit reversed'
     Require ([IO.File]::ReadAllText($dir+'\'+$ownedFiles.image) -eq 'new image') 'new image lost'
     Require (!$events.Count) 'committed operation mutated'
+  `),
+]));
+
+test('1C.4B: committed seed can be replaced by user saves but missing or oversized data blocks setup', t => probe(t,[
+  startWorker('after-Committed',false),
+  worker('',String.raw`
+    $path=$env:CONFIG_DIR+'\apps.json'
+    [IO.File]::Move($path,$path+'.original')
+    Require ((Recover) -eq 'CommittedWarning') 'missing settings accepted'
+    [IO.File]::WriteAllBytes($path,[byte[]]::new(131073))
+    Require ((Recover) -eq 'CommittedWarning') 'oversized settings accepted'
+    [IO.File]::WriteAllText($path,'{"apps":[]}')
+    Require ((Recover) -eq 'Committed') 'new file identity rejected'
+    Require (!$events.Count) 'changed committed resources'
   `),
 ]));
 
@@ -682,3 +705,171 @@ test('1C.3C: a flushed unpublished commit cannot win over the last durable step'
   `),
   finishWorker,
 ]));
+
+test('1C.4B: uncommitted settings edits remain conflicts and survive recovery', t => probe(t,[
+  startWorker('Committed'),
+  worker('',String.raw`
+    $path=$env:CONFIG_DIR+'\apps.json'
+    [IO.File]::WriteAllText($path,'concurrent edit')
+    Reject {Recover} 'Unexpected integration state: config'
+    Require ([IO.File]::ReadAllText($path) -ceq 'concurrent edit') 'concurrent edit lost'
+    Require ((Get-RecoveryHistory $store $true)[0].state -eq 'Committing') 'conflict ignored'
+  `),
+]));
+
+test('1C.4B: upgrade preserves edited seed and rechecks the new baseline after commit', t => probe(t, removalWorker('',String.raw`
+  ${installationEngine.slice(installationEngine.indexOf('function Invoke-CheckedOperation'), installationEngine.indexOf('function Invoke-LockedSetup'))}
+  $first=Prepare-Integration $false
+  Invoke-InstallTransaction $first $true
+  $path=$env:CONFIG_DIR+'\apps.json'
+  $edit='{"apps":[],"settings":{}}'
+  [IO.File]::WriteAllText($path+'.tmp',$edit)
+  [IO.File]::Replace($path+'.tmp',$path,$path+'.old')
+  $entries=@{'apps.json'=1}
+  function New-ProtectedStage { return [IO.Directory]::CreateDirectory($env:FIXTURE+'\scratch').FullName }
+  function Get-Integrations { return @{registry=(Get-Registration);task=(With-Enabled $live.activation $live.activation.enabled)} }
+  [IO.File]::WriteAllText($env:STAGE_EXE,'upgrade')
+  function Invoke-Setup($destination,$history) {
+    $root=$env:FIXTURE
+    $next=Start-Preparation $destination $history $true LocalApplicationData $true
+    Require ($next.record.kind -eq 'Upgrade') 'wrong operation'
+    Invoke-InstallTransaction $next $true
+    return 0
+  }
+  Require ((Invoke-CheckedOperation $store (Get-RecoveryHistory $store)) -eq 0) 'user save blocked upgrade'
+  Require ((Get-RecoveryHistory $store).Count -eq 2) 'upgrade not attempted'
+  Require ((Recover) -eq 'Committed') 'upgrade failed'
+  Require ([IO.File]::ReadAllText($path) -ceq $edit) 'settings overwritten'
+  Check-Independent
+`)));
+
+test('1C.4B: stale registration cannot authorize replacing an unrelated legacy image', t => probe(t, integrated + String.raw`
+  function Get-Integrations { return @{registry=@{values=@{Publisher=@{value='ThermSwitch Standalone'}}}} }
+  Reject {Prepare-Integration} 'Unrecognized legacy image'
+  Require (!$events.Count) 'quiesced unrelated installation'
+  Require ([IO.File]::ReadAllText($dir+'\'+$ownedFiles.image) -eq 'old image') 'image lost'
+`));
+
+function removalWorker(boundary: string, script: string) {
+  return worker(boundary, String.raw`
+    # Install only scratch bytes and mocked registrations through the generated functions.
+    $adapterRead=(Get-Command Get-IntegrationValue).ScriptBlock
+    $adapterWrite=(Get-Command Set-IntegrationValue).ScriptBlock
+    $removeFile=(Get-Command Remove-OwnedObject).ScriptBlock
+    $script:requests=0
+    function Write-Host($message) { $script:notice=$message }
+    function Request-RemovalReset { $script:requests++; return !$resetFailure }
+    function New-ShortcutSource($tx) {
+      $tx.linkSource=$root+'\mock-link'
+      [IO.File]::WriteAllText($tx.linkSource,'link')
+      return Get-Digest (Read-Bounded $tx.linkSource)
+    }
+    function Get-IntegrationValue($tx,$key) {
+      if ($key -eq 'shortcut') {
+        if ([IO.File]::Exists($env:START_MENU)) { return Get-Digest (Read-Bounded $env:START_MENU) }
+        return $null
+      }
+      if ($tx.record.operation -eq 'Uninstall' -and $key -in @('configDirectory','config')) { throw 'config access' }
+      return & $adapterRead $tx $key
+    }
+    function Set-IntegrationValue($tx,$key,$value,$before) {
+      if ($key -eq 'shortcut') { Set-Shortcut $tx $value $before; return }
+      if ($key -eq 'registration' -and $tx.undoing) { $live.registration=$value; return }
+      & $adapterWrite $tx $key $value $before
+      if ($tx.record.state -eq 'Removing_Publisher' -and $removeFault -eq 'registry') { throw 'registry failure' }
+      if ($tx.record.state -eq 'Restoring_Publisher' -and $removeFault -eq 'restore') { $live.Publisher=$null }
+    }
+    function Remove-OwnedObject($tx,$key) {
+      & $removeFile $tx $key
+      if ($key -eq 'icon' -and $removeFault -in @('file','restore')) { throw 'file failure' }
+    }
+    function Prepare-Removal {
+      $script:boundarySaved=$script:boundary
+      $script:boundary='none'
+      $installed=Prepare-Integration
+      Invoke-InstallTransaction $installed $true
+      $script:boundary=$script:boundarySaved
+      $events.Clear()
+      if ($keep) { [IO.File]::WriteAllText($dir+'\diagnostic.log','keep me') }
+      if ($foreign) { [IO.File]::WriteAllText($dir+'\'+$ownedFiles.removal,'foreign') }
+      function Get-Integrations {
+        $registry=Get-Registration
+        $registry.extra=[bool]$keep
+        return @{registry=$registry;task=(With-Enabled $live.activation $live.activation.enabled)}
+      }
+      return Start-Preparation $store (Get-RecoveryHistory $store) $false $null $null
+    }
+    function Check-RemovalRollback {
+      Require ((Get-RecoveryHistory $store)[-1].state -eq 'RolledBack') 'rollback not verified'
+      foreach ($key in $ownedFiles.Keys) {
+        Require ([IO.File]::ReadAllText($dir+'\'+$ownedFiles[$key]) -eq ('new '+$key)) 'file not restored'
+      }
+      Require ($live.activation.enabled -and $live.Publisher.value -eq 'ThermSwitch Standalone') 'registration not restored'
+      Require ([IO.File]::ReadAllText($env:START_MENU) -eq 'link') 'shortcut lost'
+      Require (!$requests) 'firmware requested during rollback'
+      Check-Independent
+    }
+    ${script}
+  `);
+}
+
+test('1C.4A: committed removal preserves configuration and checks exit and firmware reporting', t => probe(t,
+  removalWorker('',String.raw`
+    $tx=Prepare-Removal
+    Require ((Invoke-Removal $tx) -eq 0) 'exit code'
+    Require ($notice -match 'Firmware state has not been verified') 'misleading reset message'
+    Require ((Get-RecoveryHistory $store)[-1].state -eq 'Committed') 'commit'
+    Require ($requests -eq 1 -and $events[0] -eq 'Quiescing' -and $events[1] -eq 'stop') 'operation order'
+    Require (!$live.activation -and !$live.registration -and ![IO.File]::Exists($env:START_MENU)) 'integration residue'
+    Require (![IO.Directory]::Exists($dir)) 'empty folder not removed'
+    Require ([IO.File]::ReadAllText($env:CONFIG_DIR+'\apps.json') -eq 'existing settings') 'configuration lost'
+    Require ((Recover) -eq 'Committed' -and $requests -eq 1) 'duplicate reset'
+  `)));
+
+test('1C.4A: unrelated content survives and firmware warning does not reverse commit', t => probe(t,
+  removalWorker('',String.raw`
+    $keep=$resetFailure=$true
+    $tx=Prepare-Removal
+    Require ((Invoke-Removal $tx) -eq 8) 'missing warning'
+    Require ((Recover) -eq 'Committed') 'rollback after warning'
+    Require ($live.registration -and !$live.Publisher) 'key with unrelated data lost'
+    Require ([IO.File]::ReadAllText($dir+'\diagnostic.log') -eq 'keep me') 'log lost'
+    Check-Independent
+  `)));
+
+for (const fault of ['file','registry']) {
+  test('1C.4A: verified rollback after partial '+fault+' removal', t => probe(t,removalWorker('',String.raw`
+    $removeFault='${fault}'
+    $tx=Prepare-Removal
+    Require ((Invoke-Removal $tx) -eq 5) 'rollback exit'
+    Check-RemovalRollback
+  `)));
+}
+
+test('1C.4A: failed restoration retains the only backups and blocks retry', t => probe(t,removalWorker('',String.raw`
+  $removeFault='restore'
+  $tx=Prepare-Removal
+  Reject {Invoke-Removal $tx} 'rollback failed'
+  Require ((Read-Transaction $tx.folder $tx.record.id).state -eq 'RecoveryRequired') 'false rollback'
+  Require ([IO.File]::ReadAllText($tx.folder+'\icon') -eq 'new icon') 'missing backup'
+  Reject {Recover} 'Manual recovery'
+`)));
+
+test('1C.4A: changed installed companion blocks removal before shutdown', t => probe(t,removalWorker('',String.raw`
+  $foreign=$true
+  Reject {Prepare-Removal} 'Unrecognized installed file'
+  Require (!$events.Count -and $live.activation.enabled) 'unsafe shutdown'
+  Require ([IO.File]::ReadAllText($dir+'\'+$ownedFiles.removal) -eq 'foreign') 'foreign data lost'
+`)));
+
+test('1C.4A: interruption during removal and rollback resumes in fresh workers', t => probe(t,[
+  removalWorker('Removed_directory','$tx=Prepare-Removal; Invoke-Removal $tx'),
+  removalWorker('Restored_icon','Recover'),
+  removalWorker('','Require ((Recover) -eq "RolledBack") "resume"; Check-RemovalRollback; Require ((Recover) -eq "RolledBack") "repeat"'),
+]));
+
+test('1C.4A: shared installation lock excludes an independent removal worker', t => probe(t,removalWorker('',String.raw`
+  $child = '& { try { $s=[IO.File]::Open(($env:FIXTURE+''\store\transaction.lock''),''Open'',''ReadWrite'',''None''); $s.Dispose(); exit 1 } catch { if (($_.Exception.GetBaseException().HResult -band 65535) -eq 32) { exit 7 }; exit 2 } }'
+  & ($PSHOME+'\powershell.exe') -NoProfile -NonInteractive -Command $child
+  Require ($LASTEXITCODE -eq 7 -and !(Enter-RecoveryLock $store)) 'lock contention'
+`)));

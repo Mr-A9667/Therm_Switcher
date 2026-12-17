@@ -115,11 +115,16 @@ function Read-OriginalInventory($tx) {
     $tx.settings = $metadata.settings
     $tx.security = ConvertFrom-Json -InputObject $metadata.installed
     $s = $tx.settings
-    if ($s.schema -ne 2 -or $s.location -cnotin @('CommonApplicationData','LocalApplicationData') -or
-        $s.requester -cne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
-        $s.autoStart -isnot [bool] -or $s.running -isnot [bool] -or $s.session -isnot [int] -or
-        $s.seed -cnotmatch '\A[0-9a-f]{64}\z' -or ($s.config -and $s.config -cnotmatch '\A[0-9a-f]{64}\z')) {
+    if ($s.schema -ne 2 -or $s.session -isnot [int] -or $s.running -isnot [bool] -or
+        $s.requester -cne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
         throw 'Incompatible preparation or requesting account.'
+    }
+    if ($tx.record.operation -ceq 'Uninstall') {
+        Assert-RemovalSettings $tx
+    } elseif ($s.location -cnotin @('CommonApplicationData','LocalApplicationData') -or
+        $s.autoStart -isnot [bool] -or $s.seed -cnotmatch '\A[0-9a-f]{64}\z' -or
+        ($s.config -and $s.config -cnotmatch '\A[0-9a-f]{64}\z')) {
+        throw 'Invalid installation settings.'
     }
     $task = Read-BackupObject $tx task
     if ($task -and (!$task.xml -or !$task.security -or $task.enabled -isnot [bool] -or $task.compliant -isnot [bool])) {
@@ -151,7 +156,9 @@ function Read-OriginalInventory($tx) {
 function Resolve-RecoveryPaths($tx) {
     $env:INSTALL_DIR = [IO.Path]::Combine((Get-SetupRoot 'ProgramFiles'),'ThermSwitch')
     $env:START_MENU = [IO.Path]::Combine((Get-SetupRoot 'CommonPrograms'),'ThermSwitch.lnk')
-    $env:CONFIG_DIR = [IO.Path]::Combine((Get-SetupRoot $tx.settings.location),'ThermSwitch')
+    if ($tx.record.operation -eq 'Install') {
+        $env:CONFIG_DIR = [IO.Path]::Combine((Get-SetupRoot $tx.settings.location),'ThermSwitch')
+    }
     Assert-Parents ([IO.Path]::GetDirectoryName($env:INSTALL_DIR))
     Assert-Parents ([IO.Path]::GetDirectoryName($env:START_MENU))
 }
@@ -210,7 +217,8 @@ function Open-RecoveryConfig($tx) {
         Assert-Same ([SetupOwnership]::Identity($pin,$true)) $steps.Owned_configDirectory.evidence configDirectory
         $tx.newDirectory = $pin
     }
-    if (!$tx.settings.config -and $null -ne (Get-ObjectAttributes ($env:CONFIG_DIR+'\apps.json'))) {
+    if ($tx.record.state -cne 'Committed' -and !$tx.settings.config -and
+        $null -ne (Get-ObjectAttributes ($env:CONFIG_DIR+'\apps.json'))) {
         Open-OwnedSeed $tx
     }
 }
@@ -227,6 +235,14 @@ function Read-IntegrationProgress($tx) {
         if (!$intent) { break }
         if ($steps['Undone_'+$key]) { continue }
         $now = Get-IntegrationValue $tx $key
+        if ($key -eq 'config' -and $tx.record.state -ceq 'Committed') {
+            # The journal proves the original install. User saves can replace
+            # apps.json afterward. Recheck today's bounded file at final readback.
+            Assert-Same (Get-Fingerprint $plan.after.config) $steps.Applied_config.evidence config
+            if (!$now) { throw 'Missing committed configuration.' }
+            $plan.after.config = $now
+            continue
+        }
         if ($key -clike 'acl_*') {
             if ($intent.evidence) {
                 $plan.before[$key] = $intent.evidence
@@ -277,7 +293,7 @@ function Invoke-Recovery($root,$history) {
     if (!$history.Count) { return 'Clean' }
     $r = $history[-1]
     if ($r.state -ceq 'RolledBack') { return 'RolledBack' }
-    if ($r.operation -cne 'Install' -or $r.phase -cne 'Prepared' -or $r.state -ceq 'RecoveryRequired') {
+    if ($r.phase -cne 'Prepared' -or $r.state -ceq 'RecoveryRequired') {
         throw 'Manual recovery required. Evidence retained.'
     }
     $folder = $root + ('\tx-{0:D8}-' -f $history.Count) + $r.id
@@ -286,6 +302,7 @@ function Invoke-Recovery($root,$history) {
     try {
         Read-OriginalInventory $tx
         Resolve-RecoveryPaths $tx
+        if ($r.operation -ceq 'Uninstall') { return Resume-Removal $tx }
         New-IntegrationPlan $tx $tx.settings.autoStart
         Read-FileProgress $tx
         Open-RecoveryConfig $tx
@@ -307,7 +324,7 @@ function Invoke-Recovery($root,$history) {
         return 'RolledBack'
     } catch {
         if ($r.state -ceq 'Committed') {
-            Write-Warning ('Committed installation retained. Post-installation state differs or cannot be checked. '+$_.Exception.Message)
+            Write-Warning ('Committed transaction retained. Post-installation state differs or cannot be checked. '+$_.Exception.Message)
             return 'CommittedWarning'
         }
         # Preserve the last valid intent for retry after transient failures.

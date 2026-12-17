@@ -40,22 +40,20 @@ $nextState.Owned_directory = 'Protected'
 foreach ($name in $ownedFiles.Keys) { $nextState['Staged_'+$name] = 'Verified_'+$name }
 function Format-Step($r,$state,$digest,$evidence) {
     $from = $r.state
-    if ($r.phase -cne 'Prepared' -or !$nextState.ContainsKey($from) -or
+    if ($r.operation -ceq 'Uninstall') {
+        Assert-RemovalTransition $r $state $digest $evidence
+    } elseif ($r.phase -cne 'Prepared' -or !$nextState.ContainsKey($from) -or
         ($state -cne $nextState[$from] -and $state -cne 'RecoveryRequired' -and
         !($state -ceq 'Owned_directory' -and $from -ceq 'Protecting') -and
         !($state -cin @('Staged_image','Staged_icon','Staged_removal') -and $from -ceq ('Writing_'+$state.Substring(7))) -and
         !($state -cin @('Owned_configDirectory','Owned_config','Owned_registration','Owned_definition') -and
             $from -ceq ('Applying_'+$state.Substring(6))) -and
-        !($r.operation -ceq 'Uninstall' -and $from -ceq 'Prepared' -and $state -ceq 'Stopping') -and
         !($state -ceq 'UndoIntegrations' -and ($from -cmatch '^(Applying|Applied|Owned)_' -or
             $from -cin @('IntegrationPending','CheckingIntegrations','IntegrationsVerified','Committing'))) -and
         !($state -ceq 'RestoringStartup' -and $from -cin @('Prepared','Quiescing','Quiesced','Stopping','Stopped')) -and
         !($state -ceq 'RollingBack' -and $from -cin @('Protecting','Owned_directory','Protected','Staged_image','Staged_icon','Staged_removal','Writing_icon','Verified_icon',
         'Writing_removal','Verified_removal','Writing_image','Verified_image','Verifying','FilesVerified')))) {
         throw 'Invalid transaction transition.'
-    }
-    if ($r.operation -eq 'Uninstall' -and $state -cnotin @('Stopping','Stopped','RecoveryRequired')) {
-        throw 'Transactional uninstall unavailable.'
     }
     if ($digest -isnot [string] -or $digest -cnotmatch '\A(-|[0-9a-f]{64})\z' -or
         ($state -ceq 'Writing_image' -and $digest -cne $r.target) -or
@@ -321,6 +319,7 @@ function Publish-File($tx,$key,$source,$before,$after) {
             $stream.Flush($true)
             if ($publishing) { Set-Step $tx ('Staged_'+$key) '-' ([SetupOwnership]::Identity($stream.SafeFileHandle,$false)) }
         } finally { $stream.Dispose() }
+        if ($tx.record.operation -eq 'Uninstall') { Restore-FileSecurity $tx $key $temp }
         if ((Get-InstalledHash $temp) -cne $after -or (Get-InstalledHash $path) -cne $before) {
             throw 'Replacement precondition failed.'
         }

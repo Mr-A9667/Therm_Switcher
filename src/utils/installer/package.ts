@@ -124,13 +124,16 @@ export function buildLauncher(operations: string, install?: { source: string; js
     return name + ' ' + bytes.length + ' ' + sha256(bytes) + '\r\n' + text;
   }).join('');
   const schema = entries.map(([name]) => "'" + name + ':' + limits[name] + "'").join(',');
+  // Release the installed folder before waiting for the elevated removal worker.
+  // TS_FILE has already captured the absolute path for snapshot verification.
+  const leaveInstalledFolder = install ? '' : 'cd /d "%__APPDIR__%" || exit /b 1\n';
   const prefix = crlf(String.raw`@echo off
 setlocal DisableDelayedExpansion
 set "TS_FILE=%~f0"
 set "ERRORLEVEL="
 setlocal EnableDelayedExpansion
 set "__APPDIR__="
-set "TS_SYSTEM=%__APPDIR__%"
+${leaveInstalledFolder}set "TS_SYSTEM=%__APPDIR__%"
 if exist "%__APPDIR__%..\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "TS_SYSTEM=%__APPDIR__%..\Sysnative\"
 set "PSModulePath=%TS_SYSTEM%WindowsPowerShell\v1.0\Modules"
 "%TS_SYSTEM%WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -Command "$pin='`);

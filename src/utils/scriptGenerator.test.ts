@@ -401,10 +401,14 @@ test('All-in-one single-folder ZIP package contains all 6 Windows 11 files with 
   assert.ok(uninstaller.includes('Thermal_Control(0xA001)'));
   assert.ok(uninstaller.includes('Thermal_Control(0x9701)'));
   assertNoCertificateManagement(uninstaller);
-  assert.match(uninstaller, /Stop-InstalledImage \$prepared\s+Set-Step \$prepared Stopped/);
-  assert.ok(uninstaller.includes('[VERIFIED] Scheduled login task removed'));
+  const remove = uninstaller.slice(uninstaller.indexOf('function Invoke-Removal('));
+  assert.match(uninstaller, /set "TS_FILE=%~f0"[\s\S]+cd \/d "%__APPDIR__%"[\s\S]+\$result=& \$engine \$entries/);
+  assert.match(remove, /Suspend-Startup \$tx[\s\S]+Stop-InstalledImage \$tx\s+Assert-StartupIdle \$tx\s+Set-Step \$tx Stopped/);
+  assert.match(remove, /Set-Step \$tx Committed[\s\S]+Request-RemovalReset/);
+  assert.match(uninstaller, /function Assert-RemovalPostconditions[\s\S]+Get-RemovalValue \$tx \$key[\s\S]+Get-RemovalTarget \$tx \$key/);
   assert.match(readme, /unsigned/i);
-  assert.ok(uninstaller.includes('[VERIFIED] Program Files folder removed'));
+  assert.doesNotMatch(uninstaller, /rmdir \/S|taskkill\.exe|reg\.exe" delete|schtasks\.exe" \/Delete/i);
+  assert.ok(uninstaller.includes('Firmware state has not been verified'));
 });
 
 test('Self-contained Windows 11 Installer auto-elevates via UAC, generates ThermSwitch.ico, uses SID ACLs, and extracts valid source files', () => {

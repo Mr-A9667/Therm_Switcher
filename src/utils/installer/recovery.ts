@@ -1,3 +1,4 @@
+import { removal } from './removal';
 import { resume } from './resume';
 import { integrations } from './integrations';
 import { transaction } from './transaction';
@@ -159,7 +160,8 @@ function Read-Transaction($folder,$id) {
     }
     if ($r.id -cne $id -or $r.id -cnotmatch '\A[0-9a-f]{32}\z' -or
         $r.phase -cnotin @('Prepared','Returned') -or $r.operation -cnotin @('Install','Uninstall') -or
-        $r.kind -cnotin @('Fresh','Legacy','Upgrade','Reinstall') -or
+        $r.kind -cnotin @('Fresh','Legacy','Upgrade','Reinstall','Removal') -or
+        ($r.kind -ceq 'Removal' -and $r.operation -cne 'Uninstall') -or
         $r.target -cnotmatch '\A(-|[0-9a-f]{64})\z' -or
         (($r.operation -ceq 'Uninstall') -ne ($r.target -ceq '-')) -or
         ![string]::Equals($text,(Format-Journal $r $r.phase),[StringComparison]::Ordinal)) {
@@ -246,18 +248,19 @@ function Get-InstallKind($history,$original,$target,$registration,$otherResource
     if (!$registration) { throw 'Cannot establish ownership of existing application.' }
     if (!$prior) { return 'Legacy' }
     if ($prior.operation -ne 'Install' -or $prior.target -cne $original) { throw 'Installed image changed externally.' }
+    if ($target -eq '-') { return 'Removal' }
     if ($original -ceq $target) { return 'Reinstall' }
     return 'Upgrade'
 }
 
-function Get-Inventory($directory,$link,$integration) {
+function Get-Inventory($directory,$link,$integration,$removing=$false) {
     $data = @{}
     $security = [ordered]@{}
     if ($null -ne (Get-ObjectAttributes $directory)) {
         Assert-MachinePath $directory
         $security.directory = [IO.Directory]::GetAccessControl($directory).GetSecurityDescriptorSddlForm('Owner,Group,Access')
         foreach ($p in [IO.Directory]::GetFileSystemEntries($directory)) {
-            if ([IO.Path]::GetFileName($p) -notin $ownedFiles.Values) { throw 'Unexpected installation content. Left untouched.' }
+            if (!$removing -and [IO.Path]::GetFileName($p) -notin $ownedFiles.Values) { throw 'Unexpected installation content. Left untouched.' }
         }
     }
     $paths = @{shortcut=$link}
@@ -302,7 +305,8 @@ function Start-Preparation($root,$history,$install,$location,$autoStart) {
     Assert-Parents ([IO.Path]::GetDirectoryName($directory))
     Assert-Parents ([IO.Path]::GetDirectoryName($link))
     $integration = Get-Integrations ($directory+'\ThermSwitchG15.exe') $directory $link
-    $data = Get-Inventory $directory $link $integration
+    $data = Get-Inventory $directory $link $integration (!$install)
+    if (!$install -or $data.image) { Assert-InstalledOwnership $history $data $integration }
     $target = '-'
     if ($install) {
         $target = Get-Digest (Read-Bounded $env:STAGE_EXE)
@@ -321,17 +325,18 @@ function Start-Preparation($root,$history,$install,$location,$autoStart) {
                 $settings.config = Get-Digest (Read-Bounded $jsonPath 131072)
             }
         }
-        $data.security = $encoding.GetBytes((@{installed=$encoding.GetString($data.security); settings=$settings} | ConvertTo-Json -Depth 4 -Compress))
+    } else {
+        $settings = New-RemovalSettings $data $integration
     }
+    $data.security = $encoding.GetBytes((@{installed=$encoding.GetString($data.security); settings=$settings} | ConvertTo-Json -Depth 5 -Compress))
     $tx = New-Preparation $root $history $data $target
-    if ($install) {
-        $tx.inventory = $integration
-        $tx.settings = $settings
-    }
+    $tx.inventory = $integration
+    $tx.settings = $settings
     return $tx
 }
 
 ${transaction}
 ${integrations}
 ${resume}
+${removal}
 `;

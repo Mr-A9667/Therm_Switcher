@@ -167,11 +167,10 @@ function Invoke-Setup($root,$history) {
             $cleanup = $true
             return 0
         } else {
-            Set-Step $prepared Stopping
-            Stop-InstalledImage $prepared
-            Set-Step $prepared Stopped
+            $status = Invoke-Removal $prepared
+            $cleanup = $status -in @(0,5,8)
+            return $status
         }
-        throw 'Integration handoff unavailable. Manual review required.'
     } finally {
         Set-Location -LiteralPath $system
         [Environment]::CurrentDirectory = $system
@@ -182,8 +181,11 @@ function Invoke-Setup($root,$history) {
     }
 }
 function Invoke-CheckedOperation($root,$history) {
-    if (!$entries.ContainsKey('apps.json')) { throw 'Transactional removal unavailable.' }
-    if ($history.Count -and $history[-1].state -cne 'RolledBack') {
+    $install = $entries.ContainsKey('apps.json')
+    $last = if ($history.Count) { $history[-1] }
+    # Removal verifies its own inventory. Never consult or change user settings.
+    if ($last -and $last.state -cne 'RolledBack' -and
+        !(!$install -and $last.operation -eq 'Install' -and $last.state -eq 'Committed')) {
         $stage = New-ProtectedStage
         try {
             Initialize-ProcessApi $stage
@@ -192,8 +194,12 @@ function Invoke-CheckedOperation($root,$history) {
             try { [IO.Directory]::Delete($stage,$true) } catch { Write-Warning 'Recovery staging retained.' }
         }
         if ($result -eq 'CommittedWarning') { return 8 }
+        if (!$install -and $result -eq 'Committed') {
+            Write-Warning 'Removal already committed. Firmware status unknown. Reset not repeated.'
+            return 8
+        }
         if ($result -ne 'Committed') {
-            Write-Warning 'Previous installation rolled back. Run setup separately to retry.'
+            Write-Warning 'Previous operation rolled back. Run setup separately to retry.'
             return 5
         }
     }
