@@ -3032,12 +3032,67 @@ namespace ThermSwitchG15
         }
     }
 
+    struct SensorSample
+    {
+        // Only the display may briefly reuse a previous sample after a fault.
+        internal const int MaxAgeSeconds = 8;
+        private int value;
+        private long taken;
+        private bool valid;
+
+        public SensorSample(int reading, long started)
+        {
+            value = reading;
+            taken = started;
+            valid = true;
+        }
+
+        private bool Recent
+        {
+            get { return taken > 0 && Stopwatch.GetTimestamp() - taken <= MaxAgeSeconds * Stopwatch.Frequency; }
+        }
+
+        public int Current { get { return valid && Recent ? value : -1; } }
+
+        public void RetainDisplay(SensorSample previous)
+        {
+            if (Current < 0 && previous.Recent)
+            {
+                this = previous;
+                valid = false;
+            }
+        }
+
+        public string Display(bool fan)
+        {
+            string unit = fan ? " RPM" : "\\u00B0C";
+            if (!Recent) return "--" + unit;
+            string prefix = valid ? "" : "~";
+            if (!fan && value == 0) return prefix + "Sleep";
+            return prefix + value.ToString("N0") + unit;
+        }
+    }
+
     struct ThermalSensors
     {
-        public int CpuTempC;
-        public int GpuTempC;
-        public int CpuFanRpm;
-        public int VideoFanRpm;
+        public SensorSample Cpu, Gpu, CpuFan, VideoFan;
+        public int CpuTempC { get { return Cpu.Current; } }
+        public int GpuTempC { get { return Gpu.Current; } }
+
+        public void RetainDisplay(ThermalSensors previous)
+        {
+            Cpu.RetainDisplay(previous.Cpu);
+            Gpu.RetainDisplay(previous.Gpu);
+            CpuFan.RetainDisplay(previous.CpuFan);
+            VideoFan.RetainDisplay(previous.VideoFan);
+        }
+
+        public bool BothCool(int cpuLimit, int gpuLimit)
+        {
+            int cpu = CpuTempC, gpu = GpuTempC;
+            // A successful zero on the G15 dGPU means sleep. Missing or stale is -1.
+            return cpu > 0 && gpu >= 0 && cpu <= cpuLimit && gpu <= gpuLimit;
+        }
     }
 
     static class WindowsPowerOverlay
@@ -3085,8 +3140,7 @@ namespace ThermSwitchG15
         public static uint GpuTempSensorId = 0x06u;
         public static uint CpuFanId = 0x32u;
         public static uint VideoFanId = 0x33u;
-        public static uint ActiveModeQueryOp = 0x0Bu;
-        public static bool SupportsCurrentModeQuery = false;
+        private const uint ActiveModeQueryOp = 0x0Bu;
         private static bool _capabilitiesProbed = false;
         private static int _getGModeSupport = -1; // -1 = unknown, 0 = not implemented, 1 = supported
         private static int _setGModeSupport = -1; // -1 = unknown, 0 = not implemented, 1 = supported
@@ -3148,6 +3202,7 @@ namespace ThermSwitchG15
         private static bool IsMethodNotImplementedException(Exception ex)
         {
             if (ex == null) return false;
+            if (ex is NotImplementedException) return true;
             var mex = ex as ManagementException;
             if (mex != null)
             {
@@ -3205,14 +3260,7 @@ namespace ThermSwitchG15
                                     return result != 0xFFFFFFFFu;
                                 }
                             }
-                            foreach (PropertyData pd in outParams.Properties)
-                            {
-                                if (pd.Value != null)
-                                {
-                                    result = unchecked((uint)Convert.ToInt64(pd.Value));
-                                    return result != 0xFFFFFFFFu;
-                                }
-                            }
+                            // A generic WMI return code is not a Dell sensor value or control status.
                         }
                     }
                 }
@@ -3229,7 +3277,8 @@ namespace ThermSwitchG15
                 }
                 _lastInvokeTransportFault = true;
                 InvalidateWmiCacheLocked();
-                LastWriteError = methodName + ": " + ex.Message;
+                if (methodName == "Thermal_Control" || methodName == "SetGMode")
+                    LastWriteError = methodName + ": " + ex.Message;
                 return false;
             }
         }
@@ -3262,217 +3311,70 @@ namespace ThermSwitchG15
             return fallback;
         }
 
-        public static uint[] GetCandidateCodesForPreset(string preset, uint configuredCode)
-        {
-            var ordered = new List<uint>();
-            if (preset == "performance")
-            {
-                AddCandidateList(ordered, new uint[] { 0xA4u, 0xA1u, 0x99u, 0x98u }, configuredCode);
-            }
-            else if (preset == "balanced")
-            {
-                AddCandidateList(ordered, new uint[] { 0xA0u, 0xA1u, 0x97u }, configuredCode);
-            }
-            else if (preset == "quiet")
-            {
-                AddCandidateList(ordered, new uint[] { 0xA3u, 0xA2u, 0xA5u, 0x96u }, configuredCode);
-            }
-            else
-            {
-                AddCandidateList(ordered, new uint[] { 0xABu }, configuredCode);
-            }
-            return ordered.ToArray();
-        }
-
-        private static void AddCandidateList(List<uint> output, uint[] priorityList, uint configuredCode)
-        {
-            if (SupportedModeCodes.Count > 0)
-            {
-                if (SupportedModeCodes.Contains(configuredCode) && !output.Contains(configuredCode)) output.Add(configuredCode);
-                for (int i = 0; i < priorityList.Length; i++)
-                {
-                    if (SupportedModeCodes.Contains(priorityList[i]) && !output.Contains(priorityList[i]))
-                    {
-                        output.Add(priorityList[i]);
-                    }
-                }
-            }
-            if (configuredCode > 0u && !output.Contains(configuredCode)) output.Add(configuredCode);
-            for (int i = 0; i < priorityList.Length; i++)
-            {
-                if (!output.Contains(priorityList[i])) output.Add(priorityList[i]);
-            }
-        }
-
-        public static void DiscoverCapabilities(Dictionary<string, uint> thermalMap, bool forceReprobe)
+        // Protocol cross-check: T-Troll/alien-tools, AlienFan SDK v2 (alienfan-controls.h).
+        // Keep the G15's observed sensor bindings. Enumeration order is not a CPU/GPU label.
+        public static void DiscoverCapabilities(Dictionary<string, uint> thermalMap)
         {
             lock (_wmiLock)
             {
-                if (_capabilitiesProbed && !forceReprobe) return;
-                if (forceReprobe)
+                if (_capabilitiesProbed) return;
+                var obj = GetOrOpenWmiObjectLocked(false);
+                if (obj == null) return;
+
+                SupportedModeCodes.Clear();
+                DiscoveredFanIds.Clear();
+                DiscoveredSensorIds.Clear();
+                for (uint index = 0; index < 36; index++)
                 {
-                    _getGModeSupport = -1;
-                    _setGModeSupport = -1;
-                }
-                for (int wmiTry = 0; wmiTry < 2; wmiTry++)
-                {
-                    try
+                    uint id;
+                    if (!InvokeQueryUint(obj, "Thermal_Information", (index << 8) | 0x03u, out id))
                     {
-                        var obj = GetOrOpenWmiObjectLocked(wmiTry > 0 || forceReprobe);
-                        if (obj == null) return;
-
-                        SupportedModeCodes.Clear();
-                        DiscoveredFanIds.Clear();
-                        DiscoveredSensorIds.Clear();
-
-                        uint sysDesc;
-                        int scanLimit = 20;
-                        int fanCount = 0;
-                        int sensorCount = 0;
-                        int extraCount = 0;
-                        int modeCount = 0;
-                        bool hasSysDesc = false;
-                        if (InvokeQueryUint(obj, "Thermal_Information", 0x02u, out sysDesc))
-                        {
-                            fanCount = (int)(sysDesc & 0xFFu);
-                            sensorCount = (int)((sysDesc >> 8) & 0xFFu);
-                            extraCount = (int)((sysDesc >> 16) & 0xFFu);
-                            modeCount = (int)((sysDesc >> 24) & 0xFFu);
-                            int total = fanCount + sensorCount + extraCount + modeCount;
-                            if (total > 0 && total <= 36)
-                            {
-                                scanLimit = total;
-                                hasSysDesc = true;
-                            }
-                        }
-                        else if (_lastInvokeTransportFault && wmiTry == 0)
-                        {
-                            continue;
-                        }
-
-                        int sensorEnd = fanCount + sensorCount;
-                        int modeStart = fanCount + sensorCount + extraCount;
-                        for (int idx = 0; idx < scanLimit; idx++)
-                        {
-                            uint resId;
-                            uint queryArg = ((uint)(idx & 0xFF) << 8) | 0x03u;
-                            if (!InvokeQueryUint(obj, "Thermal_Information", queryArg, out resId)) continue;
-                            uint lowByte = resId & 0xFFu;
-                            if (lowByte == 0u && (!hasSysDesc || idx < modeStart)) continue;
-
-                            if (lowByte >= 0x90u && lowByte <= 0xBFu)
-                            {
-                                if (!SupportedModeCodes.Contains(lowByte)) SupportedModeCodes.Add(lowByte);
-                            }
-                            else if (hasSysDesc && idx >= modeStart)
-                            {
-                                if (!SupportedModeCodes.Contains(lowByte)) SupportedModeCodes.Add(lowByte);
-                            }
-                            else if ((hasSysDesc && idx < fanCount) || (lowByte >= 0x30u && lowByte <= 0x4Fu))
-                            {
-                                if (!DiscoveredFanIds.Contains(lowByte)) DiscoveredFanIds.Add(lowByte);
-                            }
-                            else if ((hasSysDesc && idx >= fanCount && idx < sensorEnd) || (lowByte >= 0x01u && lowByte <= 0x2Fu))
-                            {
-                                if (!DiscoveredSensorIds.Contains(lowByte)) DiscoveredSensorIds.Add(lowByte);
-                            }
-                        }
-
-                        if (DiscoveredFanIds.Count >= 1) CpuFanId = DiscoveredFanIds[0];
-                        if (DiscoveredFanIds.Count >= 2) VideoFanId = DiscoveredFanIds[1];
-                        if (DiscoveredSensorIds.Count >= 1 && !DiscoveredSensorIds.Contains(CpuTempSensorId)) CpuTempSensorId = DiscoveredSensorIds[0];
-                        if (DiscoveredSensorIds.Count >= 2 && !DiscoveredSensorIds.Contains(GpuTempSensorId)) GpuTempSensorId = DiscoveredSensorIds[1];
-
-                        uint currMode;
-                        uint queryOp;
-                        SupportsCurrentModeQuery = TryQueryCurrentModeCode(obj, out currMode, out queryOp);
-                        if (SupportsCurrentModeQuery) ActiveModeQueryOp = queryOp;
-
-                        if (_getGModeSupport < 0)
-                        {
-                            uint gmProbe;
-                            if (InvokeQueryUint(obj, "GetGMode", 0u, out gmProbe))
-                            {
-                                _getGModeSupport = 1;
-                            }
-                            else if (!_lastInvokeTransportFault)
-                            {
-                                _getGModeSupport = 0;
-                            }
-                        }
-
-                        if (thermalMap != null && SupportedModeCodes.Count > 0)
-                        {
-                            thermalMap["quiet"] = PickPreferredMode(new uint[] { 0xA3u, 0xA2u, 0xA5u, 0x96u }, thermalMap["quiet"]);
-                            thermalMap["balanced"] = PickPreferredMode(new uint[] { 0xA0u, 0xA1u, 0x97u }, thermalMap["balanced"]);
-                            thermalMap["performance"] = PickPreferredMode(new uint[] { 0xA4u, 0xA1u, 0x99u, 0x98u }, thermalMap["performance"]);
-                            thermalMap["g_mode"] = PickPreferredMode(new uint[] { 0xABu }, thermalMap["g_mode"]);
-                        }
-                        _capabilitiesProbed = true;
-                        return;
+                        if (_lastInvokeTransportFault) return;
+                        break;
                     }
-                    catch
+                    if (id == 0) break;
+                    // Classify the whole ID before extracting the sensor index.
+                    if (id >= 0x90 && id <= 0xBF)
                     {
-                        InvalidateWmiCacheLocked();
+                        if (!SupportedModeCodes.Contains(id)) SupportedModeCodes.Add(id);
+                    }
+                    else if (id == 0x132 || (id >= 0x30 && id <= 0x4F))
+                    {
+                        if (!DiscoveredFanIds.Contains(id & 255)) DiscoveredFanIds.Add(id & 255);
+                    }
+                    else if ((id >= 0x100 && id < 0x200) || id < 0x30)
+                    {
+                        if (!DiscoveredSensorIds.Contains(id & 255)) DiscoveredSensorIds.Add(id & 255);
                     }
                 }
+                _capabilitiesProbed = SupportedModeCodes.Count > 0;
+                if (_capabilitiesProbed && thermalMap != null)
+                {
+                    thermalMap["quiet"] = PickPreferredMode(new uint[] { 0xA3u, 0xA2u, 0xA5u, 0x96u }, thermalMap["quiet"]);
+                    thermalMap["balanced"] = PickPreferredMode(new uint[] { 0xA0u, 0xA1u, 0x97u }, thermalMap["balanced"]);
+                    thermalMap["performance"] = PickPreferredMode(new uint[] { 0xA4u, 0xA1u, 0x99u, 0x98u }, thermalMap["performance"]);
+                }
             }
-        }
-
-        private static bool IsValidModeCode(uint val)
-        {
-            if (SupportedModeCodes.Count > 0 && SupportedModeCodes.Contains(val)) return true;
-            return val >= 0x90u && val <= 0xBFu;
-        }
-
-        private static bool TryQueryCurrentModeCode(ManagementObject obj, out uint modeCode, out uint queryOp)
-        {
-            uint r0c;
-            if (InvokeQueryUint(obj, "Thermal_Information", 0x0Cu, out r0c) && IsValidModeCode(r0c))
-            {
-                modeCode = r0c;
-                queryOp = 0x0Cu;
-                return true;
-            }
-            uint r0b;
-            if (InvokeQueryUint(obj, "Thermal_Information", 0x0Bu, out r0b) && IsValidModeCode(r0b))
-            {
-                modeCode = r0b;
-                queryOp = 0x0Bu;
-                return true;
-            }
-            modeCode = 0u;
-            queryOp = 0x0Bu;
-            return false;
         }
 
         public static int GetCurrentThermalProfile()
         {
             lock (_wmiLock)
             {
-                for (int wmiTry = 0; wmiTry < 2; wmiTry++)
-                {
-                    try
-                    {
-                        var obj = GetOrOpenWmiObjectLocked(wmiTry > 0);
-                        if (obj == null) return -1;
-                        uint res;
-                        uint queryOp;
-                        if (TryQueryCurrentModeCode(obj, out res, out queryOp))
-                        {
-                            ActiveModeQueryOp = queryOp;
-                            return (int)res;
-                        }
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        return -1;
-                    }
-                    catch
-                    {
-                        InvalidateWmiCacheLocked();
-                    }
-                }
+                // 0x0B is the G15 active profile. Fan boost is not a fallback register.
+                var obj = GetOrOpenWmiObjectLocked(false);
+                uint mode;
+                if (obj == null || !InvokeQueryUint(obj, "Thermal_Information", ActiveModeQueryOp, out mode))
+                    return -1;
+                return mode >= 0x90 && mode <= 0xBF ? (int)mode : -1;
             }
-            return -1;
+        }
+
+        public static int ReadObservedProfile()
+        {
+            int mode = GetCurrentThermalProfile();
+            if (mode < 0 || _getGModeSupport != 1) return mode;
+            return GetGMode() == (mode == 0xAB ? 1 : 0) ? mode : -1;
         }
 
         public static bool SetGMode(bool enabled)
@@ -3480,58 +3382,13 @@ namespace ThermSwitchG15
             lock (_wmiLock)
             {
                 if (_setGModeSupport == 0) return false;
-                for (int wmiTry = 0; wmiTry < 2; wmiTry++)
-                {
-                    try
-                    {
-                        var obj = GetOrOpenWmiObjectLocked(wmiTry > 0);
-                        if (obj == null) return false;
-                        uint res;
-                        bool rawOk = InvokeAllowlistedRaw(obj, "SetGMode", enabled ? 1u : 0u, out res);
-                        if (_setGModeSupport == 0) return false;
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        if (!rawOk && !_lastInvokeTransportFault)
-                        {
-                            _setGModeSupport = 0;
-                            return false;
-                        }
-                        if (rawOk && res == 0u)
-                        {
-                            _setGModeSupport = 1;
-                            return true;
-                        }
-                        if (_getGModeSupport != 0)
-                        {
-                            uint verify;
-                            if (InvokeQueryUint(obj, "GetGMode", 0u, out verify))
-                            {
-                                _getGModeSupport = 1;
-                                if ((enabled && verify == 1u) || (!enabled && verify == 0u))
-                                {
-                                    _setGModeSupport = 1;
-                                    return true;
-                                }
-                            }
-                            else if (_lastInvokeTransportFault && wmiTry == 0)
-                            {
-                                continue;
-                            }
-                            else if (!_lastInvokeTransportFault)
-                            {
-                                _getGModeSupport = 0;
-                            }
-                        }
-                        if (rawOk && !enabled && res != 0u) LastWriteError = "SetGMode(0) status 0x" + res.ToString("X");
-                        return false;
-                    }
-                    catch (Exception ex)
-                    {
-                        LastWriteError = "SetGMode: " + ex.Message;
-                        InvalidateWmiCacheLocked();
-                    }
-                }
+                var obj = GetOrOpenWmiObjectLocked(false);
+                uint status;
+                if (obj == null || !InvokeControlStatusZero(obj, "SetGMode", enabled ? 1u : 0u, out status))
+                    return false;
+                _setGModeSupport = 1;
+                return true;
             }
-            return false;
         }
 
         public static int GetGMode()
@@ -3539,162 +3396,84 @@ namespace ThermSwitchG15
             lock (_wmiLock)
             {
                 if (_getGModeSupport == 0) return -1;
-                for (int wmiTry = 0; wmiTry < 2; wmiTry++)
-                {
-                    try
-                    {
-                        var obj = GetOrOpenWmiObjectLocked(wmiTry > 0);
-                        if (obj == null) return -1;
-                        uint res;
-                        if (InvokeQueryUint(obj, "GetGMode", 0u, out res))
-                        {
-                            _getGModeSupport = 1;
-                            return (res == 1u) ? 1 : 0;
-                        }
-                        if (_getGModeSupport == 0) return -1;
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        if (!_lastInvokeTransportFault) _getGModeSupport = 0;
-                        return -1;
-                    }
-                    catch
-                    {
-                        InvalidateWmiCacheLocked();
-                    }
-                }
+                var obj = GetOrOpenWmiObjectLocked(false);
+                uint value;
+                if (obj == null || !InvokeQueryUint(obj, "GetGMode", 0u, out value) || value > 1u) return -1;
+                _getGModeSupport = 1;
+                return (int)value;
             }
-            return -1;
         }
 
-        public static bool SetThermalProfile(uint modeCode)
+        private static bool SendThermalCommand(uint modeCode)
         {
-            uint arg2 = ((modeCode & 0xFFu) << 8) | 1u;
             lock (_wmiLock)
             {
-                for (int wmiTry = 0; wmiTry < 2; wmiTry++)
-                {
-                    try
-                    {
-                        var obj = GetOrOpenWmiObjectLocked(wmiTry > 0);
-                        if (obj == null) return false;
-                        uint status;
-                        bool statusZero = InvokeControlStatusZero(obj, "Thermal_Control", arg2, out status);
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        if (SupportsCurrentModeQuery)
-                        {
-                            uint r0c;
-                            if (InvokeQueryUint(obj, "Thermal_Information", 0x0Cu, out r0c) && r0c < 0xFFu && r0c == modeCode)
-                            {
-                                ActiveModeQueryOp = 0x0Cu;
-                                return true;
-                            }
-                            if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                            uint r0b;
-                            if (InvokeQueryUint(obj, "Thermal_Information", 0x0Bu, out r0b) && r0b < 0xFFu && r0b == modeCode)
-                            {
-                                ActiveModeQueryOp = 0x0Bu;
-                                return true;
-                            }
-                            if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                            if (!statusZero) return false;
-                        }
-                        return statusZero;
-                    }
-                    catch (Exception ex)
-                    {
-                        LastWriteError = "Thermal_Control: " + ex.Message;
-                        InvalidateWmiCacheLocked();
-                    }
-                }
+                var obj = GetOrOpenWmiObjectLocked(false);
+                uint status;
+                return obj != null && InvokeControlStatusZero(obj, "Thermal_Control", (modeCode << 8) | 1u, out status);
             }
-            return false;
         }
 
-        public static bool ApplyProfile(string preset, uint modeCode, bool leavingGMode)
-        {
-            uint appliedCode;
-            return ApplyProfileVerified(preset, GetCandidateCodesForPreset(preset, modeCode), leavingGMode, out appliedCode);
-        }
 
-        public static bool ApplyProfileVerified(string preset, uint[] candidates, bool leavingGMode, out uint appliedCode)
+        public static bool ApplyProfileVerified(string preset, uint appliedCode, Func<bool> cancelled = null)
         {
-            appliedCode = (candidates != null && candidates.Length > 0) ? candidates[0] : 0xA0u;
             LastWriteError = "";
-
-            if (!_capabilitiesProbed) DiscoverCapabilities(null, false);
-
-            for (int attempt = 0; attempt < 2; attempt++)
+            bool enableG = preset == "g_mode";
+            int current = GetCurrentThermalProfile();
+            if (cancelled != null && cancelled()) return false;
+            if (current < 0)
             {
-                if (attempt > 0) Thread.Sleep(60);
-                if (preset == "g_mode")
-                {
-                    uint gCode = (candidates != null && candidates.Length > 0) ? candidates[0] : 0xABu;
-                    bool tOk = SetThermalProfile(gCode);
-                    bool gOk = false;
-                    if (_setGModeSupport != 0)
-                    {
-                        Thread.Sleep(45);
-                        gOk = SetGMode(true);
-                    }
-                    if (gOk || tOk)
-                    {
-                        if (tOk) LastWriteError = "";
-                        appliedCode = gCode;
-                        return true;
-                    }
-                }
-                else
-                {
-                    if (_setGModeSupport != 0 && (leavingGMode || GetGMode() == 1))
-                    {
-                        SetGMode(false);
-                        Thread.Sleep(45);
-                    }
-
-                    if (candidates != null)
-                    {
-                        for (int i = 0; i < candidates.Length; i++)
-                        {
-                            uint candidate = candidates[i];
-                            if (SetThermalProfile(candidate))
-                            {
-                                appliedCode = candidate;
-                                LastWriteError = "";
-                                return true;
-                            }
-                        }
-                    }
-                }
+                LastWriteError = "Profile readback unavailable before switch";
+                return false;
             }
+            int g = GetGMode();
+            if (g < 0 && _getGModeSupport == 1)
+            {
+                LastWriteError = "G-Mode readback unavailable";
+                return false;
+            }
+            if (current == appliedCode && (g < 0 || g == (enableG ? 1 : 0))) return true;
+            if (cancelled != null && cancelled()) return false;
+
+            // Never replay a command after a transport fault or a delayed acknowledgement.
+            bool exitG = !enableG && (current == 0xAB || g == 1);
+            if (exitG && _setGModeSupport != 0)
+            {
+                if (!SetGMode(false) && _setGModeSupport != 0) return false;
+                Thread.Sleep(45);
+            }
+            if (cancelled != null && cancelled()) return false;
+            if (!SendThermalCommand(appliedCode)) return false;
+            if (enableG && _setGModeSupport != 0)
+            {
+                Thread.Sleep(45);
+                if ((cancelled == null || !cancelled()) && !SetGMode(true) && _setGModeSupport != 0) return false;
+            }
+
+            // Allow firmware to settle outside the WMI lock. Only reads are repeated.
+            int[] delays = enableG || exitG ? new[] { 200, 500, 900 } : new[] { 100, 300 };
+            foreach (int delay in delays)
+            {
+                Thread.Sleep(delay);
+                // Let an issued write settle before a newer request checks the hardware.
+                current = GetCurrentThermalProfile();
+                if (current != appliedCode) continue;
+                if (_getGModeSupport != 1 || GetGMode() == (enableG ? 1 : 0)) return true;
+            }
+            LastWriteError = current < 0 ? "Profile readback unavailable" :
+                (current != appliedCode ? "Expected 0x" + appliedCode.ToString("X2") + ", read 0x" + current.ToString("X2")
+                                        : "G-Mode readback not confirmed");
             return false;
         }
 
         public static ThermalSensors ReadSensors()
         {
             var data = new ThermalSensors();
-            lock (_wmiLock)
-            {
-                for (int wmiTry = 0; wmiTry < 2; wmiTry++)
-                {
-                    try
-                    {
-                        var obj = GetOrOpenWmiObjectLocked(wmiTry > 0);
-                        if (obj == null) return data;
-                        data.CpuTempC = QueryThermalInfo(obj, CpuTempSensorId, 0x04u);
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        data.GpuTempC = QueryThermalInfo(obj, GpuTempSensorId, 0x04u);
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        data.CpuFanRpm = QueryThermalInfo(obj, CpuFanId, 0x05u);
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        data.VideoFanRpm = QueryThermalInfo(obj, VideoFanId, 0x05u);
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        return data;
-                    }
-                    catch
-                    {
-                        InvalidateWmiCacheLocked();
-                    }
-                }
-            }
+            int reconnects = 1;
+            data.Cpu = QueryThermalInfo(CpuTempSensorId, false, false, ref reconnects);
+            data.Gpu = QueryThermalInfo(GpuTempSensorId, false, true, ref reconnects);
+            data.CpuFan = QueryThermalInfo(CpuFanId, true, true, ref reconnects);
+            data.VideoFan = QueryThermalInfo(VideoFanId, true, true, ref reconnects);
             return data;
         }
 
@@ -3708,59 +3487,17 @@ namespace ThermSwitchG15
 
         public static string RunHealthCheck(uint balancedCode, bool installPathVerified, bool configRecovered)
         {
-            DiscoverCapabilities(null, true);
-            bool wmiFound = false;
-            int gModeState = -1;
-            int currentMode = -1;
+            DiscoverCapabilities(null);
+            int currentMode = GetCurrentThermalProfile();
             uint activeQueryOp = ActiveModeQueryOp;
-            var sensors = new ThermalSensors();
-            lock (_wmiLock)
-            {
-                for (int wmiTry = 0; wmiTry < 2; wmiTry++)
-                {
-                    try
-                    {
-                        var obj = GetOrOpenWmiObjectLocked(wmiTry > 0);
-                        if (obj == null) break;
-                        wmiFound = true;
-                        if (_getGModeSupport != 0)
-                        {
-                            uint gRes;
-                            if (InvokeQueryUint(obj, "GetGMode", 0u, out gRes))
-                            {
-                                _getGModeSupport = 1;
-                                gModeState = (gRes == 1u) ? 1 : 0;
-                            }
-                            else if (!_lastInvokeTransportFault)
-                            {
-                                _getGModeSupport = 0;
-                            }
-                            if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        }
-                        uint cRes;
-                        uint qOp;
-                        if (TryQueryCurrentModeCode(obj, out cRes, out qOp))
-                        {
-                            currentMode = (int)cRes;
-                            activeQueryOp = qOp;
-                        }
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        sensors.CpuTempC = QueryThermalInfo(obj, CpuTempSensorId, 0x04u);
-                        sensors.GpuTempC = QueryThermalInfo(obj, GpuTempSensorId, 0x04u);
-                        sensors.CpuFanRpm = QueryThermalInfo(obj, CpuFanId, 0x05u);
-                        sensors.VideoFanRpm = QueryThermalInfo(obj, VideoFanId, 0x05u);
-                        if (_lastInvokeTransportFault && wmiTry == 0) continue;
-                        break;
-                    }
-                    catch
-                    {
-                        InvalidateWmiCacheLocked();
-                    }
-                }
-            }
+            int gModeState = GetGMode();
+            var sensors = ReadSensors();
+            bool wmiFound = currentMode >= 0 || gModeState >= 0 || sensors.CpuTempC >= 0 || sensors.GpuTempC >= 0;
 
             string tableName = (balancedCode == 0xA0u) ? "USTT (0xA0-0xAB)" : "Legacy (0x96-0xAB)";
-            string gText = gModeState == 1 ? "ON" : (gModeState == 0 ? "OFF" : "Thermal_Control only");
+            string gText = gModeState == 1 ? "ON" : (gModeState == 0 ? "OFF" :
+                (_getGModeSupport == 0 ? "Thermal_Control only" : "unavailable"));
+            bool inconsistent = gModeState >= 0 && currentMode >= 0 && (currentMode == 0xAB) != (gModeState == 1);
             string activeHexText = currentMode >= 0 ? ("0x" + currentMode.ToString("X2") + " (0x" + activeQueryOp.ToString("X2") + ")") : "n/a";
             string supportedText = FormatHexList(SupportedModeCodes, "default");
             string fansText = FormatHexList(DiscoveredFanIds, "0x" + CpuFanId.ToString("X2") + ",0x" + VideoFanId.ToString("X2"));
@@ -3773,23 +3510,36 @@ namespace ThermSwitchG15
             {
                 return "WMI Missing: Run as Administrator on Dell G15 5511 (" + adminText + " | " + pathText + " | " + cfgText + ")";
             }
-            return "BIOS OK | v1.5.0 | " + tableName + " | Active: " + activeHexText + " | Modes: " + supportedText +
+            return (inconsistent ? "G-Mode mismatch | v1.5.0 | " : (currentMode < 0 || (gModeState < 0 && _getGModeSupport == 1)) ? "BIOS readback unavailable | v1.5.0 | " : "BIOS OK | v1.5.0 | ") + tableName + " | Active: " + activeHexText + " | Modes: " + supportedText +
                    " | Fans: " + fansText + " | Sensors: " + sensorsText + " | G-Mode: " + gText +
-                   " | CPU " + sensors.CpuTempC + "C/" + sensors.CpuFanRpm + "RPM" +
-                   " | GPU " + sensors.GpuTempC + "C/" + sensors.VideoFanRpm + "RPM | " +
+                   " | CPU " + sensors.Cpu.Display(false) + "/" + sensors.CpuFan.Display(true) +
+                   " | GPU " + sensors.Gpu.Display(false) + "/" + sensors.VideoFan.Display(true) + " | " +
                    adminText + " | " + pathText + " | " + cfgText;
         }
 
-        private static int QueryThermalInfo(ManagementObject obj, uint entityId, uint opCode)
+        private static SensorSample QueryThermalInfo(uint id, bool fan, bool allowZero, ref int reconnects)
         {
-            uint arg2 = ((entityId & 0xFFu) << 8) | (opCode & 0xFFu);
-            uint res;
-            if (InvokeQueryUint(obj, "Thermal_Information", arg2, out res))
+            if (reconnects < 0) return new SensorSample();
+            uint arg = ((id & 0xFFu) << 8) | (fan ? 0x05u : 0x04u);
+            lock (_wmiLock)
             {
-                int val = (int)res;
-                return val >= 0 && val < 65000 ? val : 0;
+                while (true)
+                {
+                    var obj = GetOrOpenWmiObjectLocked(false);
+                    if (obj == null) { reconnects = -1; break; }
+                    long started = Stopwatch.GetTimestamp();
+                    uint raw;
+                    if (InvokeQueryUint(obj, "Thermal_Information", arg, out raw))
+                    {
+                        if ((allowZero || raw != 0) && raw <= (fan ? 64999u : 150u))
+                            return new SensorSample((int)raw, started);
+                        break;
+                    }
+                    // Retry only this sensor, at most once across the sweep.
+                    if (!_lastInvokeTransportFault || --reconnects < 0) break;
+                }
             }
-            return 0;
+            return new SensorSample();
         }
     }
 
@@ -4170,12 +3920,10 @@ namespace ThermSwitchG15
         public void UpdateView(string activePreset, ThermalSensors sensors)
         {
             _activePreset = activePreset;
-            string cpuText = sensors.CpuTempC > 0 ? sensors.CpuTempC + "\\u00B0C" : "--\\u00B0C";
-            string gpuText = sensors.GpuTempC > 0 ? sensors.GpuTempC + "\\u00B0C" : "--\\u00B0C";
-            _cpuValue.Text = cpuText;
-            _gpuValue.Text = gpuText;
-            _cpuFanValue.Text = sensors.CpuFanRpm > 0 ? sensors.CpuFanRpm.ToString("N0") + " RPM" : "0 RPM";
-            _videoFanValue.Text = sensors.VideoFanRpm > 0 ? sensors.VideoFanRpm.ToString("N0") + " RPM" : "0 RPM";
+            _cpuValue.Text = sensors.Cpu.Display(false);
+            _gpuValue.Text = sensors.Gpu.Display(false);
+            _cpuFanValue.Text = sensors.CpuFan.Display(true);
+            _videoFanValue.Text = sensors.VideoFan.Display(true);
 
             foreach (var kv in _profileButtons)
             {
@@ -6353,13 +6101,13 @@ namespace ThermSwitchG15
                 _profileCard.Invalidate();
             }
 
-            _cpuValue.Text = sensors.CpuTempC > 0 ? sensors.CpuTempC + "\\u00B0C" : "--\\u00B0C";
-            _cpuFanSub.Text = sensors.CpuFanRpm > 0 ? sensors.CpuFanRpm.ToString("N0") + " RPM" : "0 RPM";
-            _cpuMeter.PushSample(sensors.CpuTempC, settingsSnap.TempAutoBoostEnabled ? settingsSnap.TempAutoBoostCpuC : 78, 90);
+            _cpuValue.Text = sensors.Cpu.Display(false);
+            _cpuFanSub.Text = sensors.CpuFan.Display(true);
+            if (sensors.CpuTempC > 0) _cpuMeter.PushSample(sensors.CpuTempC, settingsSnap.TempAutoBoostEnabled ? settingsSnap.TempAutoBoostCpuC : 78, 90);
 
-            _gpuValue.Text = sensors.GpuTempC > 0 ? sensors.GpuTempC + "\\u00B0C" : "--\\u00B0C";
-            _gpuFanSub.Text = sensors.VideoFanRpm > 0 ? sensors.VideoFanRpm.ToString("N0") + " RPM" : "0 RPM";
-            _gpuMeter.PushSample(sensors.GpuTempC, settingsSnap.TempAutoBoostEnabled ? settingsSnap.TempAutoBoostGpuC : 70, 81);
+            _gpuValue.Text = sensors.Gpu.Display(false);
+            _gpuFanSub.Text = sensors.VideoFan.Display(true);
+            if (sensors.GpuTempC > 0) _gpuMeter.PushSample(sensors.GpuTempC, settingsSnap.TempAutoBoostEnabled ? settingsSnap.TempAutoBoostGpuC : 70, 81);
 
             bool onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
             _powerValue.Text = onBattery ? "Battery" : "AC Power";
@@ -6419,7 +6167,7 @@ namespace ThermSwitchG15
             else if (tempBoostActive)
             {
                 _statusLine.ForeColor = Win11Theme.AccentBlueSoft;
-                _statusLine.Text = "Temp Auto-Boost active (" + sensors.CpuTempC + "\\u00B0C CPU / " + sensors.GpuTempC + "\\u00B0C GPU) -> " + activeLabel + ". " + securitySuffix;
+                _statusLine.Text = "Temp Auto-Boost active (" + sensors.Cpu.Display(false) + " CPU / " + sensors.Gpu.Display(false) + " GPU) -> " + activeLabel + ". " + securitySuffix;
             }
             else
             {
@@ -6855,19 +6603,24 @@ namespace ThermSwitchG15
         private bool _manualGModeHold = false;
         private bool _tempAutoBoostActive = false;
         private string _presetBeforeTempBoost = null;
-        private long _tempHotSinceUtcTicks = 0;
-        private long _tempCoolSinceUtcTicks = 0;
+        private long _tempHotSince = 0;
+        private long _tempCoolSince = 0;
         private bool _isSessionLocked = false;
         private bool _lockQuietActive = false;
         private string _presetBeforeLockQuiet = null;
         private int _sensorReadInFlight = 0;
+        private long _lastSensorStart, _lastModeCheck;
+        private int _sensorGeneration;
         private readonly object _biosWorkerLock = new object();
         private int _biosApplySeq = 0;
+        private string _requestedPreset;
         private string _pendingPreset = null;
-
+        private Action<bool> _pendingCompletion;
+        private long _lastFailure;
         private string EffectivePreset
         {
-            get { return !string.IsNullOrEmpty(_pendingPreset) ? _pendingPreset : _activePreset; }
+            // For automation decisions only. UI and hardware verification use observed state.
+            get { return _pendingPreset ?? (_activePreset == "unknown" ? _defaultExitPreset : _activePreset); }
         }
 
         private static readonly string[] QuickPresetOrder = { "quiet", "balanced", "performance", "g_mode" };
@@ -6933,7 +6686,7 @@ ${ruleEntries}
         private ManagementEventWatcher _startWatcher;
         private ManagementEventWatcher _stopWatcher;
         private ManagementEventWatcher _dellGKeyWatcher;
-        private string _activePreset = "${settings.idlePreset}";
+        private string _activePreset = "unknown";
         private string _presetBeforeGModeKey = "${settings.idlePreset}";
         private string _presetBeforeBatteryUnplug = null;
         private string _pendingExitTarget = "${settings.idlePreset}";
@@ -6946,7 +6699,7 @@ ${ruleEntries}
         private List<Dictionary<string, object>> _preservedExcessApps = new List<Dictionary<string, object>>();
         private bool _launchGracePending = false;
         private bool _paused = false;
-        private bool _isShuttingDown = false;
+        private volatile bool _isShuttingDown = false;
 
         public StandaloneTrayApp(bool startInTray)
         {
@@ -7127,7 +6880,8 @@ ${ruleEntries}
                 if (!_isShuttingDown) ReloadExternalConfig();
             };
 
-            ReloadExternalConfig();
+            // Resolve the profile table before any startup rule can queue a write.
+            LoadExternalConfig(false);
             StartAppsJsonWatcher();
             RunStartupBiosSelfCheck();
 
@@ -7135,15 +6889,11 @@ ${ruleEntries}
             SystemEvents.SessionSwitch += OnSessionSwitch;
 
 ${watcherSetup}
-            if (SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline && _instantAcPowerReaction && _lastMatchedRule == null)
-            {
-                _activePreset = _batteryIdlePreset;
-            }
-            if (SecuritySelfCheck.IsAdministrator())
-            {
-                ApplyPreset(_activePreset, true, false);
-            }
+            string initial = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline && _instantAcPowerReaction
+                ? _batteryIdlePreset : _defaultExitPreset;
             EvaluateProcesses();
+            if (_pendingPreset == null && SecuritySelfCheck.IsAdministrator())
+                ApplyPreset(initial, true, false);
             RefreshSensors();
             if (!startInTray)
             {
@@ -7181,8 +6931,8 @@ ${watcherSetup}
         {
             _tempAutoBoostActive = false;
             _presetBeforeTempBoost = null;
-            _tempHotSinceUtcTicks = 0;
-            _tempCoolSinceUtcTicks = 0;
+            _tempHotSince = 0;
+            _tempCoolSince = 0;
             UpdateSensorPollingCadence();
         }
 
@@ -7193,7 +6943,7 @@ ${watcherSetup}
                              (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible);
             int desired;
             if (uiVisible) desired = 1500;
-            else if (_tempAutoBoostEnabled && (_tempHotSinceUtcTicks != 0 || _tempAutoBoostActive)) desired = 2000;
+            else if (_tempAutoBoostEnabled && (_tempHotSince != 0 || _tempAutoBoostActive)) desired = 2000;
             else desired = 5000;
             if (_sensorTimer.Interval != desired) _sensorTimer.Interval = desired;
         }
@@ -7244,6 +6994,7 @@ ${watcherSetup}
 
         public string GetLastBiosError()
         {
+            if (_pendingPreset != null) return "Pending confirmation: " + PresetLabels[_pendingPreset];
             return _lastBiosError;
         }
 
@@ -7318,10 +7069,13 @@ ${watcherSetup}
             ResetTempAutoBoostState();
             if (preset == "g_mode" && EffectivePreset != "g_mode")
             {
-                _presetBeforeGModeKey = EffectivePreset;
+                _presetBeforeGModeKey = _activePreset == "unknown" ? _defaultExitPreset : _activePreset;
             }
             _manualGModeHold = (preset == "g_mode");
-            ApplyPreset(preset, true, showOsdIfHidden);
+            ApplyPreset(preset, true, showOsdIfHidden, ok =>
+            {
+                if (!ok && _pendingPreset == null) _manualGModeHold = false;
+            });
             RefreshSensors();
         }
 
@@ -7739,8 +7493,8 @@ ${watcherSetup}
         {
             if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible)
             {
-                string label = PresetLabels.ContainsKey(_activePreset) ? PresetLabels[_activePreset] : _activePreset;
-                string hex = _dellThermalCodes.ContainsKey(_activePreset) ? "0x" + _dellThermalCodes[_activePreset].ToString("X2") : "0xA0";
+                string label = PresetLabels.ContainsKey(_activePreset) ? PresetLabels[_activePreset] : "Unconfirmed";
+                string hex = _dellThermalCodes.ContainsKey(_activePreset) ? "0x" + _dellThermalCodes[_activePreset].ToString("X2") : "--";
                 _mainWindow.UpdateLiveTelemetry(_activePreset, label, hex, _lastSensors, _paused, _lastMatchedRule, _watchedRules.Count);
             }
         }
@@ -7768,19 +7522,7 @@ ${watcherSetup}
 
         private void RunStartupBiosSelfCheck()
         {
-            if (!_autoDetectBiosTable) return;
-            DellBiosAcpi.DiscoverCapabilities(_dellThermalCodes, true);
-            if (DellBiosAcpi.SupportedModeCodes.Count == 0 && _dellThermalCodes["balanced"] == 0xA0u)
-            {
-                bool ok = DellBiosAcpi.SetThermalProfile(0xA0u);
-                if (!ok)
-                {
-                    _dellThermalCodes["quiet"] = 0x96u;
-                    _dellThermalCodes["balanced"] = 0x97u;
-                    _dellThermalCodes["performance"] = 0x99u;
-                    _dellThermalCodes["g_mode"] = 0xABu;
-                }
-            }
+            if (_autoDetectBiosTable) DellBiosAcpi.DiscoverCapabilities(_dellThermalCodes); // read-only
         }
 
         private void PopulateRunningAppsMenu(ToolStripMenuItem parentMenu)
@@ -8108,6 +7850,11 @@ ${watcherSetup}
 
         private void ReloadExternalConfig()
         {
+            LoadExternalConfig(true);
+        }
+
+        private void LoadExternalConfig(bool evaluateRules)
+        {
             if (!File.Exists(_appsJsonPath) && !File.Exists(_appsJsonPath + ".bak")) return;
             try
             {
@@ -8225,7 +7972,7 @@ ${watcherSetup}
                     }
                 }
 
-                EvaluateProcesses();
+                if (evaluateRules) EvaluateProcesses();
                 if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible)
                 {
                     _mainWindow.SyncFromApp();
@@ -8438,15 +8185,18 @@ ${watcherSetup}
             else if (e.Mode == PowerModes.Resume)
             {
                 DellBiosAcpi.ResetWmiCache();
-                if (_resyncOnWake)
+                BeginInvokeSafe(() =>
                 {
-                    BeginInvokeSafe(() =>
+                    _sensorGeneration++;
+                    _lastSensors = new ThermalSensors();
+                    _lastSensorStart = _lastModeCheck = _tempHotSince = _tempCoolSince = 0;
+                    if (_resyncOnWake)
                     {
-                        ApplyPreset(_activePreset, true, false);
+                        ApplyPreset(EffectivePreset, true, false);
                         EvaluateProcesses();
-                        RefreshSensors();
-                    });
-                }
+                    }
+                    RefreshSensors();
+                });
             }
         }
 
@@ -8518,7 +8268,7 @@ ${watcherSetup}
 
             int cpu = reading.CpuTempC;
             int gpu = reading.GpuTempC;
-            bool isWarmWake = (cpu > 0 && cpu >= LockQuietWakeCpuC) || (gpu > 0 && gpu >= LockQuietWakeGpuC);
+            bool isWarmWake = cpu >= LockQuietWakeCpuC || gpu >= LockQuietWakeGpuC;
 
             if (_lockQuietActive)
             {
@@ -8534,10 +8284,8 @@ ${watcherSetup}
                 return;
             }
 
-            bool cpuIsCool = cpu > 0 && cpu <= LockQuietCpuMaxC;
-            bool gpuIsCool = gpu <= 0 || gpu <= LockQuietGpuMaxC;
             string current = EffectivePreset;
-            if (cpuIsCool && gpuIsCool && current != "quiet")
+            if (reading.BothCool(LockQuietCpuMaxC, LockQuietGpuMaxC) && current != "quiet")
             {
                 _presetBeforeLockQuiet = current;
                 _lockQuietActive = true;
@@ -8562,14 +8310,14 @@ ${watcherSetup}
                 _cooldownTimer.Stop();
                 _manualGModeHold = false;
                 ResetTempAutoBoostState();
-                if (PresetRank[_activePreset] >= 2)
+                if (PresetRank[EffectivePreset] >= 2)
                 {
-                    _presetBeforeBatteryUnplug = _activePreset;
+                    _presetBeforeBatteryUnplug = EffectivePreset;
                     ApplyPreset(_batteryFallbackPreset, false, false);
                 }
-                else if (_lastMatchedRule == null && _activePreset != _batteryIdlePreset)
+                else if (_lastMatchedRule == null && EffectivePreset != _batteryIdlePreset)
                 {
-                    _presetBeforeBatteryUnplug = _activePreset;
+                    _presetBeforeBatteryUnplug = EffectivePreset;
                     ApplyPreset(_batteryIdlePreset, false, false);
                 }
             }
@@ -8650,7 +8398,7 @@ ${watcherSetup}
                 _manualGModeHold = false;
                 ApplyPreset(restore, true, true, ok =>
                 {
-                    if (!ok) _manualGModeHold = true;
+                    if (!ok && _pendingPreset == null) _manualGModeHold = _activePreset == "g_mode";
                 });
             }
             else
@@ -8663,18 +8411,11 @@ ${watcherSetup}
                     }
                     return;
                 }
-                string prevPreset = EffectivePreset;
+                _presetBeforeGModeKey = _activePreset == "unknown" ? _defaultExitPreset : _activePreset;
                 _manualGModeHold = true;
                 ApplyPreset("g_mode", true, true, ok =>
                 {
-                    if (ok)
-                    {
-                        _presetBeforeGModeKey = prevPreset;
-                    }
-                    else
-                    {
-                        _manualGModeHold = false;
-                    }
+                    if (!ok) _manualGModeHold = false;
                 });
             }
             RefreshSensors();
@@ -8702,37 +8443,74 @@ ${watcherSetup}
         private void RefreshSensors()
         {
             if (_isShuttingDown) return;
-            if (Interlocked.CompareExchange(ref _sensorReadInFlight, 1, 0) != 0) return;
-
+            long now = Stopwatch.GetTimestamp();
+            if (now - _lastSensorStart < Stopwatch.Frequency) return;
+            if (Interlocked.CompareExchange(ref _sensorReadInFlight, 1, 0) != 0)
+            {
+                // Expire displayed readings even when the provider stalls.
+                if (now - _lastSensorStart > SensorSample.MaxAgeSeconds * Stopwatch.Frequency)
+                {
+                    if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);
+                    PushLiveUiUpdate();
+                    UpdateTrayTooltip();
+                }
+                return;
+            }
+            if (now - _lastSensorStart > SensorSample.MaxAgeSeconds * Stopwatch.Frequency)
+                _tempHotSince = _tempCoolSince = 0;
+            _lastSensorStart = now;
+            int generation = _sensorGeneration, sequence = _biosApplySeq;
+            bool checkMode = _pendingPreset == null && now - _lastModeCheck >= 30 * Stopwatch.Frequency;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 ThermalSensors reading = new ThermalSensors();
+                int mode = -1;
                 try
                 {
                     reading = DellBiosAcpi.ReadSensors();
+                    if (checkMode) mode = DellBiosAcpi.ReadObservedProfile();
                 }
                 catch { }
-                finally
-                {
-                    Interlocked.Exchange(ref _sensorReadInFlight, 0);
-                }
-
                 BeginInvokeSafe(() =>
                 {
-                    if (_isShuttingDown) return;
-                    _lastSensors = reading;
-                    if (_biosFailSafeGuard && _activePreset == "quiet" &&
-                        (_lastSensors.CpuTempC >= CpuFailSafeC || _lastSensors.GpuTempC >= GpuFailSafeC))
+                    Interlocked.Exchange(ref _sensorReadInFlight, 0);
+                    if (_isShuttingDown || generation != _sensorGeneration) return;
+                    if (checkMode && sequence == _biosApplySeq && _pendingPreset == null)
                     {
-                        ApplyPreset("balanced", false, false);
+                        _lastModeCheck = now;
+                        ReconcileMode(mode);
                     }
-                    EvaluateTempAutoBoostOnSensors(_lastSensors);
-                    EvaluateLockScreenAutoQuiet(_lastSensors);
-                    if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);
+                    reading.RetainDisplay(_lastSensors);
+                    _lastSensors = reading;
+                    if (_biosFailSafeGuard && EffectivePreset == "quiet" &&
+                        (reading.CpuTempC >= CpuFailSafeC || reading.GpuTempC >= GpuFailSafeC))
+                        ApplyPreset("balanced", false, false);
+                    EvaluateTempAutoBoostOnSensors(reading);
+                    EvaluateLockScreenAutoQuiet(reading);
+                    if (_overlay.Visible) _overlay.UpdateView(_activePreset, reading);
                     PushLiveUiUpdate();
                     UpdateTrayTooltip();
                 });
             });
+        }
+
+        private void ReconcileMode(int code)
+        {
+            // Observe drift without issuing a corrective firmware command.
+            string observed = "unknown";
+            foreach (var pair in _dellThermalCodes)
+            {
+                if (pair.Value != code) continue;
+                if (observed != "unknown") { observed = "unknown"; break; }
+                observed = pair.Key;
+            }
+            if (observed == _activePreset) return;
+            _lastBiosError = code < 0 ? "Profile readback unavailable" :
+                "Observed BIOS 0x" + code.ToString("X2") + " (" + observed + ")";
+            AppendDiagLog(_lastBiosError);
+            _activePreset = observed;
+            UpdateTrayMenuChecks();
+            UpdateTrayIconBadge();
         }
 
         private void EvaluateTempAutoBoostOnSensors(ThermalSensors reading)
@@ -8740,8 +8518,8 @@ ${watcherSetup}
             string currentPreset = EffectivePreset;
             if (!_tempAutoBoostEnabled || _paused || (_manualGModeHold && currentPreset == "g_mode") || _lastMatchedRule != null)
             {
-                _tempHotSinceUtcTicks = 0;
-                _tempCoolSinceUtcTicks = 0;
+                _tempHotSince = 0;
+                _tempCoolSince = 0;
                 UpdateSensorPollingCadence();
                 return;
             }
@@ -8756,44 +8534,41 @@ ${watcherSetup}
                 }
                 else
                 {
-                    _tempHotSinceUtcTicks = 0;
-                    _tempCoolSinceUtcTicks = 0;
+                    _tempHotSince = 0;
+                    _tempCoolSince = 0;
                     UpdateSensorPollingCadence();
                 }
                 return;
             }
 
-            if (reading.CpuTempC <= 0 && reading.GpuTempC <= 0) return;
-
-            long nowTicks = DateTime.UtcNow.Ticks;
+            long nowTicks = Stopwatch.GetTimestamp();
             int cpuCoolTarget = Math.Max(40, _tempAutoBoostCpuC - TempBoostCpuHysteresisC);
             int gpuCoolTarget = Math.Max(40, _tempAutoBoostGpuC - TempBoostGpuHysteresisC);
-            bool isHot = (reading.CpuTempC >= _tempAutoBoostCpuC) || (reading.GpuTempC >= _tempAutoBoostGpuC);
-            bool isCool = (reading.CpuTempC <= 0 || reading.CpuTempC <= cpuCoolTarget) &&
-                          (reading.GpuTempC <= 0 || reading.GpuTempC <= gpuCoolTarget);
+            bool isHot = reading.CpuTempC >= _tempAutoBoostCpuC || reading.GpuTempC >= _tempAutoBoostGpuC;
+            bool isCool = reading.BothCool(cpuCoolTarget, gpuCoolTarget);
 
             if (!_tempAutoBoostActive)
             {
                 if (PresetRank.ContainsKey(currentPreset) && PresetRank.ContainsKey(_tempAutoBoostPreset) &&
                     PresetRank[currentPreset] >= PresetRank[_tempAutoBoostPreset])
                 {
-                    _tempHotSinceUtcTicks = 0;
+                    _tempHotSince = 0;
                     UpdateSensorPollingCadence();
                     return;
                 }
 
                 if (isHot)
                 {
-                    if (_tempHotSinceUtcTicks == 0)
+                    if (_tempHotSince == 0)
                     {
-                        _tempHotSinceUtcTicks = nowTicks;
+                        _tempHotSince = nowTicks;
                     }
-                    else if ((nowTicks - _tempHotSinceUtcTicks) >= (_tempAutoBoostHoldSeconds * TimeSpan.TicksPerSecond))
+                    else if ((nowTicks - _tempHotSince) >= (_tempAutoBoostHoldSeconds * Stopwatch.Frequency))
                     {
                         _presetBeforeTempBoost = currentPreset;
                         _tempAutoBoostActive = true;
-                        _tempHotSinceUtcTicks = 0;
-                        _tempCoolSinceUtcTicks = 0;
+                        _tempHotSince = 0;
+                        _tempCoolSince = 0;
                         ApplyPreset(_tempAutoBoostPreset, false, true, ok =>
                         {
                             if (!ok) ResetTempAutoBoostState();
@@ -8802,18 +8577,18 @@ ${watcherSetup}
                 }
                 else
                 {
-                    _tempHotSinceUtcTicks = 0;
+                    _tempHotSince = 0;
                 }
             }
             else
             {
                 if (isCool)
                 {
-                    if (_tempCoolSinceUtcTicks == 0)
+                    if (_tempCoolSince == 0)
                     {
-                        _tempCoolSinceUtcTicks = nowTicks;
+                        _tempCoolSince = nowTicks;
                     }
-                    else if ((nowTicks - _tempCoolSinceUtcTicks) >= (TempBoostCooldownSeconds * TimeSpan.TicksPerSecond))
+                    else if ((nowTicks - _tempCoolSince) >= (TempBoostCooldownSeconds * Stopwatch.Frequency))
                     {
                         string revertTarget = !string.IsNullOrEmpty(_presetBeforeTempBoost) ? _presetBeforeTempBoost : _defaultExitPreset;
                         ResetTempAutoBoostState();
@@ -8822,7 +8597,7 @@ ${watcherSetup}
                 }
                 else
                 {
-                    _tempCoolSinceUtcTicks = 0;
+                    _tempCoolSince = 0;
                 }
             }
             UpdateSensorPollingCadence();
@@ -8975,44 +8750,70 @@ ${watcherSetup}
                 preset = "balanced";
             }
 
-            if (!forceBiosWrite && EffectivePreset == preset)
+            if (_isShuttingDown)
+            {
+                if (onCompleted != null) onCompleted(false);
+                return false;
+            }
+            if (_pendingPreset == preset)
+            {
+                _pendingCompletion += onCompleted;
+                return true;
+            }
+            if (!forceBiosWrite && _pendingPreset == null && _activePreset == preset)
             {
                 if (onCompleted != null) onCompleted(true);
                 return true;
             }
+            if (!forceBiosWrite && _requestedPreset == preset && _lastFailure != 0 &&
+                Stopwatch.GetTimestamp() - _lastFailure < 30 * Stopwatch.Frequency)
+            {
+                if (onCompleted != null) onCompleted(false);
+                return false;
+            }
 
-            bool leavingGMode = (EffectivePreset == "g_mode" && preset != "g_mode");
-            uint[] candidates = DellBiosAcpi.GetCandidateCodesForPreset(preset, _dellThermalCodes[preset]);
+            uint configuredCode = _dellThermalCodes[preset];
             int seq = Interlocked.Increment(ref _biosApplySeq);
-            _pendingPreset = preset;
+            Action<bool> superseded = _pendingCompletion;
+            _pendingCompletion = onCompleted;
+            _requestedPreset = _pendingPreset = preset;
+            _lastFailure = 0;
+            if (superseded != null) superseded(false);
+            PushLiveUiUpdate();
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                uint appliedCode = candidates.Length > 0 ? candidates[0] : 0xA0u;
+                Func<bool> cancelled = () => _isShuttingDown || seq != Interlocked.CompareExchange(ref _biosApplySeq, 0, 0);
                 bool biosOk = false;
-                string biosErr = "";
+                string biosErr;
                 lock (_biosWorkerLock)
                 {
-                    if (_isShuttingDown || seq != Interlocked.CompareExchange(ref _biosApplySeq, 0, 0))
+                    if (cancelled()) return;
+                    try
                     {
-                        return;
+                        biosOk = DellBiosAcpi.ApplyProfileVerified(preset, configuredCode, cancelled);
+                        biosErr = DellBiosAcpi.LastWriteError;
                     }
-                    biosOk = DellBiosAcpi.ApplyProfileVerified(preset, candidates, leavingGMode, out appliedCode);
-                    biosErr = DellBiosAcpi.LastWriteError;
+                    catch (Exception ex) { biosErr = ex.Message; }
                 }
 
                 BeginInvokeSafe(() =>
                 {
-                    if (_isShuttingDown || seq != Interlocked.CompareExchange(ref _biosApplySeq, 0, 0))
-                    {
-                        return;
-                    }
+                    if (cancelled()) return;
+                    Action<bool> completed = _pendingCompletion;
+                    _pendingCompletion = null;
                     _pendingPreset = null;
+                    _lastModeCheck = Stopwatch.GetTimestamp();
                     if (!biosOk)
                     {
-                        _lastBiosError = string.IsNullOrEmpty(biosErr)
-                            ? ("BIOS rejected " + preset + " switch")
-                            : biosErr;
+                        _lastFailure = _lastModeCheck;
+                        _activePreset = "unknown";
+                        _lastBiosError = preset + ": " + (string.IsNullOrEmpty(biosErr) ? "BIOS write not confirmed" : biosErr);
+                        if (completed != null) completed(false);
+                        UpdateTrayMenuChecks();
+                        UpdateTrayIconBadge();
+                        UpdateTrayTooltip();
+                        if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);
                         AppendDiagLog("BIOS switch FAILED -> " + preset + ": " + _lastBiosError);
                         if (showOsdIfHidden && _showGModeOsdToast)
                         {
@@ -9022,14 +8823,13 @@ ${watcherSetup}
                                 false);
                         }
                         PushLiveUiUpdate();
-                        if (onCompleted != null) onCompleted(false);
                         return;
                     }
 
                     _lastBiosError = "";
-                    _dellThermalCodes[preset] = appliedCode;
                     _activePreset = preset;
-                    AppendDiagLog("BIOS switch -> " + preset + " (0x" + appliedCode.ToString("X2") + ")");
+                    if (completed != null) completed(true);
+                    AppendDiagLog("BIOS switch -> " + preset + " (0x" + configuredCode.ToString("X2") + ")");
                     UpdateTrayMenuChecks();
                     if (_syncWindowsPowerMode) WindowsPowerOverlay.Sync(preset);
                     if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);
@@ -9049,7 +8849,6 @@ ${watcherSetup}
                     UpdateTrayIconBadge();
                     PushLiveUiUpdate();
                     UpdateTrayTooltip();
-                    if (onCompleted != null) onCompleted(true);
                 });
             });
             return true;
@@ -9080,8 +8879,8 @@ ${watcherSetup}
         private void UpdateTrayTooltip()
         {
             string label = PresetLabels.ContainsKey(_activePreset) ? PresetLabels[_activePreset] : _activePreset;
-            string cpu = _lastSensors.CpuTempC > 0 ? _lastSensors.CpuTempC + "\\u00B0C" : "--\\u00B0C";
-            string gpu = _lastSensors.GpuTempC > 0 ? _lastSensors.GpuTempC + "\\u00B0C" : "--\\u00B0C";
+            string cpu = _lastSensors.Cpu.Display(false);
+            string gpu = _lastSensors.Gpu.Display(false);
             string text = "Profile: " + label + "\\nCPU: " + cpu + " | GPU: " + gpu;
             _trayIcon.Text = text.Length <= 63 ? text : text.Substring(0, 63);
         }
@@ -9089,6 +8888,9 @@ ${watcherSetup}
         private void Shutdown()
         {
             _isShuttingDown = true;
+            Interlocked.Increment(ref _biosApplySeq);
+            if (_pendingCompletion != null) _pendingCompletion(false);
+            _pendingCompletion = null;
             try { _showMainEvent.Set(); } catch { }
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             SystemEvents.SessionSwitch -= OnSessionSwitch;
@@ -9117,8 +8919,15 @@ ${watcherSetup}
             _osdToast.Dispose();
             _overlay.Dispose();
             _uiDispatcher.Dispose();
-            if (_activePreset == "g_mode") DellBiosAcpi.ApplyProfile("balanced", _dellThermalCodes["balanced"], true);
-            DellBiosAcpi.DisposeCache();
+            lock (_biosWorkerLock)
+            {
+                if (_activePreset == "g_mode" || _pendingPreset == "g_mode")
+                {
+                    if (DellBiosAcpi.GetCurrentThermalProfile() == 0xAB)
+                        DellBiosAcpi.ApplyProfileVerified("balanced", _dellThermalCodes["balanced"]);
+                }
+                DellBiosAcpi.DisposeCache();
+            }
             AppIconCache.DisposeAll();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();

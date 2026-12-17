@@ -53,8 +53,8 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   const cs = generateCSharpTrayApp(baseConfig);
 
   // Exact RPM, zero estimated fan percentages
-  assert.ok(cs.includes('CpuFanRpm'));
-  assert.ok(cs.includes('VideoFanRpm'));
+  assert.ok(cs.includes('sensors.CpuFan.Display(true)'));
+  assert.ok(cs.includes('sensors.VideoFan.Display(true)'));
   assert.ok(cs.includes('" RPM"'));
   assert.equal(cs.includes('CpuFanPct'), false);
   assert.equal(cs.includes('DefaultMaxFanRpm'), false);
@@ -126,13 +126,13 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(cs.includes('SetRedraw(Handle, true)'));
   assert.ok(cs.includes('sealed class BufferedTableLayoutPanel : TableLayoutPanel'));
 
-  // Dell G15 5511 BIOS WMI verification: argr==0 status validation, 0x02/0x03 count-slicing, 0x0C+0x0B active mode probing, Performance fallback (0xA4->0xA1->0x99->0x98), and zero unconditional 0x02 fan boost writes
+  // Verify the G15 profile register and do not confuse fan boost with active power.
   assert.ok(cs.includes('InvokeControlStatusZero'));
   assert.ok(cs.includes('DiscoverCapabilities'));
-  assert.ok(cs.includes('TryQueryCurrentModeCode'));
-  assert.ok(cs.includes('0x0Cu'));
+  assert.ok(cs.includes('ActiveModeQueryOp = 0x0Bu'));
+  assert.ok(!cs.includes('0x0Cu'));
   assert.ok(cs.includes('DiscoveredSensorIds'));
-  assert.ok(cs.includes('GetCandidateCodesForPreset'));
+  assert.ok(cs.includes('PickPreferredMode'));
   assert.ok(cs.includes('0xA4u, 0xA1u, 0x99u, 0x98u'));
   assert.ok(cs.includes('ApplyProfileVerified'));
   assert.equal(cs.includes('ReleaseManualFanOverride'), false);
@@ -142,12 +142,12 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(cs.includes('unchecked((uint)Convert.ToInt64(pd.Value))'));
   assert.ok(cs.includes('public static bool SetGMode(bool enabled)'));
   assert.ok(cs.includes('public static int GetGMode()'));
-  assert.ok(cs.includes('public static bool ApplyProfile(string preset, uint modeCode, bool leavingGMode)'));
+  assert.ok(cs.includes('public static bool ApplyProfileVerified(string preset, uint appliedCode'));
   assert.ok(cs.includes('private void PostUiAsync(Action action)'));
   assert.ok(cs.includes('PostUiAsync,\n                OnRawHardwareKeyFromHook'));
   assert.ok(cs.includes('biosOk = DellBiosAcpi.ApplyProfileVerified('));
   assert.ok(cs.includes('BIOS Switch Failed'));
-  assert.ok(cs.includes('leavingGMode || GetGMode() == 1'));
+  assert.ok(cs.includes('current == 0xAB || g == 1'));
   assert.ok(cs.includes('Thread.Sleep(45)'));
   assert.ok(cs.includes('VK_F17 = 0x80u'));
   assert.ok(cs.includes('GMODE_F17_HOTKEY_ID'));
@@ -159,7 +159,7 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(cs.includes('public static string RunHealthCheck('));
   assert.ok(cs.includes('private static ManagementObject _cachedWmiObj = null;'));
   assert.ok(cs.includes('private static bool _lastInvokeTransportFault = false;'));
-  assert.ok(cs.includes('if (_lastInvokeTransportFault && wmiTry == 0) continue;'));
+  assert.ok(cs.includes('if (!_lastInvokeTransportFault || --reconnects < 0) break;'));
   assert.ok(cs.includes('public static void ResetWmiCache()'));
   assert.ok(cs.includes('public static void DisposeCache()'));
   assert.ok(cs.includes('private string _pendingPreset = null;'));
@@ -500,7 +500,7 @@ test('C# app includes assembly metadata, cached G-Mode support probing, UTF-8 no
   assert.ok(cs.includes('private static int _setGModeSupport = -1;'));
   assert.ok(cs.includes('if (_setGModeSupport == 0) return false;'));
   assert.ok(cs.includes('if (_getGModeSupport == 0) return -1;'));
-  assert.ok(cs.includes('if (!rawOk && !_lastInvokeTransportFault)'));
+  assert.ok(cs.includes('if (IsMethodNotImplementedException(ex))'));
   assert.ok(cs.includes('private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);'));
   assert.ok(cs.includes('File.ReadAllText(_appsJsonPath, Utf8NoBom)'));
   assert.ok(cs.includes('byte[] bytes = Utf8NoBom.GetBytes(serialized)'));

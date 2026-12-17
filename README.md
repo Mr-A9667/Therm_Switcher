@@ -121,9 +121,9 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
   * **Quiet** (`0xA3` USTT / `0x96` Legacy) — `Alt+1`
   * **Balanced** (`0xA0` USTT / `0x97` Legacy) — `Alt+2`
   * **Performance** (auto-probed `0xA4` → `0xA1` → `0x99` → `0x98`, resolving cleanly to `0xA1` on G15 5511 BIOSes exposing `0xA0–0xA3`) — `Alt+3`
-  * **G-Mode** (`0xAB` via `Thermal_Control` + `SetGMode(1/0)`) — `Alt+4`, `F9`, or hardware `Dell G-Key`
+  * **G-Mode** (`0xAB` via `Thermal_Control` + optional `SetGMode(1/0)`) — `Alt+4`, `F9`, or hardware `Dell G-Key`
 * **Cached WMI Fast Path & Non-Blocking I/O:** Reuses the Dell BIOS ACPI handle with automatic transport-fault recovery, sleep/wake cache reset, background sensor polling, and non-blocking profile writes so rapid toggles never stall the UI or lose your previous profile.
-* **Auto-Discovered BIOS Tables:** Reads `Thermal_Information(0x02)` / `(0x03)` descriptor counts, verifies active profile changes via both `0x0C` and `0x0B`, and leaves Dell's stock EC temperature-dependent fan curves untouched.
+* **Auto-Discovered BIOS Tables:** Enumerates `Thermal_Information(0x03)` IDs and checks the active profile using `0x0B`. Dell’s stock fan curves remain untouched.
 * **Exact Live Telemetry & Thermal Gauges:** Displays real CPU/GPU temperatures (`°C`), color-coded live thermal meter strips, and exact BIOS fan speeds (`RPM`) with zero estimated percentages.
 
 ### Smart Automation, Thermal Protection & Power Resilience
@@ -144,7 +144,7 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 * **Live Hotkey Picker & Hardware Key Detector:** Rebind overlay and G-Mode keys live and inspect raw `HOOK` / `ACPI` key events in real time.
 
 ### Security Hardening & Diagnostics
-* **One-Click BIOS / G-Mode Health Check:** Read-only diagnostic displaying BIOS table mode, active mode register (`0x0C`/`0x0B`), supported mode hex codes, discovered `Fans` & `Sensors` IDs, `GetGMode` status, live temps/RPM, Admin elevation, install-path status, and SHA-256 config integrity.
+* **One-Click BIOS / G-Mode Health Check:** Read-only diagnostic displaying BIOS table mode, active mode register (`0x0B`), supported mode hex codes, discovered `Fans` & `Sensors` IDs, `GetGMode` status, live temps/RPM, Admin elevation, install-path status, and SHA-256 config integrity.
 * **Anti-Spoofing App Lock:** Optional **Exact Executable Path** and **Authenticode Publisher CN** lock per rule.
 * **Native installation:**
   * The developer builds the customized C# application locally. Inno Setup installs the precompiled app in `C:\Program Files\ThermSwitch` with standard Program Files permissions.
@@ -201,7 +201,7 @@ The initial configuration is embedded in the app and seeded on first use only wh
 
 | Shortcut | Action |
 | :--- | :--- |
-| `F9` / `Dell G-Key` | Toggle **G-Mode** (`0xAB` + `SetGMode`) |
+| `F9` / `Dell G-Key` | Toggle **G-Mode** (`0xAB` + optional `SetGMode`) |
 | `Alt + G` | Toggle In-Game Overlay / expand from Slim Edge Handle |
 | `Alt + 1` | Switch to **Quiet** |
 | `Alt + 2` | Switch to **Balanced** |
@@ -251,13 +251,13 @@ No — **ThermSwitch is built and tested specifically for the Dell G15 5511**, a
 <details>
 <summary><strong>What happens if ThermSwitch crashes or is force-closed while a profile is active?</strong></summary>
 
-Your laptop stays protected by **Dell's stock BIOS/EC thermal hardware curves** — ThermSwitch never overrides fan tables, thermal throttling, or power limits. On a normal exit, ThermSwitch automatically reverts `G-Mode` back to `Balanced` (`0xA0`). If the process is force-killed unexpectedly, the last selected factory profile remains active (with Dell's native EC fan ramps still enforcing safe temperatures) until you reopen ThermSwitch, press the hardware G-Key, or reboot.
+Your laptop stays protected by **Dell's stock BIOS/EC thermal hardware curves** — ThermSwitch never overrides fan tables, thermal throttling, or power limits. On a normal exit, ThermSwitch attempts to revert `G-Mode` back to `Balanced` (`0xA0`). If the process is force-killed unexpectedly, the last selected factory profile remains active (with Dell's native EC fan ramps still enforcing safe temperatures) until you reopen ThermSwitch, press the hardware G-Key, or reboot.
 </details>
 
 <details>
 <summary><strong>How does ThermSwitch handle differences across Dell G15 5511 BIOS versions?</strong></summary>
 
-Instead of firing blind writes, `DiscoverCapabilities()` queries Dell's `Thermal_Information` ACPI table at startup to detect whether the BIOS uses newer **USTT** (`0xA0–0xAB`) or **Legacy** (`0x96–0xAB`) codes, probes `GetGMode` / `SetGMode` support once (`Thermal_Control`-only BIOSes skip unsupported `SetGMode` calls), and reads back the active register (`0x0C`/`0x0B`) when supported to verify switches. You can inspect your exact BIOS table and live WMI status anytime using the read-only **BIOS / G-Mode Health Check** in Settings.
+With automatic detection enabled, startup reads the profile table without a trial write. ThermSwitch checks the current profile before switching and requires successful command status and matching `0x0B` readback. G-Mode allows extra time for readback. Optional `GetGMode` and `SetGMode` methods are skipped when unavailable. The read-only **BIOS / G-Mode Health Check** in Settings shows the table and current readings. A `~` marks a previous reading retained for display only. `--` means unavailable.
 </details>
 
 ---
