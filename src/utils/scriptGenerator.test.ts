@@ -151,7 +151,7 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(cs.includes('Thread.Sleep(45)'));
   assert.ok(cs.includes('VK_F17 = 0x80u'));
   assert.ok(cs.includes('GMODE_F17_HOTKEY_ID'));
-  assert.ok(cs.includes('_manualGModeHold'));
+  assert.ok(cs.includes('_manualPreset == "g_mode"'));
   assert.ok(cs.includes('G-Mode Blocked (Battery)'));
   assert.ok(cs.includes('OnHardwareKeyDetectedFromHook'));
   assert.ok(cs.includes('RunBiosHealthCheckFromUi'));
@@ -429,6 +429,7 @@ test('Build ZIP contains customized inputs in one folder with valid CRC-32 and C
   assert.match(readme, /Balanced, disable G-Mode and exit/);
   assert.match(readme, /node installer\/build\.mjs/);
   assert.equal(appsJson.settings.autoStartAtLogin, baseConfig.settings.autoStartAtLogin);
+  assert.equal(appsJson.settings.skipOnBattery, baseConfig.settings.skipOnBattery);
   assert.equal(JSON.parse(generateAppsJsonConfig({
     ...baseConfig, settings: { ...baseConfig.settings, autoStartAtLogin: false },
   })).settings.autoStartAtLogin, false);
@@ -722,6 +723,7 @@ class TestDriver {
         trayCtxType.GetField("_isShuttingDown", instBf).SetValue(appStub, true);
         trayCtxType.GetField("_defaultAppPreset", instBf).SetValue(appStub, "performance");
         trayCtxType.GetField("_defaultExitPreset", instBf).SetValue(appStub, "balanced");
+        trayCtxType.GetField("_skipOnBattery", instBf).SetValue(appStub, true);
         trayCtxType.GetField("_batteryFallbackPreset", instBf).SetValue(appStub, "balanced");
         trayCtxType.GetField("_batteryIdlePreset", instBf).SetValue(appStub, "quiet");
         trayCtxType.GetField("_tempAutoBoostPreset", instBf).SetValue(appStub, "performance");
@@ -738,6 +740,7 @@ class TestDriver {
         Require(File.Exists(testAppsPath), "PersistAppsJsonAtomic must write apps.json");
         string savedJson = File.ReadAllText(testAppsPath);
         var savedMap = (Dictionary<string, object>)ser.DeserializeObject(savedJson);
+        Require((bool)((Dictionary<string, object>)savedMap["settings"])["skipOnBattery"], "Phase 3: battery guard lost on rule save");
         var reloadDiags = new List<string>();
         object[] reloadArgs = new object[] { savedMap["apps"], 0, reloadDiags };
         var reloadedRules = (IList)parseRules.Invoke(null, reloadArgs);

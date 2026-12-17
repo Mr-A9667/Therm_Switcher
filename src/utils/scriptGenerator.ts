@@ -88,6 +88,7 @@ export function generateAppsJsonConfig(config: AppConfig): string {
       launchGraceDelaySeconds: config.settings.launchGraceDelaySeconds,
       exitCooldownSeconds: config.settings.exitCooldownSeconds,
       instantAcPowerReaction: config.settings.instantAcPowerReaction,
+      skipOnBattery: config.settings.skipOnBattery,
       batteryFallbackPreset: config.settings.batteryFallbackPreset,
       batteryIdlePreset: config.settings.batteryIdlePreset,
       resyncOnWake: config.settings.resyncOnWake,
@@ -2081,6 +2082,7 @@ namespace ThermSwitchG15
         public int LaunchGraceDelaySeconds;
         public int ExitCooldownSeconds;
         public bool InstantAcPowerReaction;
+        public bool SkipOnBattery;
         public string BatteryFallbackPreset;
         public string BatteryIdlePreset;
         public bool ResyncOnWake;
@@ -4231,7 +4233,7 @@ namespace ThermSwitchG15
         private readonly DarkComboBox _cmbIdlePreset;
         private readonly DarkStepper _numLaunchGrace;
         private readonly DarkStepper _numExitCooldown;
-        private readonly CheckBox _chkInstantAc;
+        private readonly CheckBox _chkInstantAc, _chkSkipOnBattery;
         private readonly DarkComboBox _cmbBatteryFallback;
         private readonly DarkComboBox _cmbBatteryIdle;
         private readonly CheckBox _chkResyncWake;
@@ -5027,7 +5029,7 @@ namespace ThermSwitchG15
                 Dock = DockStyle.Top,
                 AutoSize = true,
                 ColumnCount = 2,
-                RowCount = 8,
+                RowCount = 9,
                 BackColor = Win11Theme.BgCard
             };
             powerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58f));
@@ -5037,7 +5039,7 @@ namespace ThermSwitchG15
             powerGrid.Controls.Add(powerTitle, 0, 0);
             powerGrid.SetColumnSpan(powerTitle, 2);
 
-            _chkInstantAc = CreateDockedCheck("Drop Performance / G-Mode immediately on AC unplug");
+            _chkInstantAc = CreateDockedCheck("Use battery idle and block Performance / G-Mode on unplug");
             _chkInstantAc.Margin = new Padding(0, 8, 10, 4);
             powerGrid.Controls.Add(_chkInstantAc, 0, 1);
 
@@ -5128,7 +5130,10 @@ namespace ThermSwitchG15
                 if (avail > 200) _healthCheckResultLabel.MaximumSize = new Size(avail, 0);
             };
             healthRow.Controls.Add(_healthCheckResultLabel, 1, 0);
-            powerGrid.Controls.Add(healthRow, 0, 7);
+            _chkSkipOnBattery = CreateDockedCheck("Block Performance / G-Mode on battery even when unplug reaction is off");
+            powerGrid.Controls.Add(_chkSkipOnBattery, 0, 7);
+            powerGrid.SetColumnSpan(_chkSkipOnBattery, 2);
+            powerGrid.Controls.Add(healthRow, 0, 8);
             powerGrid.SetColumnSpan(healthRow, 2);
 
             powerCard.Controls.Add(powerGrid);
@@ -6010,6 +6015,7 @@ namespace ThermSwitchG15
             _numLaunchGrace.Value = Math.Max(0, Math.Min(30, s.LaunchGraceDelaySeconds));
             _numExitCooldown.Value = Math.Max(0, Math.Min(60, s.ExitCooldownSeconds));
             _chkInstantAc.Checked = s.InstantAcPowerReaction;
+            _chkSkipOnBattery.Checked = s.SkipOnBattery;
             _cmbBatteryFallback.SelectedIndex = (s.BatteryFallbackPreset == "quiet") ? 0 : 1;
             _cmbBatteryIdle.SelectedIndex = (s.BatteryIdlePreset == "quiet") ? 0 : 1;
             _chkResyncWake.Checked = s.ResyncOnWake;
@@ -6054,6 +6060,7 @@ namespace ThermSwitchG15
                 LaunchGraceDelaySeconds = (int)_numLaunchGrace.Value,
                 ExitCooldownSeconds = (int)_numExitCooldown.Value,
                 InstantAcPowerReaction = _chkInstantAc.Checked,
+                SkipOnBattery = _chkSkipOnBattery.Checked,
                 BatteryFallbackPreset = _cmbBatteryFallback.SelectedIndex == 0 ? "quiet" : "balanced",
                 BatteryIdlePreset = _cmbBatteryIdle.SelectedIndex == 0 ? "quiet" : "balanced",
                 ResyncOnWake = _chkResyncWake.Checked,
@@ -6558,7 +6565,6 @@ namespace ThermSwitchG15
         private const long MaxConfigBytes = 131072;
         private const int MaxAppRules = 256;
         private const bool OverlapProtection = ${settings.overlapProtection ? 'true' : 'false'};
-        private const bool SkipOnBattery = ${settings.skipOnBattery ? 'true' : 'false'};
         private const bool TrayQuickAddRunningApps = ${settings.trayQuickAddRunningApps ? 'true' : 'false'};
         private const bool LockConfigToProgramData = ${settings.lockConfigToProgramData ? 'true' : 'false'};
         private const int CpuFailSafeC = ${FAILSAFE_CPU_TEMP_C};
@@ -6576,6 +6582,7 @@ namespace ThermSwitchG15
         private bool _autoRevertOnExit = ${settings.autoRevertOnExit ? 'true' : 'false'};
         private int _launchGraceDelaySeconds = ${settings.launchGraceDelaySeconds};
         private int _exitCooldownSeconds = ${settings.exitCooldownSeconds};
+        private bool _skipOnBattery = ${settings.skipOnBattery ? 'true' : 'false'};
         private bool _instantAcPowerReaction = ${settings.instantAcPowerReaction ? 'true' : 'false'};
         private string _batteryFallbackPreset = "${settings.batteryFallbackPreset}";
         private string _batteryIdlePreset = "${settings.batteryIdlePreset}";
@@ -6600,14 +6607,15 @@ namespace ThermSwitchG15
         private bool _installPathVerified = true;
         private string _installPathDetail = "";
         private bool _configRecoveredFromBackup = false;
-        private bool _manualGModeHold = false;
+        private string _manualPreset, _manualBeforeGMode;
+        private bool _onBattery;
+        private bool BatteryGuardActive { get { return _onBattery && (_skipOnBattery || _instantAcPowerReaction); } }
+        private string IdlePreset { get { return _onBattery && _instantAcPowerReaction ? _batteryIdlePreset : _defaultExitPreset; } }
         private bool _tempAutoBoostActive = false;
-        private string _presetBeforeTempBoost = null;
         private long _tempHotSince = 0;
         private long _tempCoolSince = 0;
         private bool _isSessionLocked = false;
         private bool _lockQuietActive = false;
-        private string _presetBeforeLockQuiet = null;
         private int _sensorReadInFlight = 0;
         private long _lastSensorStart, _lastModeCheck;
         private int _sensorGeneration;
@@ -6687,9 +6695,8 @@ ${ruleEntries}
         private ManagementEventWatcher _stopWatcher;
         private ManagementEventWatcher _dellGKeyWatcher;
         private string _activePreset = "unknown";
-        private string _presetBeforeGModeKey = "${settings.idlePreset}";
-        private string _presetBeforeBatteryUnplug = null;
-        private string _pendingExitTarget = "${settings.idlePreset}";
+        private string _exitChoice;
+        private AppRuleConfig _graceRule;
         private AppRuleConfig _lastMatchedRule = null;
         private ThermalSensors _lastSensors;
         private long _lastGModeToggleTick = 0;
@@ -6697,7 +6704,6 @@ ${ruleEntries}
         private int _rejectedRuleCount = 0;
         private int _excessConfigRuleCount = 0;
         private List<Dictionary<string, object>> _preservedExcessApps = new List<Dictionary<string, object>>();
-        private bool _launchGracePending = false;
         private bool _paused = false;
         private volatile bool _isShuttingDown = false;
 
@@ -6856,7 +6862,6 @@ ${ruleEntries}
             _launchGraceTimer.Tick += (s, e) =>
             {
                 _launchGraceTimer.Stop();
-                _launchGracePending = false;
                 if (!_isShuttingDown && !_paused)
                 {
                     EvaluateProcesses(false);
@@ -6867,10 +6872,8 @@ ${ruleEntries}
             _cooldownTimer.Tick += (s, e) =>
             {
                 _cooldownTimer.Stop();
-                if (!_isShuttingDown && !_paused && _autoRevertOnExit && !string.IsNullOrEmpty(_pendingExitTarget))
-                {
-                    ApplyPreset(_pendingExitTarget, false, false);
-                }
+                if (!_isShuttingDown && !_paused && _autoRevertOnExit && _exitChoice != null)
+                    EvaluateProcesses(false, true);
             };
 
             _configReloadDebounce = new System.Windows.Forms.Timer { Interval = 350 };
@@ -6889,11 +6892,10 @@ ${ruleEntries}
             SystemEvents.SessionSwitch += OnSessionSwitch;
 
 ${watcherSetup}
-            string initial = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline && _instantAcPowerReaction
-                ? _batteryIdlePreset : _defaultExitPreset;
+            _onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
             EvaluateProcesses();
             if (_pendingPreset == null && SecuritySelfCheck.IsAdministrator())
-                ApplyPreset(initial, true, false);
+                ApplyPreset(IdlePreset, true, false);
             RefreshSensors();
             if (!startInTray)
             {
@@ -6930,7 +6932,6 @@ ${watcherSetup}
         private void ResetTempAutoBoostState()
         {
             _tempAutoBoostActive = false;
-            _presetBeforeTempBoost = null;
             _tempHotSince = 0;
             _tempCoolSince = 0;
             UpdateSensorPollingCadence();
@@ -7061,20 +7062,18 @@ ${watcherSetup}
 
         public void SelectPresetFromUi(string preset, bool showOsdIfHidden)
         {
+            // A manual choice during launch grace belongs to that already visible rule.
+            if (_graceRule != null) _lastMatchedRule = _graceRule;
             CancelLaunchGrace();
             _cooldownTimer.Stop();
-            _presetBeforeBatteryUnplug = null;
+            _exitChoice = null;
             _lockQuietActive = false;
-            _presetBeforeLockQuiet = null;
             ResetTempAutoBoostState();
-            if (preset == "g_mode" && EffectivePreset != "g_mode")
-            {
-                _presetBeforeGModeKey = _activePreset == "unknown" ? _defaultExitPreset : _activePreset;
-            }
-            _manualGModeHold = (preset == "g_mode");
+            if (preset == "g_mode" && _manualPreset != "g_mode") _manualBeforeGMode = _manualPreset;
+            _manualPreset = preset;
             ApplyPreset(preset, true, showOsdIfHidden, ok =>
             {
-                if (!ok && _pendingPreset == null) _manualGModeHold = false;
+                if (!ok && _pendingPreset == null && _manualPreset == preset) _manualPreset = null;
             });
             RefreshSensors();
         }
@@ -7083,17 +7082,17 @@ ${watcherSetup}
         {
             _paused = !_paused;
             _pauseMenuItem.Checked = _paused;
+            _manualPreset = _manualBeforeGMode = _exitChoice = null;
             if (_paused)
             {
                 CancelLaunchGrace();
                 _cooldownTimer.Stop();
                 _lockQuietActive = false;
-                _presetBeforeLockQuiet = null;
                 ResetTempAutoBoostState();
             }
             else
             {
-                EvaluateProcesses(true);
+                EvaluateProcesses(true, true);
             }
             PushLiveUiUpdate();
         }
@@ -7367,6 +7366,7 @@ ${watcherSetup}
                 LaunchGraceDelaySeconds = _launchGraceDelaySeconds,
                 ExitCooldownSeconds = _exitCooldownSeconds,
                 InstantAcPowerReaction = _instantAcPowerReaction,
+                SkipOnBattery = _skipOnBattery,
                 BatteryFallbackPreset = _batteryFallbackPreset,
                 BatteryIdlePreset = _batteryIdlePreset,
                 ResyncOnWake = _resyncOnWake,
@@ -7409,15 +7409,14 @@ ${watcherSetup}
             string error = PersistAppsJsonAtomic(_watchedRules, dto);
             if (error.Length != 0) return error;
 
-            string prevIdlePreset = _defaultExitPreset;
-            string prevBatteryIdlePreset = _batteryIdlePreset;
-            bool wasTempBoostActive = _tempAutoBoostActive;
-            string prevBeforeBoost = _presetBeforeTempBoost;
+            string previousIdle = IdlePreset;
+            bool previousGuard = BatteryGuardActive;
             _defaultExitPreset = dto.IdlePreset;
             _autoRevertOnExit = dto.AutoRevertOnExit;
             _launchGraceDelaySeconds = dto.LaunchGraceDelaySeconds;
             _exitCooldownSeconds = dto.ExitCooldownSeconds;
             _instantAcPowerReaction = dto.InstantAcPowerReaction;
+            _skipOnBattery = dto.SkipOnBattery;
             _batteryFallbackPreset = dto.BatteryFallbackPreset;
             _batteryIdlePreset = dto.BatteryIdlePreset;
             _resyncOnWake = dto.ResyncOnWake;
@@ -7438,11 +7437,6 @@ ${watcherSetup}
             _showGModeOsdToast = dto.ShowGModeOsdToast;
             _enableGModeKey = dto.EnableGModeKey;
             _gModeKeyBinding = dto.GModeKeyBinding;
-            if (!_tempAutoBoostEnabled && wasTempBoostActive)
-            {
-                ResetTempAutoBoostState();
-                ApplyPreset(!string.IsNullOrEmpty(prevBeforeBoost) ? prevBeforeBoost : _defaultExitPreset, false, false);
-            }
             if (_verifyInstallPathOnStartup)
             {
                 _installPathVerified = SecuritySelfCheck.VerifyInstallLocation(out _installPathDetail);
@@ -7455,19 +7449,7 @@ ${watcherSetup}
             _overlay.ConfigurePlacement(_overlayCorner, _overlayAutoTuckSeconds);
             _osdToast.SetCorner(_overlayCorner);
 
-            EvaluateProcesses();
-            if (!_paused && _lastMatchedRule == null && !_manualGModeHold && !_tempAutoBoostActive)
-            {
-                bool onBatteryNow = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
-                if (onBatteryNow && _instantAcPowerReaction && prevBatteryIdlePreset != _batteryIdlePreset)
-                {
-                    ApplyPreset(_batteryIdlePreset, false, false);
-                }
-                else if ((!onBatteryNow || !_instantAcPowerReaction) && prevIdlePreset != _defaultExitPreset)
-                {
-                    ApplyPreset(_defaultExitPreset, false, false);
-                }
-            }
+            RecheckSettings(previousIdle, previousGuard);
             UpdateSensorPollingCadence();
             PushLiveUiUpdate();
             return "";
@@ -7667,6 +7649,7 @@ ${watcherSetup}
                             { "launchGraceDelaySeconds", settings.LaunchGraceDelaySeconds },
                             { "exitCooldownSeconds", settings.ExitCooldownSeconds },
                             { "instantAcPowerReaction", settings.InstantAcPowerReaction },
+                            { "skipOnBattery", settings.SkipOnBattery },
                             { "batteryFallbackPreset", settings.BatteryFallbackPreset },
                             { "batteryIdlePreset", settings.BatteryIdlePreset },
                             { "resyncOnWake", settings.ResyncOnWake },
@@ -7855,6 +7838,8 @@ ${watcherSetup}
 
         private void LoadExternalConfig(bool evaluateRules)
         {
+            string previousIdle = IdlePreset;
+            bool previousGuard = BatteryGuardActive;
             if (!File.Exists(_appsJsonPath) && !File.Exists(_appsJsonPath + ".bak")) return;
             try
             {
@@ -7908,7 +7893,9 @@ ${watcherSetup}
                     _launchGraceDelaySeconds = ClampInt(ReadInt(s, "launchGraceDelaySeconds", _launchGraceDelaySeconds), 0, 30);
                     _exitCooldownSeconds = ClampInt(ReadInt(s, "exitCooldownSeconds", _exitCooldownSeconds), 0, 120);
                     _instantAcPowerReaction = ReadBool(s, "instantAcPowerReaction", _instantAcPowerReaction);
-                    _batteryFallbackPreset = ReadPreset(s, "batteryFallbackPreset", _batteryFallbackPreset);
+                    _skipOnBattery = ReadBool(s, "skipOnBattery", _skipOnBattery);
+                    string fallback = ReadString(s, "batteryFallbackPreset", _batteryFallbackPreset);
+                    if (fallback == "quiet" || fallback == "balanced") _batteryFallbackPreset = fallback;
                     string batIdle = ReadString(s, "batteryIdlePreset", _batteryIdlePreset);
                     if (batIdle == "quiet" || batIdle == "balanced") _batteryIdlePreset = batIdle;
                     _resyncOnWake = ReadBool(s, "resyncOnWake", _resyncOnWake);
@@ -7972,7 +7959,7 @@ ${watcherSetup}
                     }
                 }
 
-                if (evaluateRules) EvaluateProcesses();
+                if (evaluateRules) RecheckSettings(previousIdle, previousGuard);
                 if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible)
                 {
                     _mainWindow.SyncFromApp();
@@ -8190,11 +8177,7 @@ ${watcherSetup}
                     _sensorGeneration++;
                     _lastSensors = new ThermalSensors();
                     _lastSensorStart = _lastModeCheck = _tempHotSince = _tempCoolSince = 0;
-                    if (_resyncOnWake)
-                    {
-                        ApplyPreset(EffectivePreset, true, false);
-                        EvaluateProcesses();
-                    }
+                    UpdatePowerSource(SystemInformation.PowerStatus.PowerLineStatus, _resyncOnWake);
                     RefreshSensors();
                 });
             }
@@ -8218,131 +8201,69 @@ ${watcherSetup}
                 {
                     if (_isShuttingDown) return;
                     _isSessionLocked = false;
-                    if (_lockQuietActive)
-                    {
-                        string restore = _presetBeforeLockQuiet;
-                        _lockQuietActive = false;
-                        _presetBeforeLockQuiet = null;
-                        EvaluateProcesses(false);
-                        if (_lastMatchedRule == null && !_paused && !_manualGModeHold)
-                        {
-                            bool onBatteryNow = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
-                            string target = (onBatteryNow && _instantAcPowerReaction)
-                                ? _batteryIdlePreset
-                                : (!string.IsNullOrEmpty(restore) ? restore : _defaultExitPreset);
-                            ApplyPreset(target, false, false);
-                        }
-                    }
+                    if (_lockQuietActive || _lockScreenAutoQuiet) EvaluateProcesses(true, true);
                     RefreshSensors();
                 });
             }
         }
 
-        // Temperature-gated Lock-Screen Auto-Quiet:
-        // Only drops to Quiet while locked when CPU <= 65C and GPU <= 58C (or dGPU sleeping).
-        // If locked while hot, keeps cooling active until temps drop; if temps spike >= 75C/68C
-        // while locked, immediately restores active cooling even while screen stays locked.
+        private bool UpdateLockQuiet(ThermalSensors reading)
+        {
+            bool previous = _lockQuietActive;
+            if (!_lockScreenAutoQuiet || !_isSessionLocked || _paused || _manualPreset != null ||
+                _lastMatchedRule != null || _tempAutoBoostActive || _cooldownTimer.Enabled ||
+                reading.CpuTempC >= LockQuietWakeCpuC || reading.GpuTempC >= LockQuietWakeGpuC)
+                _lockQuietActive = false;
+            else if (reading.BothCool(LockQuietCpuMaxC, LockQuietGpuMaxC))
+                _lockQuietActive = true;
+            return previous != _lockQuietActive;
+        }
+
         private void EvaluateLockScreenAutoQuiet(ThermalSensors reading)
         {
-            if (!_lockScreenAutoQuiet || !_isSessionLocked)
-            {
-                if (_lockQuietActive && !_lockScreenAutoQuiet)
-                {
-                    string restoreOff = _presetBeforeLockQuiet;
-                    _lockQuietActive = false;
-                    _presetBeforeLockQuiet = null;
-                    if (_lastMatchedRule == null && !_paused && !_manualGModeHold)
-                    {
-                        ApplyPreset(!string.IsNullOrEmpty(restoreOff) ? restoreOff : _defaultExitPreset, false, false);
-                    }
-                }
-                return;
-            }
-
-            if (_paused || _manualGModeHold || _lastMatchedRule != null || _tempAutoBoostActive)
-            {
-                _lockQuietActive = false;
-                _presetBeforeLockQuiet = null;
-                return;
-            }
-
-            int cpu = reading.CpuTempC;
-            int gpu = reading.GpuTempC;
-            bool isWarmWake = cpu >= LockQuietWakeCpuC || gpu >= LockQuietWakeGpuC;
-
-            if (_lockQuietActive)
-            {
-                if (isWarmWake)
-                {
-                    string wakeTarget = (!string.IsNullOrEmpty(_presetBeforeLockQuiet) && _presetBeforeLockQuiet != "quiet")
-                        ? _presetBeforeLockQuiet
-                        : "balanced";
-                    _lockQuietActive = false;
-                    _presetBeforeLockQuiet = null;
-                    ApplyPreset(wakeTarget, false, false);
-                }
-                return;
-            }
-
-            string current = EffectivePreset;
-            if (reading.BothCool(LockQuietCpuMaxC, LockQuietGpuMaxC) && current != "quiet")
-            {
-                _presetBeforeLockQuiet = current;
-                _lockQuietActive = true;
-                ApplyPreset("quiet", false, false, ok =>
-                {
-                    if (!ok)
-                    {
-                        _lockQuietActive = false;
-                        _presetBeforeLockQuiet = null;
-                    }
-                });
-            }
+            if (UpdateLockQuiet(reading)) ApplyCurrentProfile(false);
         }
 
         private void HandlePowerLineChange()
         {
-            if (!_instantAcPowerReaction) return;
-            bool onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
-            if (onBattery)
+            UpdatePowerSource(SystemInformation.PowerStatus.PowerLineStatus, false);
+        }
+
+        private void UpdatePowerSource(PowerLineStatus status, bool resync)
+        {
+            if (_isShuttingDown) return;
+            bool changed = status != PowerLineStatus.Unknown && _onBattery != (status == PowerLineStatus.Offline);
+            if (changed) _onBattery = status == PowerLineStatus.Offline;
+            if (!resync && (!changed || (!_instantAcPowerReaction && !_skipOnBattery))) return;
+            if (changed && !_cooldownTimer.Enabled) _exitChoice = null;
+            if (BatteryGuardActive) ResetTempAutoBoostState();
+            if (_paused)
             {
-                CancelLaunchGrace();
-                _cooldownTimer.Stop();
-                _manualGModeHold = false;
-                ResetTempAutoBoostState();
-                if (PresetRank[EffectivePreset] >= 2)
-                {
-                    _presetBeforeBatteryUnplug = EffectivePreset;
-                    ApplyPreset(_batteryFallbackPreset, false, false);
-                }
-                else if (_lastMatchedRule == null && EffectivePreset != _batteryIdlePreset)
-                {
-                    _presetBeforeBatteryUnplug = EffectivePreset;
-                    ApplyPreset(_batteryIdlePreset, false, false);
-                }
+                ApplyPreset(_manualPreset ?? EffectivePreset, resync, false);
+                return;
             }
-            else
+            EvaluateProcesses(true, true, resync);
+        }
+
+        private void RecheckSettings(string previousIdle, bool previousGuard)
+        {
+            if (_isShuttingDown) return;
+            bool refresh = previousIdle != IdlePreset || previousGuard != BatteryGuardActive ||
+                (_tempAutoBoostActive && !_tempAutoBoostEnabled) || (_lockQuietActive && !_lockScreenAutoQuiet);
+            if (!_autoRevertOnExit) { _cooldownTimer.Stop(); _exitChoice = null; }
+            if (previousIdle != IdlePreset && !_cooldownTimer.Enabled) _exitChoice = null;
+            if (!_tempAutoBoostEnabled || BatteryGuardActive) ResetTempAutoBoostState();
+            if (_paused)
             {
-                string restore = _presetBeforeBatteryUnplug;
-                _presetBeforeBatteryUnplug = null;
-                EvaluateProcesses(false);
-                if (_lastMatchedRule == null)
-                {
-                    if (!string.IsNullOrEmpty(restore))
-                    {
-                        ApplyPreset(restore, false, false);
-                    }
-                    else if (_activePreset == _batteryIdlePreset && _defaultExitPreset != _batteryIdlePreset)
-                    {
-                        ApplyPreset(_defaultExitPreset, false, false);
-                    }
-                }
+                if (BatteryGuardActive) ApplyPreset(EffectivePreset, false, false);
+                return;
             }
+            EvaluateProcesses(true, refresh);
         }
 
         private void CancelLaunchGrace()
         {
-            _launchGracePending = false;
+            _graceRule = null;
             if (_launchGraceTimer != null) _launchGraceTimer.Stop();
         }
 
@@ -8380,45 +8301,33 @@ ${watcherSetup}
             long now = Environment.TickCount & Int32.MaxValue;
             if (Math.Abs(now - _lastGModeToggleTick) < 650) return;
             _lastGModeToggleTick = now;
-
-            CancelLaunchGrace();
-            _cooldownTimer.Stop();
-            _lockQuietActive = false;
-            _presetBeforeLockQuiet = null;
-            ResetTempAutoBoostState();
-            bool onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
             if (EffectivePreset == "g_mode")
             {
-                string fallbackIdle = (onBattery && _instantAcPowerReaction) ? _batteryIdlePreset : _defaultExitPreset;
-                string restore = _presetBeforeGModeKey;
-                if (string.IsNullOrEmpty(restore) || restore == "g_mode")
+                // Only restore an explicit manual choice. Otherwise use the current rule or idle.
+                string target = _manualPreset == "g_mode" ? _manualBeforeGMode : null;
+                if (_manualPreset == "g_mode" && !_paused)
                 {
-                    restore = (fallbackIdle != "g_mode") ? fallbackIdle : "balanced";
-                }
-                _manualGModeHold = false;
-                ApplyPreset(restore, true, true, ok =>
-                {
-                    if (!ok && _pendingPreset == null) _manualGModeHold = _activePreset == "g_mode";
-                });
-            }
-            else
-            {
-                if ((SkipOnBattery || _instantAcPowerReaction) && onBattery)
-                {
-                    if (_showGModeOsdToast)
+                    // An explicit G-off must not wait for a just-exited game's cooldown.
+                    var winner = FindWinningRule();
+                    if (!SameRule(winner, _lastMatchedRule)) target = null;
+                    _lastMatchedRule = winner;
+                    if (target == null && (winner == null ? IdlePreset : winner.LaunchPreset) != "g_mode")
                     {
-                        _osdToast.ShowToast("G-Mode Blocked (Battery)", "Plug in AC adapter to enable G-Mode", false);
+                        _manualPreset = _manualBeforeGMode = null;
+                        ApplyCurrentProfile(true, true);
+                        RefreshSensors();
+                        return;
                     }
-                    return;
                 }
-                _presetBeforeGModeKey = _activePreset == "unknown" ? _defaultExitPreset : _activePreset;
-                _manualGModeHold = true;
-                ApplyPreset("g_mode", true, true, ok =>
-                {
-                    if (!ok) _manualGModeHold = false;
-                });
+                if (target == null) target = IdlePreset;
+                SelectPresetFromUi(target == "g_mode" ? "balanced" : target, true);
             }
-            RefreshSensors();
+            else if (BatteryGuardActive)
+            {
+                if (_showGModeOsdToast)
+                    _osdToast.ShowToast("G-Mode Blocked (Battery)", "Plug in AC adapter to enable G-Mode", false);
+            }
+            else SelectPresetFromUi("g_mode", true);
         }
 
         private void ToggleOverlay()
@@ -8482,11 +8391,11 @@ ${watcherSetup}
                     }
                     reading.RetainDisplay(_lastSensors);
                     _lastSensors = reading;
+                    EvaluateTempAutoBoostOnSensors(reading);
+                    EvaluateLockScreenAutoQuiet(reading);
                     if (_biosFailSafeGuard && EffectivePreset == "quiet" &&
                         (reading.CpuTempC >= CpuFailSafeC || reading.GpuTempC >= GpuFailSafeC))
                         ApplyPreset("balanced", false, false);
-                    EvaluateTempAutoBoostOnSensors(reading);
-                    EvaluateLockScreenAutoQuiet(reading);
                     if (_overlay.Visible) _overlay.UpdateView(_activePreset, reading);
                     PushLiveUiUpdate();
                     UpdateTrayTooltip();
@@ -8516,28 +8425,10 @@ ${watcherSetup}
         private void EvaluateTempAutoBoostOnSensors(ThermalSensors reading)
         {
             string currentPreset = EffectivePreset;
-            if (!_tempAutoBoostEnabled || _paused || (_manualGModeHold && currentPreset == "g_mode") || _lastMatchedRule != null)
+            if (!_tempAutoBoostEnabled || _paused || _manualPreset != null || _lastMatchedRule != null ||
+                BatteryGuardActive || _cooldownTimer.Enabled)
             {
-                _tempHotSince = 0;
-                _tempCoolSince = 0;
-                UpdateSensorPollingCadence();
-                return;
-            }
-
-            bool onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
-            if (onBattery && (SkipOnBattery || _instantAcPowerReaction))
-            {
-                if (_tempAutoBoostActive)
-                {
-                    ResetTempAutoBoostState();
-                    ApplyPreset(_batteryIdlePreset, false, false);
-                }
-                else
-                {
-                    _tempHotSince = 0;
-                    _tempCoolSince = 0;
-                    UpdateSensorPollingCadence();
-                }
+                if (_tempAutoBoostActive || _tempHotSince != 0 || _tempCoolSince != 0) ResetTempAutoBoostState();
                 return;
             }
 
@@ -8565,7 +8456,7 @@ ${watcherSetup}
                     }
                     else if ((nowTicks - _tempHotSince) >= (_tempAutoBoostHoldSeconds * Stopwatch.Frequency))
                     {
-                        _presetBeforeTempBoost = currentPreset;
+                        _lockQuietActive = false;
                         _tempAutoBoostActive = true;
                         _tempHotSince = 0;
                         _tempCoolSince = 0;
@@ -8590,9 +8481,8 @@ ${watcherSetup}
                     }
                     else if ((nowTicks - _tempCoolSince) >= (TempBoostCooldownSeconds * Stopwatch.Frequency))
                     {
-                        string revertTarget = !string.IsNullOrEmpty(_presetBeforeTempBoost) ? _presetBeforeTempBoost : _defaultExitPreset;
                         ResetTempAutoBoostState();
-                        ApplyPreset(revertTarget, false, false);
+                        EvaluateProcesses(true, true);
                     }
                 }
                 else
@@ -8608,11 +8498,8 @@ ${watcherSetup}
             EvaluateProcesses(true);
         }
 
-        private void EvaluateProcesses(bool allowLaunchGrace)
+        private AppRuleConfig FindWinningRule()
         {
-            if (_isShuttingDown || _paused) return;
-            if (_manualGModeHold && EffectivePreset == "g_mode") return;
-
             AppRuleConfig chosen = null;
             foreach (var process in Process.GetProcesses())
             {
@@ -8647,7 +8534,10 @@ ${watcherSetup}
                             }
                         }
 
-                        if (chosen == null || (OverlapProtection && PresetRank[rule.LaunchPreset] > PresetRank[chosen.LaunchPreset]))
+                        // Process enumeration order can change even when the same apps are running.
+                        bool incumbent = SameRule(_lastMatchedRule ?? _graceRule, rule);
+                        if (chosen == null || (OverlapProtection && PresetRank[rule.LaunchPreset] > PresetRank[chosen.LaunchPreset]) ||
+                            (incumbent && rule.LaunchPreset == chosen.LaunchPreset))
                         {
                             chosen = rule;
                         }
@@ -8657,57 +8547,91 @@ ${watcherSetup}
                 finally { process.Dispose(); }
             }
 
-            if (chosen == null)
-            {
-                CancelLaunchGrace();
-                if (_autoRevertOnExit && _lastMatchedRule != null)
-                {
-                    string exitChoice = _lastMatchedRule.ExitPreset;
-                    _lastMatchedRule = null;
-                    if (exitChoice == "keep") return;
+            return chosen;
+        }
 
-                    bool onBatteryIdle = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
-                    string defaultIdleTarget = (onBatteryIdle && _instantAcPowerReaction) ? _batteryIdlePreset : _defaultExitPreset;
-                    string returnTarget = (exitChoice == "default") ? defaultIdleTarget : exitChoice;
-                    if (EffectivePreset != returnTarget)
+        // Reloading apps.json creates new objects and InternalIds for unchanged rules.
+        private static bool SameRule(AppRuleConfig a, AppRuleConfig b)
+        {
+            return a == b || (a != null && b != null &&
+                string.Equals(a.Executable, b.Executable, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(a.MatchPath, b.MatchPath, StringComparison.OrdinalIgnoreCase) &&
+                a.RequireExactPath == b.RequireExactPath &&
+                string.Equals(a.ExpectedPublisher, b.ExpectedPublisher, StringComparison.OrdinalIgnoreCase) &&
+                a.LaunchPreset == b.LaunchPreset && a.ExitPreset == b.ExitPreset);
+        }
+
+        private void EvaluateProcesses(bool allowLaunchGrace, bool refresh = false, bool resync = false)
+        {
+            if (_isShuttingDown || _paused) return;
+            AppRuleConfig chosen = FindWinningRule();
+            bool changed = !SameRule(_lastMatchedRule, chosen);
+            if (chosen != null)
+            {
+                bool wasCoolingDown = _cooldownTimer.Enabled;
+                _cooldownTimer.Stop();
+                _exitChoice = null;
+                if (allowLaunchGrace && _launchGraceDelaySeconds > 0 && _lastMatchedRule == null &&
+                    !wasCoolingDown && EffectivePreset != chosen.LaunchPreset &&
+                    !(BatteryGuardActive && PresetRank[chosen.LaunchPreset] >= 2))
+                {
+                    if (!SameRule(_graceRule, chosen))
                     {
-                        _pendingExitTarget = returnTarget;
-                        if (_exitCooldownSeconds <= 0) ApplyPreset(returnTarget, false, false);
-                        else if (!_cooldownTimer.Enabled) _cooldownTimer.Start();
+                        CancelLaunchGrace();
+                        _graceRule = chosen;
+                        _launchGraceTimer.Interval = _launchGraceDelaySeconds * 1000;
+                        _launchGraceTimer.Start();
                     }
+                    if (refresh) ApplyCurrentProfile(resync);
+                    return;
                 }
-                return;
-            }
-
-            bool wasInExitCooldown = _cooldownTimer.Enabled;
-            _cooldownTimer.Stop();
-            _lockQuietActive = false;
-            _presetBeforeLockQuiet = null;
-            ResetTempAutoBoostState();
-
-            bool onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
-            if ((SkipOnBattery || _instantAcPowerReaction) && onBattery && PresetRank[chosen.LaunchPreset] >= 2)
-            {
                 CancelLaunchGrace();
+                if (changed) _manualPreset = _manualBeforeGMode = null;
                 _lastMatchedRule = chosen;
-                ApplyPreset(_batteryFallbackPreset, false, false);
-                return;
-            }
-
-            if (allowLaunchGrace && _launchGraceDelaySeconds > 0 && _lastMatchedRule == null && !wasInExitCooldown && EffectivePreset != chosen.LaunchPreset)
-            {
-                if (!_launchGracePending)
-                {
-                    _launchGracePending = true;
-                    _launchGraceTimer.Interval = Math.Max(1, _launchGraceDelaySeconds) * 1000;
-                    _launchGraceTimer.Start();
-                }
+                _lockQuietActive = false;
+                if (changed) ResetTempAutoBoostState();
+                if (_manualPreset == null || refresh) ApplyCurrentProfile(resync);
                 return;
             }
 
             CancelLaunchGrace();
-            _lastMatchedRule = chosen;
-            ApplyPreset(chosen.LaunchPreset, false, false);
+            if (_lastMatchedRule != null)
+            {
+                _manualPreset = _manualBeforeGMode = null;
+                _exitChoice = _autoRevertOnExit ? _lastMatchedRule.ExitPreset : "keep";
+                _lastMatchedRule = null;
+                if (_exitChoice == "keep")
+                {
+                    _exitChoice = null;
+                    if (BatteryGuardActive) ApplyPreset(EffectivePreset, false, false);
+                    return;
+                }
+                if (_exitCooldownSeconds > 0) _cooldownTimer.Start();
+                refresh = true;
+            }
+            if (refresh) ApplyCurrentProfile(resync);
+        }
+
+        private void ApplyCurrentProfile(bool resync, bool showOsd = false)
+        {
+            // Delay the exit decision, not a snapshot of its eventual target.
+            if (_cooldownTimer.Enabled)
+            {
+                if (BatteryGuardActive || resync) ApplyPreset(EffectivePreset, resync, false);
+                return;
+            }
+            UpdateLockQuiet(_lastSensors);
+            string target = IdlePreset;
+            if (_manualPreset != null) target = _manualPreset;
+            else if (_lastMatchedRule != null) target = _lastMatchedRule.LaunchPreset;
+            else if (_tempAutoBoostActive) target = _tempAutoBoostPreset;
+            else if (_lockQuietActive) target = "quiet";
+            else if (_exitChoice == "quiet" || _exitChoice == "balanced") target = _exitChoice;
+            if (target == "quiet" && _isSessionLocked && _lockScreenAutoQuiet &&
+                _manualPreset == null && _lastMatchedRule == null &&
+                (_lastSensors.CpuTempC >= LockQuietWakeCpuC || _lastSensors.GpuTempC >= LockQuietWakeGpuC))
+                target = "balanced";
+            ApplyPreset(target, resync, showOsd);
         }
 
         private bool ApplyPreset(string preset, bool forceBiosWrite, bool showOsdIfHidden)
@@ -8744,6 +8668,8 @@ ${watcherSetup}
 
         private bool ApplyPreset(string preset, bool forceBiosWrite, bool showOsdIfHidden, Action<bool> onCompleted)
         {
+            if (BatteryGuardActive && PresetRank[preset] >= 2)
+                preset = _batteryFallbackPreset == "quiet" ? "quiet" : "balanced";
             if (_biosFailSafeGuard && preset == "quiet" &&
                 (_lastSensors.CpuTempC >= CpuFailSafeC || _lastSensors.GpuTempC >= GpuFailSafeC))
             {

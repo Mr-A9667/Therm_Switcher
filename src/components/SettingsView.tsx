@@ -949,8 +949,21 @@ export function SettingsView({
                     Instant AC charger plug / unplug reaction
                   </span>
                   <span className="mt-0.5 block text-xs text-[#94A3B8]">
-                    Drops out of Performance/G-Mode immediately when unplugged and restores when plugged back in.
+                    Uses Battery Idle and blocks Performance/G-Mode while unplugged. Rechecks active apps on AC return.
                   </span>
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-3">
+                <input
+                  id="skip-on-battery-checkbox"
+                  type="checkbox"
+                  checked={settings.skipOnBattery}
+                  onChange={(e) => onUpdateSettings({ skipOnBattery: e.target.checked })}
+                  className="mt-0.5 h-4 w-4 rounded accent-[#3B82F6]"
+                />
+                <span className="text-sm font-medium text-[#F8FAFC]">
+                  Block Performance/G-Mode on battery even when instant AC reaction is off
                 </span>
               </label>
 
