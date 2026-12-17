@@ -4,7 +4,7 @@ import { buildZipArchive, computeCrc32 } from './zipBuilder';
 
 test('buildZipArchive produces a valid PKZIP 2.0 archive with matching headers, CRC-32, and CRLF content', () => {
   const entries = [
-    { path: 'ThermSwitch-DellG15-5511/Install-ThermSwitchG15.bat', content: '@echo off\necho hi\n' },
+    { path: 'ThermSwitch-DellG15-5511/ThermSwitchG15.cs', content: 'class App\n{}\n' },
     { path: 'ThermSwitch-DellG15-5511/apps.json', content: '{\n  "hardware": "Dell G15 5511"\n}\n' },
   ];
 
@@ -51,8 +51,8 @@ test('buildZipArchive produces a valid PKZIP 2.0 archive with matching headers, 
   assert.equal(view.getUint32(eocdOffset + 16, true), offset);
 
   assert.equal(
-    parsed.get('ThermSwitch-DellG15-5511/Install-ThermSwitchG15.bat'),
-    '@echo off\r\necho hi\r\n'
+    parsed.get('ThermSwitch-DellG15-5511/ThermSwitchG15.cs'),
+    'class App\r\n{}\r\n'
   );
   assert.equal(
     parsed.get('ThermSwitch-DellG15-5511/apps.json'),

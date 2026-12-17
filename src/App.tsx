@@ -61,7 +61,7 @@ const NAV_ITEMS: Array<{
   { id: 'overview', label: 'Overview', breadcrumb: 'Overview', icon: Activity },
   { id: 'apps', label: 'App Rules', breadcrumb: 'App Rules', icon: AppWindow },
   { id: 'settings', label: 'Watcher Settings', breadcrumb: 'Watcher Settings', icon: SlidersHorizontal },
-  { id: 'export', label: 'Windows 11 Installer', breadcrumb: 'Windows 11 Installer', icon: Download },
+  { id: 'export', label: 'Windows build', breadcrumb: 'Windows build', icon: Download },
 ];
 
 function formatClockTime(): string {
@@ -1038,7 +1038,7 @@ export default function App() {
                 className="inline-flex items-center gap-1.5 rounded-md bg-[#2563EB] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[#1D4ED8] sm:text-sm whitespace-nowrap shrink-0"
               >
                 <Download className="h-4 w-4" />
-                Windows 11 Installer
+                Windows build
               </button>
             ) : activeTab === 'export' ? (
               <button

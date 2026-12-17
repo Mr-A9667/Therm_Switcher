@@ -8,9 +8,9 @@ import {
   OVERLAY_CORNER_OPTIONS,
   PRESET_CATALOG,
 } from '../types';
-import { checkInitialConfig } from '../utils/installer/package';
 import { estimateFootprint } from '../utils/presetEngine';
 import {
+  checkInitialConfig,
   generateAllArtifacts,
   generateAppsJsonConfig,
   GeneratedArtifact,
@@ -24,7 +24,7 @@ interface ExportViewProps {
   onAcknowledge: () => void;
 }
 
-const unsignedPolicy = 'The installer compiles an unsigned executable locally. It does not create or trust certificates. Windows or your organization may block unsigned apps. Do not disable security protections.';
+const unsignedPolicy = 'The local build produces an unsigned app and installer. It does not create or trust certificates. Windows or your organization may block unsigned apps. Do not disable security protections.';
 
 export function ExportView({ config, onAcknowledge }: ExportViewProps) {
   if (config.settings.signInstalledBinary) {
@@ -53,7 +53,7 @@ export function ExportView({ config, onAcknowledge }: ExportViewProps) {
 
 function PackageExport({ config }: { config: AppConfig }) {
   const artifacts = useMemo(() => generateAllArtifacts(config), [config]);
-  const [selectedId, setSelectedId] = useState<GeneratedArtifact['id']>('install-bat');
+  const [selectedId, setSelectedId] = useState<GeneratedArtifact['id']>('csharp');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const activeArtifact =
@@ -113,20 +113,19 @@ function PackageExport({ config }: { config: AppConfig }) {
 
   return (
     <div className="space-y-6">
-      {/* One-Folder Windows 11 Installer Package */}
+      {/* Windows build inputs */}
       <section className="rounded-lg border border-[#1F2937] bg-[#121826] p-6">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <h2 className="text-base font-semibold text-[#F8FAFC]">
-              All-in-One Windows 11 Installer Folder for {DELL_G15_5511_HARDWARE.model}
+              Windows 11 build package for {DELL_G15_5511_HARDWARE.model}
             </h2>
             <p className="mt-1 text-sm text-[#94A3B8]">
-              Packages every file together inside one clean folder (<span className="font-mono text-xs text-[#CBD5E1]">{PACKAGE_FOLDER_NAME}\</span>). Extract once and double-click <span className="font-mono text-xs text-[#CBD5E1]">Install-ThermSwitchG15.bat</span> to install the DPI-scaled dark Windows 11 desktop app (fullscreen-ready, Browse <span className="font-mono text-xs text-[#CBD5E1]">.exe</span> + installed app picker, live hotkey picker, direct <span className="font-mono text-xs text-[#CBD5E1]">{config.settings.gModeKeyBinding === 'Dell-GKey' ? 'Dell G-Key' : config.settings.gModeKeyBinding}</span> G-Mode, and slim edge-tuck overlay).
+              Export customized C# source, apps.json, the optional PowerShell companion and build instructions.
             </p>
             <p className="mt-2 text-sm text-[#CBD5E1]">{unsignedPolicy}</p>
             <p className="mt-2 text-sm text-[#CBD5E1]">
-              Installation uses the embedded package only. Editing adjacent files has no effect.
-              Change rules here and export again to update the initial configuration.
+              Build the installer from the repository using Node.js and Inno Setup 7. Existing rules take priority over new defaults.
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#64748B] tabular-nums">
               <span>{activeRuleCount} watched apps</span>
@@ -135,7 +134,7 @@ function PackageExport({ config }: { config: AppConfig }) {
               <span aria-hidden="true">·</span>
               <span>G-Mode: {config.settings.gModeKeyBinding === 'Dell-GKey' ? 'Dell ACPI G-Key' : `${config.settings.gModeKeyBinding} + ACPI`}</span>
               <span aria-hidden="true">·</span>
-              <span>Unsigned · ACL Locked</span>
+              <span>Unsigned · Local build</span>
               <span aria-hidden="true">·</span>
               <span>
                 Unplug → {PRESET_CATALOG[config.settings.batteryFallbackPreset].label}
@@ -180,7 +179,7 @@ function PackageExport({ config }: { config: AppConfig }) {
               className="inline-flex items-center gap-2 rounded-md bg-[#2563EB] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
             >
               <FolderArchive className="h-4 w-4" />
-              Download Package (.zip)
+              Download Build Package (.zip)
             </button>
           </div>
         </div>
@@ -266,25 +265,25 @@ function PackageExport({ config }: { config: AppConfig }) {
       {/* Concise 3-step Windows 11 Native Install */}
       <section className="rounded-lg border border-[#1F2937] bg-[#121826] p-6">
         <h3 className="text-sm font-semibold text-[#F8FAFC]">
-          Install Natively on Your Windows 11 Dell G15 5511
+          Build and install ThermSwitch
         </h3>
         <ol className="mt-4 grid grid-cols-1 gap-5 md:grid-cols-3">
           <li>
             <p className="text-sm font-semibold text-[#F1F5F9]">01. Download &amp; Extract One Folder</p>
             <p className="mt-1 text-sm text-[#94A3B8]">
-              Click <span className="font-mono text-xs text-[#E2E8F0]">Download Package (.zip)</span> and extract <span className="font-mono text-xs text-[#E2E8F0]">{PACKAGE_FOLDER_NAME}</span>. All installer, source, config, and uninstaller files are packaged neatly in one folder.
+              Extract <span className="font-mono text-xs text-[#E2E8F0]">{PACKAGE_FOLDER_NAME}</span> into the repository root.
             </p>
           </li>
           <li>
-            <p className="text-sm font-semibold text-[#F1F5F9]">02. Double-Click Install-ThermSwitchG15.bat</p>
+            <p className="text-sm font-semibold text-[#F1F5F9]">02. Build from the repository root</p>
             <p className="mt-1 text-sm text-[#94A3B8]">
-              Open the extracted folder, double-click <span className="font-mono text-xs text-[#E2E8F0]">Install-ThermSwitchG15.bat</span>, and click <strong className="font-medium text-[#E2E8F0]">Yes</strong> on UAC. It compiles natively into <span className="font-mono text-xs text-[#E2E8F0]">Program Files\ThermSwitch</span> and keeps your existing rules.
+              Run <code>node installer/build.mjs {PACKAGE_FOLDER_NAME}</code> in a normal terminal.
             </p>
           </li>
           <li>
-            <p className="text-sm font-semibold text-[#F1F5F9]">03. Use Overlay, F9 G-Mode &amp; App Rules</p>
+            <p className="text-sm font-semibold text-[#F1F5F9]">03. Exit the tray app and install</p>
             <p className="mt-1 text-sm text-[#94A3B8]">
-              Press <span className="font-mono text-xs text-[#E2E8F0]">{config.settings.overlayHotkey}</span> for the edge-tuck overlay (rebind anytime in Settings), press <span className="font-mono text-xs text-[#E2E8F0]">{config.settings.gModeKeyBinding === 'Dell-GKey' ? 'Dell G-Key' : config.settings.gModeKeyBinding}</span> directly for G-Mode, or add any app via Browse <span className="font-mono text-xs text-[#E2E8F0]">.exe</span>.
+              For legacy installs, follow the README migration first. Run <code>installer/build/ThermSwitch-Setup.exe</code>, then open ThermSwitch from Start.
             </p>
           </li>
         </ol>

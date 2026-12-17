@@ -17,13 +17,20 @@ import {
 } from '../types';
 import { parseHotkey } from './hotkeyParser';
 import { buildZipArchive } from './zipBuilder';
-import { buildLauncher } from './installer/package';
 
 export const PACKAGE_FOLDER_NAME = 'ThermSwitch-DellG15-5511';
-export const PACKAGE_ZIP_FILENAME = 'ThermSwitch-DellG15-5511-Win11.zip';
+export const PACKAGE_ZIP_FILENAME = 'ThermSwitch-DellG15-5511-Build.zip';
+
+export function checkInitialConfig(json: string): void {
+  const size = new TextEncoder().encode(json.replace(/\r?\n/g, '\r\n')).length;
+  if (size > 131072) {
+    throw new Error('Initial apps.json is ' + size + ' UTF-8 bytes. The limit is 131072 bytes (128 KiB). ' +
+      'Shorten rule names or reduce the rule set before exporting. Your rules have not been changed.');
+  }
+}
 
 export interface GeneratedArtifact {
-  id: 'install-bat' | 'csharp' | 'apps-json' | 'uninstall-bat' | 'powershell';
+  id: 'csharp' | 'apps-json' | 'powershell';
   filename: string;
   label: string;
   summary: string;
@@ -77,6 +84,7 @@ export function generateAppsJsonConfig(config: AppConfig): string {
       idlePreset: config.settings.idlePreset,
       autoRevertOnExit: config.settings.autoRevertOnExit,
       defaultAppPreset: config.settings.defaultAppPreset,
+      autoStartAtLogin: config.settings.autoStartAtLogin,
       launchGraceDelaySeconds: config.settings.launchGraceDelaySeconds,
       exitCooldownSeconds: config.settings.exitCooldownSeconds,
       instantAcPowerReaction: config.settings.instantAcPowerReaction,
@@ -149,18 +157,15 @@ export function generatePackageReadme(config: AppConfig): string {
 ============================================================
 Hardware: ${DELL_G15_5511_HARDWARE.cpu} | ${DELL_G15_5511_HARDWARE.ram} | ${DELL_G15_5511_HARDWARE.gpu}
 
-Installation uses only the embedded package. Editing adjacent files does not change the installer.
-Regenerate the installer in the configurator to change its initial rules.
-Use the original batch file unchanged. Approve elevation with the same Windows account.
-Development build: setup stops on incomplete recovery records. Preserve the recovery directory.
-Automatic restoration after interruption is not available yet.
+Build on Windows 11 with Node.js, .NET Framework 4.x and Inno Setup 7.
+1. Extract this folder. From the ThermSwitch repository run
+   node installer/build.mjs "path to extracted ${PACKAGE_FOLDER_NAME}"
+2. For the old batch installation, follow the repository README migration first.
+   Exit ThermSwitch from the tray before upgrading.
+3. Run installer/build/ThermSwitch-Setup.exe using the same administrator account.
+   Open ThermSwitch from the Start Menu. Existing rules take priority over build defaults.
 
-Quick Install:
-1. Extract this entire folder (${PACKAGE_FOLDER_NAME}) to any location.
-2. Double-click Install-ThermSwitchG15.bat and click Yes on the UAC prompt.
-3. After installation in C:\\Program Files\\ThermSwitch, open ThermSwitch from the Start Menu.
-
-The installer compiles an unsigned executable locally. It does not create or trust certificates.
+The build is unsigned and does not create or trust certificates.
 Windows or your organization may block unsigned apps. Do not disable security protections.
 The installer and uninstaller leave existing certificates untouched.
 
@@ -176,12 +181,13 @@ Default Hotkeys & Power Rules (live editable inside Settings):
 
 Note on Administrator Elevation:
 - Reading Dell G15 5511 BIOS temperatures and fan RPM requires Administrator access.
-- Boot auto-start runs elevated silently with zero UAC prompts.
+- Optional startup uses an elevated task at sign-in.
 - Launching ThermSwitch manually from Start Menu will prompt UAC once so live temps & profile switching work immediately.
 
 Uninstall:
-- Use Windows 11 Settings -> Apps -> Installed Apps -> ThermSwitch,
-  or run C:\\Program Files\\ThermSwitch\\Uninstall-ThermSwitchG15.bat.
+- Select Balanced, disable G-Mode and exit ThermSwitch from the tray.
+- Use Windows Settings -> Apps -> Installed Apps -> ThermSwitch.
+- Uninstall leaves configuration and logs in place and sends no firmware commands.
 `;
 }
 
@@ -6959,6 +6965,7 @@ ${ruleEntries}
             string configDir = Path.Combine(Environment.GetFolderPath(baseFolder), "ThermSwitch");
             Directory.CreateDirectory(configDir);
             _appsJsonPath = Path.Combine(configDir, "apps.json");
+            SeedInitialConfig(_appsJsonPath);
             _diagLogPath = Path.Combine(configDir, "thermswitch.log");
             AppendDiagLog("Startup v1.5.0 (tray=" + startInTray + ", admin=" + SecuritySelfCheck.IsAdministrator() + ", pathOk=" + _installPathVerified + ")");
 
@@ -8079,6 +8086,26 @@ ${watcherSetup}
             }
         }
 
+        // Only seed on first use. The embedded export includes disabled rules.
+        private static void SeedInitialConfig(string path)
+        {
+            foreach (string suffix in new[] { "", ".sha256", ".bak", ".bak.sha256" })
+                if (File.Exists(path + suffix)) return;
+            using (Stream seed = Assembly.GetExecutingAssembly().GetManifestResourceStream("ThermSwitch.defaults.json"))
+            {
+                if (seed == null || seed.Length == 0 || seed.Length > MaxConfigBytes) return;
+                if ((File.GetAttributes(Path.GetDirectoryName(path)) & FileAttributes.ReparsePoint) != 0) return;
+                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        seed.CopyTo(file);
+                    File.Move(temp, path); // Never replace existing configuration.
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
+            }
+        }
+
         private void ReloadExternalConfig()
         {
             if (!File.Exists(_appsJsonPath) && !File.Exists(_appsJsonPath + ".bak")) return;
@@ -9103,24 +9130,6 @@ ${watcherSetup}
 `;
 }
 
-export function generateWindowsInstallerBatchFile(config: AppConfig): string {
-  if (config.settings.signInstalledBinary) {
-    throw new Error('Automatic self-signing has ended. Acknowledge the unsigned installation policy before exporting.');
-  }
-
-  // Signed-in requester and policy are consumed by the verified engine only.
-  const operations = config.settings.autoStartAtLogin ? 'rem startup=enabled' : 'rem startup=disabled';
-  return buildLauncher(operations, {
-    source: generateCSharpTrayApp(config),
-    json: generateAppsJsonConfig(config),
-    uninstall: generateWindowsUninstallerBatchFile(),
-  });
-}
-
-export function generateWindowsUninstallerBatchFile(): string {
-  return buildLauncher('rem transactional removal');
-}
-
 export function generatePowerShellScript(config: AppConfig): string {
   const { settings, rules } = config;
   const activeRules = rules.filter((r) => r.enabled && !r.invalidRestrictionReason);
@@ -9635,14 +9644,12 @@ export function generateAllArtifacts(config: AppConfig): GeneratedArtifact[] {
     ? '%ProgramData%\\ThermSwitch\\apps.json'
     : '%LOCALAPPDATA%\\ThermSwitch\\apps.json';
 
+  if (config.settings.signInstalledBinary) {
+    throw new Error('Automatic self-signing has ended. Acknowledge the unsigned installation policy before exporting.');
+  }
+  const json = generateAppsJsonConfig(config);
+  checkInitialConfig(json);
   return [
-    {
-      id: 'install-bat',
-      filename: 'Install-ThermSwitchG15.bat',
-      label: 'Windows 11 Native Installer (.bat)',
-      summary: 'Requests administrator access, compiles an unsigned app locally and installs it in protected Program Files. Open ThermSwitch from the Start Menu.',
-      content: generateWindowsInstallerBatchFile(config),
-    },
     {
       id: 'csharp',
       filename: 'ThermSwitchG15.cs',
@@ -9655,14 +9662,7 @@ export function generateAllArtifacts(config: AppConfig): GeneratedArtifact[] {
       filename: 'apps.json',
       label: 'Installed Config (.json)',
       summary: `Installed to ${configPathLabel} with live hotkeys, watched rules, strict 128 KB validation, and hot-reload.`,
-      content: generateAppsJsonConfig(config),
-    },
-    {
-      id: 'uninstall-bat',
-      filename: 'Uninstall-ThermSwitchG15.bat',
-      label: 'Windows 11 Uninstaller (.bat)',
-      summary: 'Cleanly stops the app, removes the login task, Start Menu shortcut, Installed Apps entry, and Program Files folder. Existing certificates are left alone.',
-      content: generateWindowsUninstallerBatchFile(),
+      content: json,
     },
     {
       id: 'powershell',

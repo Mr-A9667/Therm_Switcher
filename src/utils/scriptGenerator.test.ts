@@ -10,8 +10,7 @@ import {
   generateCSharpTrayApp,
   generatePackageZipBytes,
   generatePowerShellScript,
-  generateWindowsInstallerBatchFile,
-  generateWindowsUninstallerBatchFile,
+  checkInitialConfig,
   PACKAGE_FOLDER_NAME,
 } from './scriptGenerator';
 import { computeCrc32 } from './zipBuilder';
@@ -288,20 +287,27 @@ function assertNoCertificateManagement(output: string) {
   assert.equal(output.match(forbidden)?.[0], undefined);
 }
 
-test('Phase 1B: unsigned offline installer and both uninstallers leave certificate stores alone', () => {
-  const defaults = { settings: DEFAULT_SETTINGS, rules: SEED_APP_RULES };
-  const installer = generateWindowsInstallerBatchFile(defaults);
-  const uninstall = generateWindowsUninstallerBatchFile();
-  assertNoCertificateManagement(installer);
-  assertNoCertificateManagement(uninstall);
-  assert.ok(installer.includes(uninstall.trimEnd()));
-  assert.match(installer, /unsigned/i);
-  assert.match(installer, /requireAdministrator/);
-  assert.match(installer, /WinVerifyTrust/);
-  assert.match(installer, /WTHelperGetProvSignerFromChain/);
-  assert.match(generatePowerShellScript(defaults), /Get-AuthenticodeSignature/);
-  assert.doesNotMatch(generateAppsJsonConfig(defaults), /signInstalledBinary/);
-  assert.ok(generatePackageZipBytes(defaults).length > 0);
+test('Phase 1B: precompiled unsigned package leaves certificates and firmware alone', () => {
+  const read = (file: string) => fs.readFileSync(path.join('installer', file), 'utf8');
+  const setup = read('ThermSwitch.iss');
+  const build = read('build.mjs');
+  assertNoCertificateManagement(setup + build);
+  assert.match(setup, /FileExists\(ExpandConstant\('\{app\}\\Uninstall-ThermSwitchG15\.bat'\)\)/);
+  assert.doesNotMatch(setup, /taskkill|Stop-Process|Thermal_Control|SetGMode|\[(UninstallDelete|UninstallRun|Run)\]|\b(ShellExec|Exec)\(|\.ps1\b/i);
+  assert.match(setup, /AppMutex=Global\\ThermSwitchG15_SingleInstance/);
+  assert.match(setup, /CloseApplications=no/);
+  assert.match(setup, /PrivilegesRequired=admin/);
+  assert.match(setup, /replacesameversion/);
+  assert.match(setup, /#if Startup == "1"[\s\S]*#else[\s\S]*Flags: unchecked/);
+  assert.match(setup, /Def\.RegistrationInfo\.Source <> Marker[\s\S]*Action\.Arguments <> '--tray'[\s\S]*DeleteTask/);
+  assert.match(setup, /Def\.Principal\.RunLevel := 1/);
+  assert.match(build, /execFileSync\(csc,[\s\S]+execFileSync\(iscc,/);
+  assert.match(read('ThermSwitchG15.manifest'), /requireAdministrator/);
+  const app = generateCSharpTrayApp(baseConfig);
+  assert.match(app, /WinVerifyTrust/);
+  assert.match(app, /WTHelperGetProvSignerFromChain/);
+  assert.match(generatePowerShellScript(baseConfig), /Get-AuthenticodeSignature/);
+  assert.doesNotMatch(generateAppsJsonConfig(baseConfig), /signInstalledBinary/);
 });
 
 test('Phase 1B: a legacy signing request blocks preview, installer and ZIP until acknowledged', () => {
@@ -320,7 +326,7 @@ test('Phase 1B: a legacy signing request blocks preview, installer and ZIP until
       const config = loadStoredConfig();
       const preview = () => renderToStaticMarkup(createElement(ExportView, { config, onAcknowledge: () => {} }));
       if (value === true || value === ' TRUE ') {
-        for (const generate of [generateWindowsInstallerBatchFile, generateAllArtifacts, generatePackageZipBytes]) {
+        for (const generate of [generateAllArtifacts, generatePackageZipBytes]) {
           assert.throws(() => generate(config), /acknowledge.*unsigned/i);
         }
         const html = preview();
@@ -333,7 +339,7 @@ test('Phase 1B: a legacy signing request blocks preview, installer and ZIP until
       }
       const ready = loadStoredConfig();
       assert.equal(ready.rules.length, baseConfig.rules.length);
-      assertNoCertificateManagement(generateWindowsInstallerBatchFile(ready));
+      assertNoCertificateManagement(generateCSharpTrayApp(ready));
       assert.ok(generatePackageZipBytes(ready).length > 0);
       assert.match(renderToStaticMarkup(createElement(ExportView, { config: ready, onAcknowledge: () => {} })), /download-package-zip/);
     }
@@ -343,18 +349,43 @@ test('Phase 1B: a legacy signing request blocks preview, installer and ZIP until
   }
 });
 
-test('All-in-one single-folder ZIP package contains all 6 Windows 11 files with valid CRC-32 and CRLF endings', () => {
+test('Build export retains oversized rules and checks exact UTF-8 byte count', () => {
+  const config = baseConfig;
+  const windows = (text: string) => text.replace(/\r?\n/g, '\r\n');
+  for (const fill of ['x', '\u4e2d']) {
+    const rule = { ...config.rules[0], enabled: false, name: '' };
+    const draft = { ...config, rules: [rule] };
+    const room = 131072 - Buffer.byteLength(windows(generateAppsJsonConfig(draft)));
+    const width = Buffer.byteLength(fill);
+    rule.name = fill.repeat(Math.floor(room / width)) + 'x'.repeat(room % width);
+    assert.equal(Buffer.byteLength(windows(generateAppsJsonConfig(draft))), 131072);
+    checkInitialConfig(generateAppsJsonConfig(draft));
+    assert.ok(generatePackageZipBytes(draft).length > 0);
+    rule.name += 'x';
+    const before = JSON.stringify(draft);
+    for (const generate of [generateAllArtifacts, generatePackageZipBytes]) {
+      assert.throws(() => generate(draft), /131073.*131072/);
+    }
+    const html = renderToStaticMarkup(createElement(ExportView, { config: draft, onAcknowledge: () => {} }));
+    assert.match(html, /131073.*131072/);
+    assert.doesNotMatch(html, /download-package-zip/);
+    assert.equal(JSON.stringify(draft), before);
+    assert.equal(JSON.parse(generateAppsJsonConfig(draft)).apps[0].name, rule.name);
+  }
+});
+
+test('Build ZIP contains customized inputs in one folder with valid CRC-32 and CRLF endings', () => {
   const zip = generatePackageZipBytes(baseConfig);
   const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
   const decoder = new TextDecoder();
 
   const eocdOffset = zip.length - 22;
   assert.equal(view.getUint32(eocdOffset, true), 0x06054b50, 'Valid ZIP EOCD signature');
-  assert.equal(view.getUint16(eocdOffset + 8, true), 6, 'Must package all 6 files in one folder');
+  assert.equal(view.getUint16(eocdOffset + 8, true), 4);
 
   let offset = 0;
   const files = new Map<string, string>();
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 4; i++) {
     assert.equal(view.getUint32(offset, true), 0x04034b50);
     const crc = view.getUint32(offset + 14, true);
     const size = view.getUint32(offset + 18, true);
@@ -370,10 +401,8 @@ test('All-in-one single-folder ZIP package contains all 6 Windows 11 files with 
     offset += 30 + nameLen + extraLen + size;
   }
 
-  assert.ok(files.has(`${PACKAGE_FOLDER_NAME}/Install-ThermSwitchG15.bat`));
   assert.ok(files.has(`${PACKAGE_FOLDER_NAME}/ThermSwitchG15.cs`));
   assert.ok(files.has(`${PACKAGE_FOLDER_NAME}/apps.json`));
-  assert.ok(files.has(`${PACKAGE_FOLDER_NAME}/Uninstall-ThermSwitchG15.bat`));
   assert.ok(files.has(`${PACKAGE_FOLDER_NAME}/ThermSwitchG15.ps1`));
   assert.ok(files.has(`${PACKAGE_FOLDER_NAME}/README.txt`));
 
@@ -396,70 +425,19 @@ test('All-in-one single-folder ZIP package contains all 6 Windows 11 files with 
   assert.ok(readme.includes('Temp Auto-Boost:'));
   assert.ok(readme.includes('Lock-Screen Quiet:'));
 
-  const uninstaller = files.get(`${PACKAGE_FOLDER_NAME}/Uninstall-ThermSwitchG15.bat`)!;
-  assert.ok(uninstaller.includes('SetGMode(0)'));
-  assert.ok(uninstaller.includes('Thermal_Control(0xA001)'));
-  assert.ok(uninstaller.includes('Thermal_Control(0x9701)'));
-  assertNoCertificateManagement(uninstaller);
-  const remove = uninstaller.slice(uninstaller.indexOf('function Invoke-Removal('));
-  assert.match(uninstaller, /set "TS_FILE=%~f0"[\s\S]+cd \/d "%__APPDIR__%"[\s\S]+\$result=& \$engine \$entries/);
-  assert.match(remove, /Suspend-Startup \$tx[\s\S]+Stop-InstalledImage \$tx\s+Assert-StartupIdle \$tx\s+Set-Step \$tx Stopped/);
-  assert.match(remove, /Set-Step \$tx Committed[\s\S]+Request-RemovalReset/);
-  assert.match(uninstaller, /function Assert-RemovalPostconditions[\s\S]+Get-RemovalValue \$tx \$key[\s\S]+Get-RemovalTarget \$tx \$key/);
   assert.match(readme, /unsigned/i);
-  assert.doesNotMatch(uninstaller, /rmdir \/S|taskkill\.exe|reg\.exe" delete|schtasks\.exe" \/Delete/i);
-  assert.ok(uninstaller.includes('Firmware state has not been verified'));
+  assert.match(readme, /Balanced, disable G-Mode and exit/);
+  assert.match(readme, /node installer\/build\.mjs/);
+  assert.equal(appsJson.settings.autoStartAtLogin, baseConfig.settings.autoStartAtLogin);
+  assert.equal(JSON.parse(generateAppsJsonConfig({
+    ...baseConfig, settings: { ...baseConfig.settings, autoStartAtLogin: false },
+  })).settings.autoStartAtLogin, false);
 });
 
-test('Self-contained Windows 11 Installer auto-elevates via UAC, generates ThermSwitch.ico, uses SID ACLs, and extracts valid source files', () => {
-  const installer = generateWindowsInstallerBatchFile(baseConfig);
-  const batchHeader = installer.slice(0, installer.indexOf('\r\nThermSwitchG15.cs '));
-  assert.ok(batchHeader.includes(':::TS1\r\nengine.ps1 '));
-  assert.equal(/[^\x00-\x7F]/.test(installer), false, 'Install-ThermSwitchG15.bat must be pure 7-bit ASCII');
-  assert.equal(/\^\s*$/m.test(batchHeader), false, 'Batch header must not use fragile ^ line continuations');
-
-  assert.ok(batchHeader.includes("$info.Verb='runas'"));
-  assert.ok(batchHeader.includes('$child.WaitForExit()'));
-  assert.ok(batchHeader.includes('ThermSwitch.ico'));
-  assert.ok(batchHeader.includes('/win32icon:ThermSwitch.ico'));
-  assert.ok(batchHeader.includes('/win32manifest:ThermSwitchG15.manifest'));
-  assert.ok(batchHeader.includes("level=''requireAdministrator''"));
-  assert.ok(batchHeader.includes("DisplayVersion='1.5.0'"));
-  assert.ok(batchHeader.includes("Get-SetupRoot 'ProgramFiles'),'ThermSwitch'"));
-  assert.ok(batchHeader.includes('/reference:System.Core.dll'));
-  assert.ok(batchHeader.includes('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)'));
-  assertNoCertificateManagement(installer);
-  assert.ok(batchHeader.includes('CurrentVersion\\Uninstall'));
-  assert.ok(batchHeader.includes('DisplayIcon'));
-  assert.ok(batchHeader.includes("Get-SetupRoot 'CommonPrograms'),'ThermSwitch.lnk'"));
-  assert.match(batchHeader, /Principal\.RunLevel = 1[\s\S]+Triggers\.Create\(9\)[\s\S]+RegisterTaskDefinition/);
-  assert.match(batchHeader, /DisallowStartIfOnBatteries = \$false[\s\S]+StopIfGoingOnBatteries = \$false/);
-  assert.ok(batchHeader.includes('--tray'));
-  assert.ok(batchHeader.includes('Development build: installation and removal disabled'));
-
-  // Read lengths in bytes, including the nested standalone removal package.
-  const extracted = new Map<string, string>();
-  const bytes = Buffer.from(installer);
-  let offset = bytes.indexOf(':::TS1\r\n') + 8;
-  while (offset < bytes.length) {
-    const end = bytes.indexOf('\r\n', offset);
-    assert.ok(end > offset);
-    const [name, length] = bytes.toString('ascii', offset, end).split(' ');
-    offset = end + 2;
-    assert.ok(Number(length) > 0 && !extracted.has(name));
-    extracted.set(name, bytes.toString('utf8', offset, offset + Number(length)));
-    offset += Number(length);
-  }
-  assert.equal(offset, bytes.length);
-  assert.equal(extracted.size, 5, 'Expected engine, operations and three application files');
-  assert.equal(extracted.get('ThermSwitchG15.cs'), generateCSharpTrayApp(baseConfig).replace(/\r?\n/g, '\r\n'));
-  assert.equal(extracted.get('apps.json'), generateAppsJsonConfig(baseConfig).replace(/\r?\n/g, '\r\n'));
-  assert.equal(extracted.get('Uninstall-ThermSwitchG15.bat'), generateWindowsUninstallerBatchFile());
-});
 
 test('generated artifacts remain 100% standalone with zero OEM files, refresh-rate switching, kernel drivers, overclocking, or telemetry', () => {
   const artifacts = generateAllArtifacts(baseConfig);
-  assert.equal(artifacts.length, 5);
+  assert.equal(artifacts.length, 3);
 
   const forbiddenPatterns = [
     /Invoke-WebRequest/i,
@@ -533,50 +511,6 @@ test('C# app includes assembly metadata, cached G-Mode support probing, UTF-8 no
   assert.ok(cs.includes('AppendDiagLog("BIOS switch -> "'));
 });
 
-test('Finding 8.1: Installer checks staged compilation before stopping app, supports backup/rollback, and has valid batch labels', () => {
-  const installer = generateWindowsInstallerBatchFile(baseConfig);
-  const batchHeader = installer.slice(0, installer.indexOf('\r\nThermSwitchG15.cs '));
-  assert.ok(batchHeader.includes('ThermSwitchStage_') && batchHeader.includes('[guid]::NewGuid()'));
-  assert.ok(batchHeader.includes('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'));
-  assert.ok(batchHeader.includes('GetSecurityDescriptorSddlForm'));
-  assert.ok(batchHeader.includes('ReparsePoint'));
-  assert.ok(!batchHeader.includes('%TEMP%'));
-  const compileIdx = batchHeader.indexOf('& $compiler @options');
-  const afterCompile = batchHeader.indexOf('if ($LASTEXITCODE -ne 0');
-  const sizeCheck = batchHeader.indexOf('[IO.FileInfo]::new($env:STAGE_EXE).Length -le 0');
-  const build = batchHeader.indexOf('try { Build-Application $folder }');
-  const backup = batchHeader.indexOf('$prepared = Start-Preparation');
-  const mutate = batchHeader.indexOf('Invoke-InstallTransaction $prepared');
-  assert.ok(compileIdx > 0 && afterCompile > compileIdx && sizeCheck > afterCompile);
-  assert.ok(batchHeader.slice(afterCompile, sizeCheck).includes('[IO.File]::Exists($env:STAGE_EXE)'));
-  assert.ok(build > sizeCheck && backup > build && mutate > backup);
-  assert.match(batchHeader, /Stop-InstalledImage \$tx[\s\S]+Set-Step \$tx Protected[\s\S]+Publish-File \$tx \$key \$sources[\s\S]+Undo-FileChanges \$tx[\s\S]+RecoveryRequired/);
-  assert.ok(batchHeader.includes('[IO.File]::Replace($temp,$path'));
-  assert.ok(batchHeader.includes('Restore-File $tx $key'));
-
-  assert.ok(batchHeader.includes('return 2'));
-  assert.ok(batchHeader.includes('return 6'));
-  const seed = batchHeader.slice(batchHeader.indexOf('function Set-ConfigSeed'), batchHeader.indexOf('function Get-IntegrationValue'));
-  assert.match(seed, /if \(\$tx.settings.config\) \{ throw[\s\S]+::new\(\$temp,'CreateNew'[\s\S]+Set-Step \$tx Owned_config[\s\S]+::PublishSeed\(\$stream.SafeFileHandle,\(\$env:CONFIG_DIR\+'\\apps.json'\)\)/);
-  // The zero-initialized FILE_RENAME_INFO must not enable ReplaceIfExists.
-  const publish = batchHeader.slice(batchHeader.indexOf('public static void PublishSeed'), batchHeader.indexOf('public static SafeFileHandle Pin'));
-  assert.match(publish, /new byte\[[^\]]+\][\s\S]+SetFileInformationByHandle\(file, 3, data, data.Length\)/);
-  assert.match(publish, /PublishSeed\([^)]*\) \{\s*PublishFile\(file, destination, false\);\s*\}/);
-  assert.match(publish, /if \(replace\) data\[0\] = 1;/);
-  assert.doesNotMatch(seed, /::PublishFile\(/);
-
-  // Every goto target in the batch header must correspond to a defined :label
-  const definedLabels = new Set(
-    [...batchHeader.matchAll(/^:([A-Za-z0-9_]+)/gm)].map((m) => m[1].toLowerCase())
-  );
-  for (const m of batchHeader.matchAll(/\bgoto\s+:([A-Za-z0-9_]+)/gi)) {
-    assert.ok(
-      definedLabels.has(m[1].toLowerCase()),
-      `Missing batch label :${m[1]} referenced by goto`
-    );
-  }
-});
-
 test('Findings 6.1 & 6.2: Generated C# compiles cleanly with csc.exe and passes native behavioural tests (WinVerifyTrust, QueryFullProcessImageName, path matching)', () => {
   const csc64 = path.join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe');
   const csc32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe');
@@ -591,12 +525,15 @@ test('Findings 6.1 & 6.2: Generated C# compiles cleanly with csc.exe and passes 
     const driverExePath = path.join(scratchDir, 'TestDriver.exe');
 
     fs.writeFileSync(csPath, generateCSharpTrayApp(baseConfig), 'utf8');
+    const seedPath = path.join(scratchDir, 'defaults.json');
+    fs.writeFileSync(seedPath, generateAppsJsonConfig(baseConfig), 'utf8');
 
     execFileSync(csc, [
       '/nologo',
       '/warnaserror+',
       '/target:winexe',
       '/optimize+',
+      `/resource:${seedPath},ThermSwitch.defaults.json`,
       `/out:${exePath}`,
       '/reference:System.Core.dll',
       '/reference:System.Windows.Forms.dll',
@@ -724,6 +661,19 @@ class TestDriver {
         Require(!(bool)matchPath.Invoke(null, new object[] { @"C:\\Games\\other.exe", "demo.exe", @"C:\\Games\\other.exe", true }), "Correction E: MatchesExecutablePath must reject mismatched filename");
 
         Type trayCtxType = asm.GetType("ThermSwitchG15.StandaloneTrayApp", true);
+        MethodInfo seed = trayCtxType.GetMethod("SeedInitialConfig", bf);
+        string initial = Path.Combine(Path.GetDirectoryName(args[0]), "first-run.json");
+        foreach (string suffix in new string[] { ".sha256", ".bak", ".bak.sha256" }) {
+            File.WriteAllText(initial + suffix, "preserved");
+            seed.Invoke(null, new object[] { initial });
+            Require(!File.Exists(initial) && File.ReadAllText(initial + suffix) == "preserved", "preserve config sidecar");
+            File.Delete(initial + suffix);
+        }
+        seed.Invoke(null, new object[] { initial });
+        Require(File.ReadAllText(initial) == File.ReadAllText(Path.Combine(Path.GetDirectoryName(args[0]), "defaults.json")), "seed exported rules");
+        File.WriteAllText(initial, "edited");
+        seed.Invoke(null, new object[] { initial });
+        Require(File.ReadAllText(initial) == "edited", "preserve existing user settings");
         MethodInfo parseRules = trayCtxType.GetMethod("ParseConfiguredRules", bf, null, new Type[] { typeof(object), typeof(int).MakeByRefType(), typeof(List<string>) }, null);
         string longPath = @"C:\\" + new string('a', 230);
         string sampleAppsJson = @"{ ""apps"": [

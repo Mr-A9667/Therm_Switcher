@@ -475,7 +475,7 @@ export function SettingsView({
                   Silent auto-start at Windows 11 login (no UAC prompt)
                 </span>
                 <span className="mt-0.5 block text-xs text-[#94A3B8]">
-                  Configured automatically by the Windows 11 installer to launch minimized to tray.
+                  Sets the default startup checkbox for a new installation. Upgrades remember the previous choice.
                 </span>
               </span>
             </label>

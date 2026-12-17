@@ -24,8 +24,7 @@
 </div>
 
 > [!IMPORTANT]
-> **Looking to install or update ThermSwitch on your laptop?**
-> Download [**`ThermSwitch-DellG15-5511-Win11.zip`**](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) directly (or view all versions on [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases)) — do **not** clone `main`, as this branch holds the web Configurator source code. Running the installer over an existing setup updates all files in place and keeps your saved `apps.json` rules intact.
+> **Build the Windows installer locally** using the [instructions below](#installation--updating). If you installed a previous batch release, complete the [one-time migration](#one-time-migration-from-the-batch-installer) first.
 
 ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi` → `AWCCWmiMethodFunction`) so your laptop runs Dell's native stock Embedded Controller (EC) thermal and fan curves safely while switching automatically per app, temperature, lock state, hotkey, or power source.
 
@@ -147,8 +146,8 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 ### Security Hardening & Diagnostics
 * **One-Click BIOS / G-Mode Health Check:** Read-only diagnostic displaying BIOS table mode, active mode register (`0x0C`/`0x0B`), supported mode hex codes, discovered `Fans` & `Sensors` IDs, `GetGMode` status, live temps/RPM, Admin elevation, install-path status, and SHA-256 config integrity.
 * **Anti-Spoofing App Lock:** Optional **Exact Executable Path** and **Authenticode Publisher CN** lock per rule.
-* **Hardened Native Install:**
-  * Compiles locally on your machine from readable C# source (`ThermSwitchG15.cs`) into ACL-locked `C:\Program Files\ThermSwitch` (`SYSTEM` + `Administrators` full, `Users` read/execute).
+* **Native installation:**
+  * The developer builds the customized C# application locally. Inno Setup installs the precompiled app in `C:\Program Files\ThermSwitch` with standard Program Files permissions.
   * `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` prevents DLL preloading/hijacking.
   * The locally compiled executable is **unsigned**. The installer does not create certificates or add them to Windows trust stores.
   * Automatic `apps.json.bak` + `.sha256` backup and tamper recovery.
@@ -166,31 +165,35 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 
 ## Installation & Updating
 
-The installer uses only its embedded application source, initial rules and uninstaller. The other files in the ZIP remain available for inspection and standalone use. Editing them does not change the installation. To customize a new installation, edit the rules in the configurator and export again. Initial `apps.json` must fit in 128 KiB including UTF-8 encoding and Windows line endings.
+### Build the installer
 
-Use the downloaded batch file unchanged. Saving it with a text editor can invalidate its integrity checks. Run it locally and approve elevation with the same Windows account. If setup detects rules in a different configuration location, it stops without migrating them. Keep the original location when upgrading.
+Use a normal terminal on the development PC with Node.js, the Windows .NET Framework 4.x compiler and Inno Setup 7. Only build inputs you trust. The generated executable runs elevated.
 
-1. Download [**`ThermSwitch-DellG15-5511-Win11.zip`**](https://github.com/Mr-A9667/Therm_Switcher/releases/latest/download/ThermSwitch-DellG15-5511-Win11.zip) (or grab a specific release from [**Releases**](https://github.com/Mr-A9667/Therm_Switcher/releases)) and extract it into one folder (`ThermSwitch-DellG15-5511\`).
-2. Double-click **`Install-ThermSwitchG15.bat`** and click **Yes** on the Windows UAC prompt.
+1. In the configurator choose **Windows build → Download Build Package**. Extract the ZIP into the repository root. The folder contains customized C# source, `apps.json`, an optional PowerShell companion and a short guide.
+2. From the repository root run
 
-**Updating an existing installation**
+   ```powershell
+   node installer/build.mjs .\ThermSwitch-DellG15-5511
+   ```
 
-Run the new `Install-ThermSwitchG15.bat` directly. It compiles the unsigned executable before stopping the old app, refreshes the installed files and shortcuts, and keeps your existing `apps.json`. The new installer and uninstaller leave certificates from earlier versions untouched.
+   If Inno Setup is installed elsewhere, pass the full quoted path to `ISCC.exe` as the second argument. Use the output only after both compilers succeed.
+3. The standalone installer is `installer\build\ThermSwitch-Setup.exe`. No development tools are needed on the destination laptop.
 
-If your saved web configuration requested automatic signing, the export screen asks you to acknowledge the unsigned policy before generating an installer. Publisher locks on watched applications still use Authenticode verification.
+### One-time migration from the batch installer
 
----
+**Do not run the legacy batch uninstaller or its Installed Apps entry.** It can kill processes by name, change firmware and certificate stores, and delete the entire application directory. Finish these manual steps before running the new installer.
 
-## Package Files (`ThermSwitch-DellG15-5511-Win11.zip`)
+1. Select Balanced, turn off G-Mode and use **Exit** in the tray. Back up the existing program folder and any ThermSwitch folders under `%LOCALAPPDATA%` and `%ProgramData%`, including rules, hashes, backups and logs. Leave the original data folders in place.
+2. In Task Scheduler, check the root task `ThermSwitchG15`. Export it and remove it only if it is your logon task for `C:\Program Files\ThermSwitch\ThermSwitchG15.exe --tray`. Record whether it was enabled.
+3. In Registry Editor export the legacy key `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ThermSwitchG15`. Verify its display name, install location and uninstall command pointing to the old batch file. Remove only this verified legacy key. Leave the parent and any Inno `_is1` entry alone.
+4. Move the verified legacy executable, icon and `Uninstall-ThermSwitchG15.bat` out of Program Files to your backup. Remove only the old ThermSwitch shortcut targeting that executable from the common Start Menu. Leave unrelated files and certificates untouched. If ownership is unclear, stop.
+5. Install as below with the same account, configuration location and intended startup preference. Verify your rules before discarding backups.
 
-| File | Description |
-| :--- | :--- |
-| `Install-ThermSwitchG15.bat` | Self-elevating 1-click native Windows 11 compiler & in-place installer/updater |
-| `ThermSwitchG15.cs` | Complete standalone C# WinForms tray, overlay, hotkey & BIOS WMI app |
-| `apps.json` | Watched apps & settings configuration |
-| `Uninstall-ThermSwitchG15.bat` | Stops app, resets BIOS (`G-Mode OFF`, `Balanced 0xA0/0x97`), removes task and program files |
-| `ThermSwitchG15.ps1` | Optional headless PowerShell watcher companion script |
-| `README.txt` | Offline hotkey & install quick reference |
+### Install or update
+
+Exit the running instance from its tray menu. Closing the window only hides it. Run the new setup as the same Windows administrator account and choose whether to register elevated tray startup. Open ThermSwitch manually from Start. For later updates, repeat these steps without uninstalling first.
+
+The initial configuration is embedded in the app and seeded on first use only when no configuration, backup or hash files exist. Keep the same configuration location across builds. Changing the ProgramData option selects a different folder and does not migrate existing rules. The startup checkbox controls registration. If Task Manager disabled an existing registration, re-enable it there if desired.
 
 ---
 
@@ -209,13 +212,7 @@ If your saved web configuration requested automatic signing, the export screen a
 
 ## Uninstallation
 
-Uninstall via **Windows Settings → Apps → Installed Apps → ThermSwitch (Dell G15 5511)**, or run:
-
-```bat
-C:\Program Files\ThermSwitch\Uninstall-ThermSwitchG15.bat
-```
-
-The uninstaller stops `ThermSwitchG15.exe`, requests G-Mode OFF and Balanced (`0xA0` / `0x97`), removes the scheduled login task and `C:\Program Files\ThermSwitch`, and prints a cleanup summary. It keeps `apps.json` and leaves existing certificates untouched.
+Select **Balanced**, disable **G-Mode** and choose **Exit** from the tray menu. Then use **Windows Settings → Apps → Installed Apps → ThermSwitch** for the Inno installation. Uninstall removes the installed app, shortcut and recognized startup task. It leaves configuration, backups, diagnostic logs and certificates alone. It does not reset firmware, so the last selected profile may remain active.
 
 ---
 
@@ -228,15 +225,15 @@ This is completely normal on the Dell G15 5511. The CPU and GPU share linked cop
 </details>
 
 <details>
-<summary><strong>Why does Windows SmartScreen warn when running <code>Install-ThermSwitchG15.bat</code>?</strong></summary>
+<summary><strong>Why does Windows SmartScreen warn about ThermSwitch-Setup.exe?</strong></summary>
 
-Windows SmartScreen may warn about the installer. Windows or organizational policies may also block the unsigned executable, even when compiled locally. Download the ZIP from [GitHub Releases](https://github.com/Mr-A9667/Therm_Switcher/releases) and review the batch file and embedded source before running it. If blocked, stop and consult your administrator. Do not disable security protections to install ThermSwitch.
+The locally built application and installer are unsigned. Review the inputs before building. If Windows policy blocks installation, leave security protections enabled.
 </details>
 
 <details>
 <summary><strong>Do I need to uninstall the old version before updating?</strong></summary>
 
-No. Running the new `Install-ThermSwitchG15.bat` replaces the installed files in place in `C:\Program Files\ThermSwitch`, leaves zero duplicate files behind, and keeps your saved `apps.json` app rules and settings intact.
+For Inno installations, exit from the tray and install the new build in place. Earlier batch installations require the manual migration above.
 </details>
 
 <details>
@@ -267,8 +264,8 @@ Instead of firing blind writes, `DiscoverCapabilities()` queries Dell's `Thermal
 
 ## Repository Structure (For Developers)
 
-* **Releases (`ThermSwitch-DellG15-5511-Win11.zip`):** Ready-to-install Windows 11 C# / `.bat` package for end users.
-* **`src/` (Web Configurator):** React + TypeScript configurator UI used to customize default app rules, hotkeys, and timings and generate `ThermSwitch-DellG15-5511-Win11.zip` locally:
+* **`installer/`:** Inno Setup script, build helper, administrator manifest and icon.
+* **`src/` (Web Configurator):** React + TypeScript configurator for the customized build package.
   ```bash
   npm install
   npm run dev

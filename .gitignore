@@ -1,6 +1,8 @@
 public/assets/aistudio/
 node_modules/
 build/
+/ThermSwitch-DellG15-5511/
+/ThermSwitch-DellG15-5511-Build.zip
 dist/
 coverage/
 .DS_Store
