@@ -133,7 +133,7 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 * **Manual profiles:** A manual selection holds through polling, unrelated app events and lock-screen or temperature automation. A change of controlling rule or toggling Pause releases it. The thermal fail-safe and battery limits still apply.
 * **Battery settings:** Instant AC reaction selects Battery Idle when unplugged and blocks Performance/G-Mode. The separate battery safeguard keeps that block active even with instant reaction disabled. On AC return, ThermSwitch checks the current rule and manual selection before choosing a profile.
 * **Launch Grace, Exit Cooldown & Overlap Protection:** Prevents fan spikes on brief launchers/updaters (`Launch Grace Delay`), smooths quick app restarts (`Exit Cooldown Delay`), and holds the highest active thermal rank while multiple watched apps run.
-* **Sleep / Wake Resync & Windows Power Mode Sync:** Re-applies your active BIOS profile after Modern Standby / Sleep and optionally syncs Windows 11 Power Mode (`Best Power Efficiency` / `Balanced` / `Best Performance`).
+* **Sleep / Wake Resync & Windows Power Mode Sync:** After sleep or hibernation, ThermSwitch discards old readings and waits for a fresh BIOS profile and power source before reevaluating automation. Wake resync also reapplies the configured idle policy. ThermSwitch can sync Windows 11 Power Mode (`Best Power Efficiency` / `Balanced` / `Best Performance`).
 * **BIOS Thermal Fail-Safe:** Blocks `Quiet` mode and restores `Balanced` if CPU reaches `>= 95°C` or GPU reaches `>= 85°C`.
 
 ### Windows 11 Native Polish, Focus-Free Overlay & Anytime Hotkeys
@@ -145,13 +145,14 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 * **Live Hotkey Picker & Hardware Key Detector:** Rebind overlay and G-Mode keys live and inspect raw `HOOK` / `ACPI` key events in real time.
 
 ### Security Hardening & Diagnostics
-* **One-Click BIOS / G-Mode Health Check:** Read-only diagnostic displaying BIOS table mode, active mode register (`0x0B`), supported mode hex codes, discovered `Fans` & `Sensors` IDs, `GetGMode` status, live temps/RPM, Admin elevation, install-path status, and SHA-256 config integrity.
+* **One-Click BIOS / G-Mode Health Check:** Read-only diagnostic displaying BIOS table mode, active mode register (`0x0B`), supported mode hex codes, discovered `Fans` & `Sensors` IDs, `GetGMode` status, live temps/RPM, Admin elevation, install-path status, and whether the backup is in use.
 * **Anti-Spoofing App Lock:** Optional **Exact Executable Path** and **Authenticode Publisher CN** lock per rule.
 * **Native installation:**
   * The developer builds the customized C# application locally. Inno Setup installs the precompiled app in `C:\Program Files\ThermSwitch` with standard Program Files permissions.
   * `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` prevents DLL preloading/hijacking.
   * The locally compiled executable is **unsigned**. The installer does not create certificates or add them to Windows trust stores.
-  * Automatic `apps.json.bak` + `.sha256` backup and tamper recovery.
+  * With backups enabled, valid edits to `%LOCALAPPDATA%\ThermSwitch\apps.json` refresh the checksum. The checksum detects changes but cannot identify the editor. Locked ProgramData configurations enforce existing checksum metadata.
+  * An invalid live edit leaves the current rules in place. On startup, ThermSwitch can load a checksum-verified `apps.json.bak` in memory without overwriting the original. Correct the file or restore the backup before saving again.
 * **Seamless Elevation:** Manual launches request Administrator access cleanly via UAC (`requireAdministrator`), while Windows login startup runs elevated silently via Task Scheduler (`/RL HIGHEST --tray`).
 
 ---
@@ -252,7 +253,7 @@ No — **ThermSwitch is built and tested specifically for the Dell G15 5511**, a
 <details>
 <summary><strong>What happens if ThermSwitch crashes or is force-closed while a profile is active?</strong></summary>
 
-Your laptop stays protected by **Dell's stock BIOS/EC thermal hardware curves** — ThermSwitch never overrides fan tables, thermal throttling, or power limits. On a normal exit, ThermSwitch attempts to revert `G-Mode` back to `Balanced` (`0xA0`). If the process is force-killed unexpectedly, the last selected factory profile remains active (with Dell's native EC fan ramps still enforcing safe temperatures) until you reopen ThermSwitch, press the hardware G-Key, or reboot.
+Your laptop stays protected by **Dell's stock BIOS/EC thermal hardware curves** — ThermSwitch never overrides fan tables, thermal throttling, or power limits. On tray exit or confirmed Windows session end, ThermSwitch briefly attempts to return a verified active G-Mode to Balanced. A busy provider or Windows shutdown can interrupt this step. If the process is force-killed unexpectedly, the last selected factory profile remains active (with Dell's native EC fan ramps still enforcing safe temperatures) until you reopen ThermSwitch, press the hardware G-Key, or reboot.
 </details>
 
 <details>

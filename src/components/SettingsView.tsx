@@ -980,7 +980,7 @@ export function SettingsView({
                     Re-sync profile on Windows 11 Sleep / Wake
                   </span>
                   <span className="mt-0.5 block text-xs text-[#94A3B8]">
-                    Re-applies your active BIOS thermal profile when waking from Modern Standby so Dell&apos;s EC stays in sync.
+                    Reapply the idle policy after wake. ThermSwitch always checks the BIOS, power source and active rules first.
                   </span>
                 </span>
               </label>
@@ -1109,10 +1109,10 @@ export function SettingsView({
               />
               <span>
                 <span className="block text-sm font-medium text-[#F8FAFC]">
-                  Config integrity backup (<span className="font-mono text-xs">apps.json.bak</span>) &amp; tamper recovery
+                  Verify configuration backup (<span className="font-mono text-xs">apps.json.bak</span>)
                 </span>
                 <span className="mt-0.5 block text-xs text-[#94A3B8]">
-                  Stores a SHA-256 verified backup on every save and automatically recovers your rules if <span className="font-mono text-[#CBD5E1]">apps.json</span> is corrupted or tampered with.
+                  Valid local edits refresh the checksum. If the file is invalid at startup, ThermSwitch can use a verified backup without replacing the original.
                 </span>
               </span>
             </label>
@@ -1142,7 +1142,7 @@ export function SettingsView({
             <p className="font-medium text-[#E2E8F0]">Always-On Protections Built Into Every Install</p>
             <ul className="mt-2 space-y-1.5">
               <li>• Startup install-path &amp; binary self-check verifies launch from ACL-locked <span className="font-mono text-[#CBD5E1]">Program Files\ThermSwitch</span>.</li>
-              <li>• Atomic <span className="font-mono text-[#CBD5E1]">apps.json</span> saves with SHA-256 integrity hash, <span className="font-mono text-[#CBD5E1]">apps.json.bak</span> tamper recovery, and 128 KB cap.</li>
+              <li>• Atomic <span className="font-mono text-[#CBD5E1]">apps.json</span> saves with SHA-256 integrity hash, <span className="font-mono text-[#CBD5E1]">apps.json.bak</span> recovery, and 128 KiB cap.</li>
               <li>• Optional exact folder &amp; Authenticode publisher lock prevents spoofed executables from triggering rules.</li>
               <li>• Single-instance mutex, System32-only DLL loading, zero kernel drivers, and verified silent uninstall cleanup (removes the login task and requests Balanced).</li>
             </ul>

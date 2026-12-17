@@ -238,15 +238,17 @@ export function generateCSharpTrayApp(config: AppConfig): string {
       ? `            try
             {
                 _startWatcher = new ManagementEventWatcher(new WqlEventQuery("SELECT * FROM Win32_ProcessStartTrace"));
-                _startWatcher.EventArrived += (s, e) => BeginInvokeSafe(() => EvaluateProcesses(true));
+                _startWatcher.EventArrived += (s, e) => { using (e.NewEvent) BeginInvokeSafe(() => EvaluateProcesses(true)); };
                 _startWatcher.Start();
 
                 _stopWatcher = new ManagementEventWatcher(new WqlEventQuery("SELECT * FROM Win32_ProcessStopTrace"));
-                _stopWatcher.EventArrived += (s, e) => BeginInvokeSafe(() => EvaluateProcesses(true));
+                _stopWatcher.EventArrived += (s, e) => { using (e.NewEvent) BeginInvokeSafe(() => EvaluateProcesses(true)); };
                 _stopWatcher.Start();
             }
             catch
             {
+                DisposeWatcher(ref _startWatcher);
+                DisposeWatcher(ref _stopWatcher);
                 _pollTimer.Interval = ${Math.max(3, settings.pollIntervalSeconds) * 1000};
                 _pollTimer.Start();
             }`
@@ -259,7 +261,7 @@ export function generateCSharpTrayApp(config: AppConfig): string {
 // Hotkeys: Live Overlay + Live G-Mode Picker (RegisterHotKey MOD_NOREPEAT + WH_KEYBOARD_LL + F17/ACPI G-Key).
 // BIOS G-Mode: Calls Dell G15 5511 SetGMode(1/0) + Thermal_Control(0xAB) with read-only Health Check in Settings.
 // UI: WS_EX_COMPOSITED + WM_SETREDRAW zero-tear tab switching, DPI-aware fullscreen scaling, Browse .exe + Publisher Lock.
-// Security: Startup install-path self-check, SHA-256 + apps.json.bak tamper recovery, Authenticode publisher verification.
+// Security: Startup install-path self-check, SHA-256 verified apps.json.bak recovery, Authenticode publisher verification.
 // Safety: Never writes BIOS/NVRAM settings, never locks fan RPM, zero overclocking, zero RGB, zero OEM files, zero telemetry.
 
 using System;
@@ -335,6 +337,9 @@ namespace ThermSwitchG15
 
         [DllImport("user32.dll")]
         private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr handle);
 
         [DllImport("gdi32.dll")]
         private static extern IntPtr CreateRoundRectRgn(int left, int top, int right, int bottom, int widthEllipse, int heightEllipse);
@@ -475,7 +480,7 @@ namespace ThermSwitchG15
             try
             {
                 IntPtr rgn = CreateRoundRectRgn(0, 0, form.Width + 1, form.Height + 1, ellipse, ellipse);
-                if (rgn != IntPtr.Zero) SetWindowRgn(form.Handle, rgn, true);
+                if (rgn != IntPtr.Zero && SetWindowRgn(form.Handle, rgn, true) == 0) DeleteObject(rgn);
             }
             catch { }
         }
@@ -488,7 +493,12 @@ namespace ThermSwitchG15
 
         public static void TrimMemory()
         {
-            try { SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1)); } catch { }
+            try
+            {
+                using (var process = Process.GetCurrentProcess())
+                    SetProcessWorkingSetSize(process.Handle, (IntPtr)(-1), (IntPtr)(-1));
+            }
+            catch { }
         }
 
         public static Color GetPresetAccent(string preset)
@@ -773,19 +783,19 @@ namespace ThermSwitchG15
                 if (!string.IsNullOrEmpty(procName))
                 {
                     var procs = Process.GetProcessesByName(procName);
-                    for (int i = 0; i < procs.Length; i++)
+                    try
                     {
-                        try
+                        foreach (var process in procs)
                         {
-                            string resolved = SecuritySelfCheck.TryGetProcessImagePath(procs[i]);
-                            if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
+                            try
                             {
-                                return resolved;
+                                string resolved = SecuritySelfCheck.TryGetProcessImagePath(process);
+                                if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved)) return resolved;
                             }
+                            catch { }
                         }
-                        catch { }
-                        finally { procs[i].Dispose(); }
                     }
+                    finally { foreach (var process in procs) process.Dispose(); }
                 }
             }
             catch { }
@@ -1467,6 +1477,7 @@ namespace ThermSwitchG15
                 _activePopup = null;
                 _activeList = null;
                 Invalidate();
+                dd.Dispose(); // Also owns the host and popup list.
             };
 
             _activePopup = dd;
@@ -1479,7 +1490,9 @@ namespace ThermSwitchG15
         {
             if (_activePopup != null)
             {
-                try { _activePopup.Close(); } catch { }
+                var popup = _activePopup;
+                try { popup.Close(); } catch { }
+                if (!popup.IsDisposed) popup.Dispose();
                 _activePopup = null;
             }
             _activeList = null;
@@ -2034,7 +2047,7 @@ namespace ThermSwitchG15
                         Verb = "runas",
                         UseShellExecute = true
                     };
-                    Process.Start(psi);
+                    using (Process elevated = Process.Start(psi)) { }
                     return;
                 }
                 catch (Win32Exception)
@@ -2069,7 +2082,8 @@ namespace ThermSwitchG15
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new StandaloneTrayApp(startInTray));
+                using (var app = new StandaloneTrayApp(startInTray))
+                    Application.Run(app);
                 GC.KeepAlive(singleInstance);
             }
         }
@@ -3147,6 +3161,7 @@ namespace ThermSwitchG15
         private static int _getGModeSupport = -1; // -1 = unknown, 0 = not implemented, 1 = supported
         private static int _setGModeSupport = -1; // -1 = unknown, 0 = not implemented, 1 = supported
         private static readonly object _wmiLock = new object();
+        private static volatile bool _closed;
         private static ManagementObject _cachedWmiObj = null;
         private static bool _lastInvokeTransportFault = false;
 
@@ -3161,14 +3176,16 @@ namespace ThermSwitchG15
 
         private static ManagementObject GetOrOpenWmiObjectLocked(bool forceRefresh)
         {
+            if (_closed) return null;
             if (forceRefresh) InvalidateWmiCacheLocked();
             if (_cachedWmiObj != null) return _cachedWmiObj;
 
             try
             {
                 using (var searcher = new ManagementObjectSearcher(BiosWmiNamespace, "SELECT * FROM " + BiosWmiClass))
+                using (var results = searcher.Get())
                 {
-                    foreach (ManagementObject obj in searcher.Get())
+                    foreach (ManagementObject obj in results)
                     {
                         if (_cachedWmiObj == null)
                         {
@@ -3198,6 +3215,7 @@ namespace ThermSwitchG15
 
         public static void DisposeCache()
         {
+            _closed = true;
             ResetWmiCache();
         }
 
@@ -3220,7 +3238,8 @@ namespace ThermSwitchG15
                    msg.IndexOf("invalid method", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        private static bool InvokeAllowlistedRaw(ManagementObject obj, string methodName, uint arg2, out uint result)
+        private static bool InvokeAllowlistedRaw(ManagementObject obj, string methodName, uint arg2,
+            Func<bool> cancelled, out uint result)
         {
             result = 0xFFFFFFFFu;
             _lastInvokeTransportFault = false;
@@ -3250,6 +3269,8 @@ namespace ThermSwitchG15
                             }
                         }
                     }
+                    // Parameter preparation can block. Recheck before dispatch while inputs are still owned.
+                    if (cancelled != null && cancelled()) return false;
                     using (var outParams = obj.InvokeMethod(methodName, inParams, null))
                     {
                         if (outParams != null)
@@ -3287,12 +3308,13 @@ namespace ThermSwitchG15
 
         private static bool InvokeQueryUint(ManagementObject obj, string methodName, uint arg2, out uint result)
         {
-            return InvokeAllowlistedRaw(obj, methodName, arg2, out result);
+            return InvokeAllowlistedRaw(obj, methodName, arg2, null, out result);
         }
 
-        private static bool InvokeControlStatusZero(ManagementObject obj, string methodName, uint arg2, out uint status)
+        private static bool InvokeControlStatusZero(ManagementObject obj, string methodName, uint arg2,
+            Func<bool> cancelled, out uint status)
         {
-            if (!InvokeAllowlistedRaw(obj, methodName, arg2, out status)) return false;
+            if (!InvokeAllowlistedRaw(obj, methodName, arg2, cancelled, out status)) return false;
             if (status != 0u)
             {
                 LastWriteError = methodName + "(0x" + arg2.ToString("X") + ") returned status 0x" + status.ToString("X");
@@ -3379,14 +3401,15 @@ namespace ThermSwitchG15
             return GetGMode() == (mode == 0xAB ? 1 : 0) ? mode : -1;
         }
 
-        public static bool SetGMode(bool enabled)
+        private static bool SetGMode(bool enabled, Func<bool> cancelled)
         {
             lock (_wmiLock)
             {
                 if (_setGModeSupport == 0) return false;
                 var obj = GetOrOpenWmiObjectLocked(false);
                 uint status;
-                if (obj == null || !InvokeControlStatusZero(obj, "SetGMode", enabled ? 1u : 0u, out status))
+                if (obj == null || (cancelled != null && cancelled()) ||
+                    !InvokeControlStatusZero(obj, "SetGMode", enabled ? 1u : 0u, cancelled, out status))
                     return false;
                 _setGModeSupport = 1;
                 return true;
@@ -3406,13 +3429,14 @@ namespace ThermSwitchG15
             }
         }
 
-        private static bool SendThermalCommand(uint modeCode)
+        private static bool SendThermalCommand(uint modeCode, Func<bool> cancelled)
         {
             lock (_wmiLock)
             {
                 var obj = GetOrOpenWmiObjectLocked(false);
                 uint status;
-                return obj != null && InvokeControlStatusZero(obj, "Thermal_Control", (modeCode << 8) | 1u, out status);
+                return obj != null && (cancelled == null || !cancelled()) &&
+                    InvokeControlStatusZero(obj, "Thermal_Control", (modeCode << 8) | 1u, cancelled, out status);
             }
         }
 
@@ -3441,15 +3465,15 @@ namespace ThermSwitchG15
             bool exitG = !enableG && (current == 0xAB || g == 1);
             if (exitG && _setGModeSupport != 0)
             {
-                if (!SetGMode(false) && _setGModeSupport != 0) return false;
+                if (!SetGMode(false, cancelled) && _setGModeSupport != 0) return false;
                 Thread.Sleep(45);
             }
             if (cancelled != null && cancelled()) return false;
-            if (!SendThermalCommand(appliedCode)) return false;
+            if (!SendThermalCommand(appliedCode, cancelled)) return false;
             if (enableG && _setGModeSupport != 0)
             {
                 Thread.Sleep(45);
-                if ((cancelled == null || !cancelled()) && !SetGMode(true) && _setGModeSupport != 0) return false;
+                if ((cancelled == null || !cancelled()) && !SetGMode(true, cancelled) && _setGModeSupport != 0) return false;
             }
 
             // Allow firmware to settle outside the WMI lock. Only reads are repeated.
@@ -3506,7 +3530,7 @@ namespace ThermSwitchG15
             string sensorsText = FormatHexList(DiscoveredSensorIds, "0x" + CpuTempSensorId.ToString("X2") + ",0x" + GpuTempSensorId.ToString("X2"));
             string adminText = SecuritySelfCheck.IsAdministrator() ? "Admin: OK" : "Admin: Missing";
             string pathText = installPathVerified ? "Path: OK" : "Path: Non-ProgramFiles";
-            string cfgText = configRecovered ? "Config: Restored .bak" : "Config: SHA-256 OK";
+            string cfgText = configRecovered ? "Config: Using verified .bak" : "Config: apps.json";
 
             if (!wmiFound)
             {
@@ -4066,7 +4090,6 @@ namespace ThermSwitchG15
 
             _animTimer.Stop();
             if (!Visible) Show();
-            Win11Theme.ApplyPillRegion(this, 24);
             Win11Theme.BringTopMostNoActivate(Handle);
             Invalidate();
             _animTimer.Start();
@@ -4807,7 +4830,7 @@ namespace ThermSwitchG15
             listHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             listHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             listHeader.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-            listHeader.Controls.Add(CreateDockedTitle("Configured Rules (SHA-256 Protected apps.json)"), 0, 0);
+            listHeader.Controls.Add(CreateDockedTitle("Configured Rules (apps.json)"), 0, 0);
 
             var deleteRuleBtn = CreateFlowButton("Remove Selected", 136, 30, false);
             deleteRuleBtn.Click += (s, e) => DeleteSelectedRule();
@@ -5047,7 +5070,7 @@ namespace ThermSwitchG15
             _cmbBatteryFallback.Items.AddRange(new object[] { "Quiet", "Balanced" });
             powerGrid.Controls.Add(WrapLabeledField("Unplugged App Fallback", _cmbBatteryFallback), 1, 1);
 
-            _chkResyncWake = CreateDockedCheck("Re-apply thermal profile automatically after Sleep / Wake");
+            _chkResyncWake = CreateDockedCheck("Reapply idle policy after checking the BIOS on wake");
             _chkResyncWake.Margin = new Padding(0, 4, 10, 4);
             powerGrid.Controls.Add(_chkResyncWake, 0, 2);
 
@@ -5067,7 +5090,7 @@ namespace ThermSwitchG15
             _chkFailSafe.Margin = new Padding(0, 4, 10, 4);
             powerGrid.Controls.Add(_chkFailSafe, 0, 4);
 
-            _chkConfigBackup = CreateDockedCheck("Config backup (.bak) & SHA-256 tamper recovery");
+            _chkConfigBackup = CreateDockedCheck("Config backup (.bak) with SHA-256 verification");
             _chkConfigBackup.Margin = new Padding(0, 4, 0, 4);
             powerGrid.Controls.Add(_chkConfigBackup, 1, 4);
 
@@ -6398,6 +6421,13 @@ namespace ThermSwitchG15
             }
         }
 
+        public void RefreshKeyboardHook()
+        {
+            if (_hookHandle != IntPtr.Zero) UnhookWindowsHookEx(_hookHandle);
+            SetRecordingPaused(_recordingPaused);
+            InstallKeyboardHook();
+        }
+
         private void InstallKeyboardHook()
         {
             try
@@ -6521,8 +6551,17 @@ namespace ThermSwitchG15
             _dispatchUi(() => _onQuickPresetIndex(index));
         }
 
+        public event Action SessionEnded;
+
         protected override void WndProc(ref Message m)
         {
+            // WM_ENDSESSION is final only when wParam is TRUE. A logoff query can be cancelled.
+            if (m.Msg == 0x0016)
+            {
+                if (m.WParam != IntPtr.Zero && SessionEnded != null) SessionEnded();
+                m.Result = IntPtr.Zero;
+                return;
+            }
             if (m.Msg == WM_HOTKEY && !_recordingPaused)
             {
                 int id = m.WParam.ToInt32();
@@ -6566,7 +6605,7 @@ namespace ThermSwitchG15
         private const int MaxAppRules = 256;
         private const bool OverlapProtection = ${settings.overlapProtection ? 'true' : 'false'};
         private const bool TrayQuickAddRunningApps = ${settings.trayQuickAddRunningApps ? 'true' : 'false'};
-        private const bool LockConfigToProgramData = ${settings.lockConfigToProgramData ? 'true' : 'false'};
+        private static readonly bool LockConfigToProgramData = ${settings.lockConfigToProgramData ? 'true' : 'false'};
         private const int CpuFailSafeC = ${FAILSAFE_CPU_TEMP_C};
         private const int GpuFailSafeC = ${FAILSAFE_GPU_TEMP_C};
         private const int TempBoostCpuHysteresisC = ${TEMP_AUTOBOOST_CPU_HYSTERESIS_C};
@@ -6618,7 +6657,10 @@ namespace ThermSwitchG15
         private bool _lockQuietActive = false;
         private int _sensorReadInFlight = 0;
         private long _lastSensorStart, _lastModeCheck;
-        private int _sensorGeneration;
+        private volatile int _sensorGeneration;
+        private bool _suspended, _resumePending;
+        private long _resumeAfter;
+        private bool AutomationBlocked { get { return _isShuttingDown || _suspended || _resumePending; } }
         private readonly object _biosWorkerLock = new object();
         private int _biosApplySeq = 0;
         private string _requestedPreset;
@@ -6751,6 +6793,7 @@ ${ruleEntries}
                 },
                 PostUiAsync,
                 OnRawHardwareKeyFromHook);
+            _hotkeys.SessionEnded += EndWindowsSession;
 
             if (_enableGModeKey)
             {
@@ -6821,7 +6864,7 @@ ${ruleEntries}
             menu.Items.Add(new ToolStripSeparator());
 
             var exitItem = new ToolStripMenuItem("Exit") { Padding = itemPad };
-            exitItem.Click += (s, e) => Shutdown();
+            exitItem.Click += (s, e) => Shutdown(false);
             menu.Items.Add(exitItem);
 
             _currentTrayIcon = Win11Theme.CreateBrandIcon(32, Win11Theme.GetPresetAccent(_activePreset));
@@ -6837,16 +6880,10 @@ ${ruleEntries}
             _showMainEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\\ThermSwitchG15_ShowMain");
             var wakeThread = new Thread(() =>
             {
-                while (!_isShuttingDown)
+                using (_showMainEvent)
                 {
-                    try
-                    {
-                        if (_showMainEvent.WaitOne() && !_isShuttingDown)
-                        {
-                            BeginInvokeSafe(ShowMainWindow);
-                        }
-                    }
-                    catch { break; }
+                    while (!_isShuttingDown && _showMainEvent.WaitOne() && !_isShuttingDown)
+                        BeginInvokeSafe(ShowMainWindow);
                 }
             }) { IsBackground = true };
             wakeThread.Start();
@@ -6891,7 +6928,7 @@ ${ruleEntries}
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             SystemEvents.SessionSwitch += OnSessionSwitch;
 
-${watcherSetup}
+            StartProcessDetection();
             _onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
             EvaluateProcesses();
             if (_pendingPreset == null && SecuritySelfCheck.IsAdministrator())
@@ -6939,7 +6976,7 @@ ${watcherSetup}
 
         private void UpdateSensorPollingCadence()
         {
-            if (_sensorTimer == null) return;
+            if (_sensorTimer == null || AutomationBlocked) return;
             bool uiVisible = (_overlay != null && _overlay.Visible && !_overlay.IsTucked) ||
                              (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible);
             int desired;
@@ -6951,6 +6988,7 @@ ${watcherSetup}
 
         public string RunBiosHealthCheckFromUi()
         {
+            if (AutomationBlocked) return "Waiting for firmware";
             if (_verifyInstallPathOnStartup)
             {
                 _installPathVerified = SecuritySelfCheck.VerifyInstallLocation(out _installPathDetail);
@@ -6960,6 +6998,8 @@ ${watcherSetup}
 
         public void RunBiosHealthCheckAsync(Action<string> onComplete)
         {
+            if (AutomationBlocked) { if (onComplete != null) onComplete("Waiting for firmware"); return; }
+            int generation = _sensorGeneration;
             uint balancedCode = _dellThermalCodes["balanced"];
             bool verifyInstall = _verifyInstallPathOnStartup;
             bool recovered = _configRecoveredFromBackup;
@@ -6973,9 +7013,17 @@ ${watcherSetup}
                 {
                     pathOk = SecuritySelfCheck.VerifyInstallLocation(out pathDetail);
                 }
-                string summary = DellBiosAcpi.RunHealthCheck(balancedCode, pathOk, recovered);
+                if (_isShuttingDown) return;
+                string summary;
+                try { summary = generation == _sensorGeneration ? DellBiosAcpi.RunHealthCheck(balancedCode, pathOk, recovered) : ""; }
+                catch (Exception ex) { summary = "Health check unavailable: " + ex.Message; }
                 BeginInvokeSafe(() =>
                 {
+                    if (generation != _sensorGeneration)
+                    {
+                        if (onComplete != null) onComplete("Power changed. Run health check again.");
+                        return;
+                    }
                     _installPathVerified = pathOk;
                     _installPathDetail = pathDetail;
                     if (onComplete != null) onComplete(summary);
@@ -6986,11 +7034,11 @@ ${watcherSetup}
         public string GetSecurityStatusBadge()
         {
             if (!SecuritySelfCheck.IsAdministrator()) return "[Not Admin - Temps Disabled]";
-            if (_configRecoveredFromBackup) return "[Config Restored .bak]";
+            if (_configRecoveredFromBackup) return "[Using verified .bak]";
             if (_excessConfigRuleCount > 0) return "[Rule Limit Exceeded]";
             if (_rejectedRuleCount > 0) return "[Invalid Rule(s) Disabled]";
             if (_verifyInstallPathOnStartup && !_installPathVerified) return "[Outside Program Files]";
-            return "[Admin OK | Path OK | SHA-256 OK]";
+            return "[Admin OK | Path OK]";
         }
 
         public string GetLastBiosError()
@@ -7062,6 +7110,7 @@ ${watcherSetup}
 
         public void SelectPresetFromUi(string preset, bool showOsdIfHidden)
         {
+            if (AutomationBlocked) return;
             // A manual choice during launch grace belongs to that already visible rule.
             if (_graceRule != null) _lastMatchedRule = _graceRule;
             CancelLaunchGrace();
@@ -7464,8 +7513,7 @@ ${watcherSetup}
             }
             else if (!_enableGModeKey && _dellGKeyWatcher != null)
             {
-                try { _dellGKeyWatcher.Stop(); _dellGKeyWatcher.Dispose(); } catch { }
-                _dellGKeyWatcher = null;
+                DisposeWatcher(ref _dellGKeyWatcher);
             }
             if (_overlayMenuItem != null) _overlayMenuItem.Text = "Toggle Overlay (" + _overlayHotkey + ")";
             if (_gModeMenuItem != null) _gModeMenuItem.Text = "G-Mode (" + FormatGModeLabel() + ")";
@@ -7481,6 +7529,20 @@ ${watcherSetup}
             }
         }
 
+        private static void DisposeWatcher(ref ManagementEventWatcher watcher)
+        {
+            var owned = watcher;
+            watcher = null;
+            if (owned == null) return;
+            try { owned.Stop(); } catch { }
+            try { owned.Dispose(); } catch { }
+        }
+
+        private void StartProcessDetection()
+        {
+${watcherSetup}
+        }
+
         private void StartDellAcpiGKeyWatcher()
         {
             try
@@ -7488,18 +7550,22 @@ ${watcherSetup}
                 var scope = new ManagementScope(@"\\\\.\\root\\wmi");
                 scope.Connect();
                 _dellGKeyWatcher = new ManagementEventWatcher(scope, new WqlEventQuery("SELECT * FROM AWCCWmiEvent"));
-                _dellGKeyWatcher.EventArrived += (s, e) => BeginInvokeSafe(() =>
+                _dellGKeyWatcher.EventArrived += (s, e) =>
                 {
-                    if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible && _mainWindow.IsRecordingGModeHotkey)
+                    using (e.NewEvent) BeginInvokeSafe(() =>
                     {
-                        _mainWindow.OnHardwareKeyDetectedFromHook(0x80u, 0u, "ACPI");
-                        return;
-                    }
-                    ToggleHardwareGModeKey();
-                });
+                        if (s != _dellGKeyWatcher || AutomationBlocked) return;
+                        if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.Visible && _mainWindow.IsRecordingGModeHotkey)
+                        {
+                            _mainWindow.OnHardwareKeyDetectedFromHook(0x80u, 0u, "ACPI");
+                            return;
+                        }
+                        ToggleHardwareGModeKey();
+                    });
+                };
                 _dellGKeyWatcher.Start();
             }
-            catch { }
+            catch { DisposeWatcher(ref _dellGKeyWatcher); }
         }
 
         private void RunStartupBiosSelfCheck()
@@ -7509,7 +7575,14 @@ ${watcherSetup}
 
         private void PopulateRunningAppsMenu(ToolStripMenuItem parentMenu)
         {
-            parentMenu.DropDownItems.Clear();
+            var items = parentMenu.DropDownItems;
+            while (items.Count != 0)
+            {
+                var item = items[items.Count - 1];
+                items.Remove(item);
+                item.Image = null; // Shared bitmap belongs to AppIconCache.
+                item.Dispose();
+            }
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var proc in Process.GetProcesses())
             {
@@ -7689,9 +7762,7 @@ ${watcherSetup}
                     string previous = serialized;
                     if (File.Exists(_appsJsonPath))
                     {
-                        previous = File.ReadAllText(_appsJsonPath, Utf8NoBom);
-                        if (Utf8NoBom.GetByteCount(previous) > MaxConfigBytes ||
-                            !(serializer.DeserializeObject(previous) is Dictionary<string, object>))
+                        if (TryReadVerifiedConfigFile(_appsJsonPath, RequirePrimaryHash(), out previous) == null)
                             return "Not saved. Cannot back up the existing configuration.";
                     }
                     writes.Add(new KeyValuePair<string, byte[]>(bakPath, Utf8NoBom.GetBytes(previous)));
@@ -7779,36 +7850,97 @@ ${watcherSetup}
                 _configWatcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size;
                 _configWatcher.Changed += (s, e) => BeginInvokeSafe(() => { _configReloadDebounce.Stop(); _configReloadDebounce.Start(); });
                 _configWatcher.Created += (s, e) => BeginInvokeSafe(() => { _configReloadDebounce.Stop(); _configReloadDebounce.Start(); });
+                _configWatcher.Renamed += (s, e) => BeginInvokeSafe(() => { _configReloadDebounce.Stop(); _configReloadDebounce.Start(); });
                 _configWatcher.EnableRaisingEvents = true;
-            }
-            catch { }
-        }
-
-        private Dictionary<string, object> TryReadVerifiedConfigFile(string jsonPath, string hashPath, bool enforceHash)
-        {
-            try
-            {
-                if (!File.Exists(jsonPath)) return null;
-                var info = new FileInfo(jsonPath);
-                if (info.Length <= 0 || info.Length > MaxConfigBytes) return null;
-
-                string json = File.ReadAllText(jsonPath, Utf8NoBom);
-                if (enforceHash && File.Exists(hashPath))
-                {
-                    string expectedHash = File.ReadAllText(hashPath, Utf8NoBom).Trim().ToLowerInvariant();
-                    string actualHash = SecuritySelfCheck.ComputeSha256Hex(json);
-                    if (expectedHash.Length == 64 && !string.Equals(expectedHash, actualHash, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return null;
-                    }
-                }
-                var serializer = new JavaScriptSerializer { MaxJsonLength = (int)MaxConfigBytes };
-                return serializer.DeserializeObject(json) as Dictionary<string, object>;
             }
             catch
             {
-                return null;
+                if (_configWatcher != null) _configWatcher.Dispose();
+                _configWatcher = null;
             }
+        }
+
+        private bool RequirePrimaryHash()
+        {
+            // A first-use seed has no metadata yet. Never relax a locked installation on mismatch.
+            return LockConfigToProgramData && _configIntegrityBackup &&
+                (File.Exists(_appsJsonPath + ".sha256") || File.Exists(_appsJsonPath + ".bak"));
+        }
+
+        private static Dictionary<string, object> TryReadVerifiedConfigFile(string path, bool requireHash, out string json)
+        {
+            json = null;
+            try
+            {
+                using (var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (file.Length <= 0 || file.Length > MaxConfigBytes) return null;
+                    using (var reader = new StreamReader(file, new UTF8Encoding(false, true), true))
+                        json = reader.ReadToEnd();
+                }
+                if (Utf8NoBom.GetByteCount(json) > MaxConfigBytes) return null;
+                if (requireHash && !HashMatches(path + ".sha256", SecuritySelfCheck.ComputeSha256Hex(json))) return null;
+                var serializer = new JavaScriptSerializer { MaxJsonLength = (int)MaxConfigBytes };
+                var root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+                if (root == null) return null;
+                object settings, apps;
+                if (root.TryGetValue("settings", out settings) && !(settings is Dictionary<string, object>)) return null;
+                if (!root.TryGetValue("apps", out apps)) return settings == null ? null : root;
+                if (!(apps is object[])) return null;
+                foreach (object entry in (object[])apps)
+                {
+                    var row = entry as Dictionary<string, object>;
+                    if (row == null || string.IsNullOrEmpty(SanitizeExecutable(ReadString(row, "executable", ""))))
+                        return null;
+                }
+                // ParseConfiguredRules still quarantines malformed path restrictions.
+                return root;
+            }
+            catch { return null; }
+        }
+
+        private static bool HashMatches(string path, string hash)
+        {
+            try
+            {
+                return new FileInfo(path).Length <= 256 &&
+                    string.Equals(File.ReadAllText(path, Utf8NoBom).Trim(), hash, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        private Dictionary<string, object> ReadConfigSnapshot(bool startup)
+        {
+            string json;
+            string backup = _appsJsonPath + ".bak";
+            var root = TryReadVerifiedConfigFile(_appsJsonPath, RequirePrimaryHash(), out json);
+            if (root == null)
+            {
+                // A watcher can see an editor mid-save. Keep live rules and never write over the editor.
+                if (!startup || !_configIntegrityBackup) return null;
+                root = TryReadVerifiedConfigFile(backup, true, out json);
+                if (root != null)
+                {
+                    _configRecoveredFromBackup = true;
+                    AppendDiagLog("Using verified apps.json.bak in memory. Original file preserved.");
+                }
+                return root;
+            }
+
+            _configRecoveredFromBackup = false;
+            if (!_configIntegrityBackup) return root;
+            string hash = SecuritySelfCheck.ComputeSha256Hex(json);
+            var writes = new List<KeyValuePair<string, byte[]>>();
+            if (!File.Exists(backup) && !File.Exists(backup + ".sha256"))
+            {
+                writes.Add(new KeyValuePair<string, byte[]>(backup, Utf8NoBom.GetBytes(json)));
+                writes.Add(new KeyValuePair<string, byte[]>(backup + ".sha256", Utf8NoBom.GetBytes(hash)));
+            }
+            if (!HashMatches(_appsJsonPath + ".sha256", hash))
+                writes.Add(new KeyValuePair<string, byte[]>(_appsJsonPath + ".sha256", Utf8NoBom.GetBytes(hash)));
+            if (writes.Count > 0 && CommitConfigFiles(writes).Length != 0)
+                AppendDiagLog("Could not update configuration metadata");
+            return root;
         }
 
         // Only seed on first use. The embedded export includes disabled rules.
@@ -7843,44 +7975,11 @@ ${watcherSetup}
             if (!File.Exists(_appsJsonPath) && !File.Exists(_appsJsonPath + ".bak")) return;
             try
             {
-                string hashPath = _appsJsonPath + ".sha256";
-                string bakPath = _appsJsonPath + ".bak";
-                string bakHashPath = _appsJsonPath + ".bak.sha256";
-
-                Dictionary<string, object> root = TryReadVerifiedConfigFile(_appsJsonPath, hashPath, _configIntegrityBackup);
-                if (root == null && _configIntegrityBackup && File.Exists(bakPath))
+                var root = ReadConfigSnapshot(!evaluateRules);
+                if (root == null)
                 {
-                    // Tamper or corruption detected: recover from verified apps.json.bak
-                    root = TryReadVerifiedConfigFile(bakPath, bakHashPath, true);
-                    if (root != null)
-                    {
-                        try
-                        {
-                            string recoveredJson = File.ReadAllText(bakPath, Utf8NoBom);
-                            File.WriteAllText(_appsJsonPath, recoveredJson, Utf8NoBom);
-                            File.WriteAllText(hashPath, SecuritySelfCheck.ComputeSha256Hex(recoveredJson), Utf8NoBom);
-                            _configRecoveredFromBackup = true;
-                            AppendDiagLog("Recovered apps.json from verified backup");
-                        }
-                        catch { }
-                    }
-                }
-                if (root == null) return;
-
-                if (_configIntegrityBackup && File.Exists(_appsJsonPath) && !File.Exists(hashPath))
-                {
-                    try
-                    {
-                        string currentJson = File.ReadAllText(_appsJsonPath, Utf8NoBom);
-                        string h = SecuritySelfCheck.ComputeSha256Hex(currentJson);
-                        File.WriteAllText(hashPath, h, Utf8NoBom);
-                        if (!File.Exists(bakPath))
-                        {
-                            File.WriteAllText(bakPath, currentJson, Utf8NoBom);
-                            File.WriteAllText(bakHashPath, h, Utf8NoBom);
-                        }
-                    }
-                    catch { }
+                    AppendDiagLog("Configuration unavailable, invalid or unverified. Keeping current rules.");
+                    return;
                 }
 
                 object settingsObj;
@@ -8169,18 +8268,80 @@ ${watcherSetup}
             {
                 BeginInvokeSafe(HandlePowerLineChange);
             }
-            else if (e.Mode == PowerModes.Resume)
+            else if (e.Mode == PowerModes.Suspend || e.Mode == PowerModes.Resume)
             {
-                DellBiosAcpi.ResetWmiCache();
-                BeginInvokeSafe(() =>
-                {
-                    _sensorGeneration++;
-                    _lastSensors = new ThermalSensors();
-                    _lastSensorStart = _lastModeCheck = _tempHotSince = _tempCoolSince = 0;
-                    UpdatePowerSource(SystemInformation.PowerStatus.PowerLineStatus, _resyncOnWake);
-                    RefreshSensors();
-                });
+                bool sleeping = e.Mode == PowerModes.Suspend;
+                BeginInvokeSafe(() => BeginPowerTransition(sleeping));
             }
+        }
+
+        private void CancelPendingWork()
+        {
+            _sensorGeneration++;
+            Interlocked.Increment(ref _biosApplySeq);
+            var completion = _pendingCompletion;
+            _pendingCompletion = null;
+            if (completion != null) completion(false);
+            _pendingPreset = null;
+        }
+
+        private void BeginPowerTransition(bool sleeping)
+        {
+            if (_isShuttingDown) return;
+            _suspended = sleeping;
+            _resumePending = !sleeping;
+            CancelPendingWork();
+            CancelLaunchGrace();
+            _cooldownTimer.Stop();
+            _sensorTimer.Stop();
+            _lastSensors = new ThermalSensors();
+            _activePreset = "unknown";
+            _lastSensorStart = _lastModeCheck = _lastFailure = 0;
+            _lockQuietActive = false;
+            _tempHotSince = _tempCoolSince = 0;
+            _lastBiosError = "Waiting for firmware after sleep";
+            if (!sleeping)
+            {
+                _resumeAfter = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+                _sensorTimer.Interval = 1000;
+                _sensorTimer.Start();
+                UpdateTrayMenuChecks();
+                UpdateTrayIconBadge();
+                UpdateTrayTooltip();
+                if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);
+                PushLiveUiUpdate();
+            }
+        }
+
+        private void RefreshWakeSubscriptions()
+        {
+            _pollTimer.Stop();
+            DisposeWatcher(ref _startWatcher);
+            DisposeWatcher(ref _stopWatcher);
+            DisposeWatcher(ref _dellGKeyWatcher);
+            StartProcessDetection();
+            _hotkeys.RefreshKeyboardHook();
+            ApplyHotkeysLive();
+        }
+
+        private bool FinishResume(int mode, PowerLineStatus power)
+        {
+            if (mode < 0 || power == PowerLineStatus.Unknown) return false;
+            ReconcileMode(mode);
+            // A valid unlisted profile remains unconfirmed but must not disable the hotkeys.
+            RefreshWakeSubscriptions();
+            _resumePending = false;
+            if (_activePreset != "unknown") _lastBiosError = "";
+            bool changed = _onBattery != (power == PowerLineStatus.Offline);
+            _onBattery = power == PowerLineStatus.Offline;
+            if (BatteryGuardActive || !_tempAutoBoostEnabled || _activePreset != _tempAutoBoostPreset)
+                ResetTempAutoBoostState();
+            UpdateSensorPollingCadence();
+            if (!_paused)
+                EvaluateProcesses(true, _resyncOnWake || changed || BatteryGuardActive || _manualPreset != null || _exitChoice != null);
+            else if (BatteryGuardActive)
+                ApplyPreset(EffectivePreset, false, false);
+            return true;
         }
 
         private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
@@ -8221,7 +8382,7 @@ ${watcherSetup}
 
         private void EvaluateLockScreenAutoQuiet(ThermalSensors reading)
         {
-            if (UpdateLockQuiet(reading)) ApplyCurrentProfile(false);
+            if (!AutomationBlocked && UpdateLockQuiet(reading)) ApplyCurrentProfile(false);
         }
 
         private void HandlePowerLineChange()
@@ -8231,7 +8392,7 @@ ${watcherSetup}
 
         private void UpdatePowerSource(PowerLineStatus status, bool resync)
         {
-            if (_isShuttingDown) return;
+            if (AutomationBlocked) return;
             bool changed = status != PowerLineStatus.Unknown && _onBattery != (status == PowerLineStatus.Offline);
             if (changed) _onBattery = status == PowerLineStatus.Offline;
             if (!resync && (!changed || (!_instantAcPowerReaction && !_skipOnBattery))) return;
@@ -8247,7 +8408,7 @@ ${watcherSetup}
 
         private void RecheckSettings(string previousIdle, bool previousGuard)
         {
-            if (_isShuttingDown) return;
+            if (AutomationBlocked) return;
             bool refresh = previousIdle != IdlePreset || previousGuard != BatteryGuardActive ||
                 (_tempAutoBoostActive && !_tempAutoBoostEnabled) || (_lockQuietActive && !_lockScreenAutoQuiet);
             if (!_autoRevertOnExit) { _cooldownTimer.Stop(); _exitChoice = null; }
@@ -8276,7 +8437,7 @@ ${watcherSetup}
             {
                 if (_uiDispatcher != null && !_uiDispatcher.IsDisposed && _uiDispatcher.IsHandleCreated)
                 {
-                    _uiDispatcher.BeginInvoke(action);
+                    _uiDispatcher.BeginInvoke(new Action(() => { if (!_isShuttingDown) action(); }));
                 }
             }
             catch { }
@@ -8289,7 +8450,7 @@ ${watcherSetup}
             {
                 if (_uiDispatcher != null && !_uiDispatcher.IsDisposed && _uiDispatcher.IsHandleCreated)
                 {
-                    if (_uiDispatcher.InvokeRequired) _uiDispatcher.BeginInvoke(action);
+                    if (_uiDispatcher.InvokeRequired) _uiDispatcher.BeginInvoke(new Action(() => { if (!_isShuttingDown) action(); }));
                     else action();
                 }
             }
@@ -8298,6 +8459,7 @@ ${watcherSetup}
 
         private void ToggleHardwareGModeKey()
         {
+            if (AutomationBlocked) return;
             long now = Environment.TickCount & Int32.MaxValue;
             if (Math.Abs(now - _lastGModeToggleTick) < 650) return;
             _lastGModeToggleTick = now;
@@ -8351,8 +8513,10 @@ ${watcherSetup}
 
         private void RefreshSensors()
         {
-            if (_isShuttingDown) return;
+            if (_isShuttingDown || _suspended) return;
             long now = Stopwatch.GetTimestamp();
+            bool waking = _resumePending;
+            if (waking && now < _resumeAfter) return;
             if (now - _lastSensorStart < Stopwatch.Frequency) return;
             if (Interlocked.CompareExchange(ref _sensorReadInFlight, 1, 0) != 0)
             {
@@ -8369,22 +8533,49 @@ ${watcherSetup}
                 _tempHotSince = _tempCoolSince = 0;
             _lastSensorStart = now;
             int generation = _sensorGeneration, sequence = _biosApplySeq;
-            bool checkMode = _pendingPreset == null && now - _lastModeCheck >= 30 * Stopwatch.Frequency;
+            if (waking && _resumeAfter != 0)
+            {
+                _resumeAfter = 0;
+                _sensorTimer.Interval = 5000; // use normal idle cadence if the provider is still unavailable
+            }
+            bool checkMode = waking || (_pendingPreset == null && now - _lastModeCheck >= 30 * Stopwatch.Frequency);
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 ThermalSensors reading = new ThermalSensors();
                 int mode = -1;
                 try
                 {
-                    reading = DellBiosAcpi.ReadSensors();
-                    if (checkMode) mode = DellBiosAcpi.ReadObservedProfile();
+                    if (waking)
+                    {
+                        // Drain any pre-sleep write before opening a fresh WMI instance.
+                        lock (_biosWorkerLock)
+                        {
+                            if (!_isShuttingDown && generation == _sensorGeneration)
+                                DellBiosAcpi.ResetWmiCache();
+                        }
+                    }
+                    if (!_isShuttingDown && generation == _sensorGeneration)
+                        reading = DellBiosAcpi.ReadSensors();
+                    if (checkMode && !_isShuttingDown && generation == _sensorGeneration)
+                        mode = DellBiosAcpi.ReadObservedProfile();
                 }
                 catch { }
                 BeginInvokeSafe(() =>
                 {
                     Interlocked.Exchange(ref _sensorReadInFlight, 0);
                     if (_isShuttingDown || generation != _sensorGeneration) return;
-                    if (checkMode && sequence == _biosApplySeq && _pendingPreset == null)
+                    if (waking)
+                    {
+                        _lastSensors = reading;
+                        _lastModeCheck = now;
+                        if (!FinishResume(mode, SystemInformation.PowerStatus.PowerLineStatus))
+                        {
+                            PushLiveUiUpdate();
+                            UpdateTrayTooltip();
+                            return;
+                        }
+                    }
+                    else if (checkMode && sequence == _biosApplySeq && _pendingPreset == null)
                     {
                         _lastModeCheck = now;
                         ReconcileMode(mode);
@@ -8563,7 +8754,7 @@ ${watcherSetup}
 
         private void EvaluateProcesses(bool allowLaunchGrace, bool refresh = false, bool resync = false)
         {
-            if (_isShuttingDown || _paused) return;
+            if (AutomationBlocked || _paused) return;
             AppRuleConfig chosen = FindWinningRule();
             bool changed = !SameRule(_lastMatchedRule, chosen);
             if (chosen != null)
@@ -8676,7 +8867,7 @@ ${watcherSetup}
                 preset = "balanced";
             }
 
-            if (_isShuttingDown)
+            if (AutomationBlocked)
             {
                 if (onCompleted != null) onCompleted(false);
                 return false;
@@ -8811,54 +9002,79 @@ ${watcherSetup}
             _trayIcon.Text = text.Length <= 63 ? text : text.Substring(0, 63);
         }
 
-        private void Shutdown()
+        private void EndWindowsSession() { Shutdown(true); }
+
+        private void Shutdown(bool windowsEnding)
         {
+            if (_isShuttingDown) return;
+            bool checkGMode = !_suspended && !_resumePending &&
+                (_activePreset == "g_mode" || _pendingPreset == "g_mode");
             _isShuttingDown = true;
-            Interlocked.Increment(ref _biosApplySeq);
-            if (_pendingCompletion != null) _pendingCompletion(false);
-            _pendingCompletion = null;
-            try { _showMainEvent.Set(); } catch { }
+            CancelPendingWork();
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             SystemEvents.SessionSwitch -= OnSessionSwitch;
-            _pollTimer.Stop();
-            _sensorTimer.Stop();
-            CancelLaunchGrace();
-            _cooldownTimer.Stop();
-            _configReloadDebounce.Stop();
+            _hotkeys.SessionEnded -= EndWindowsSession;
+            try { _showMainEvent.Set(); } catch (ObjectDisposedException) { }
+
+            // WMI cancellation and even a read can block inside the provider. Never join it indefinitely.
+            int budget = windowsEnding ? 800 : 2000;
+            var elapsed = Stopwatch.StartNew();
+            int finished = 0;
+            Func<bool> expired = () => Volatile.Read(ref finished) != 0 || elapsed.ElapsedMilliseconds >= budget;
+            var cleanup = System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    if (checkGMode && Monitor.TryEnter(_biosWorkerLock, 250))
+                    {
+                        try
+                        {
+                            if (!expired() && DellBiosAcpi.ReadObservedProfile() == 0xAB && !expired())
+                                DellBiosAcpi.ApplyProfileVerified("balanced", _dellThermalCodes["balanced"], expired);
+                        }
+                        finally { Monitor.Exit(_biosWorkerLock); }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    DellBiosAcpi.DisposeCache();
+                    DisposeWatcher(ref _startWatcher);
+                    DisposeWatcher(ref _stopWatcher);
+                    DisposeWatcher(ref _dellGKeyWatcher);
+                }
+            });
+
             _pollTimer.Dispose();
             _sensorTimer.Dispose();
             _launchGraceTimer.Dispose();
             _cooldownTimer.Dispose();
             _configReloadDebounce.Dispose();
             if (_configWatcher != null) _configWatcher.Dispose();
-            if (_startWatcher != null) _startWatcher.Dispose();
-            if (_stopWatcher != null) _stopWatcher.Dispose();
-            if (_dellGKeyWatcher != null) _dellGKeyWatcher.Dispose();
             if (_mainWindow != null && !_mainWindow.IsDisposed)
             {
                 _mainWindow.AllowFinalClose();
-                _mainWindow.Close();
                 _mainWindow.Dispose();
             }
-            _showMainEvent.Dispose();
             _hotkeys.Dispose();
             _osdToast.Dispose();
             _overlay.Dispose();
             _uiDispatcher.Dispose();
-            lock (_biosWorkerLock)
-            {
-                if (_activePreset == "g_mode" || _pendingPreset == "g_mode")
-                {
-                    if (DellBiosAcpi.GetCurrentThermalProfile() == 0xAB)
-                        DellBiosAcpi.ApplyProfileVerified("balanced", _dellThermalCodes["balanced"]);
-                }
-                DellBiosAcpi.DisposeCache();
-            }
-            AppIconCache.DisposeAll();
             _trayIcon.Visible = false;
+            if (_trayIcon.ContextMenuStrip != null) _trayIcon.ContextMenuStrip.Dispose();
             _trayIcon.Dispose();
             if (_currentTrayIcon != null) _currentTrayIcon.Dispose();
-            Application.Exit();
+            AppIconCache.DisposeAll();
+            try { cleanup.Wait(Math.Max(0, budget - (int)elapsed.ElapsedMilliseconds)); }
+            catch (AggregateException) { }
+            finally { Volatile.Write(ref finished, 1); }
+            ExitThread();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && !_isShuttingDown) Shutdown(true);
+            base.Dispose(disposing);
         }
     }
 }

@@ -140,7 +140,7 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(cs.includes('(!_overlay.Visible || _overlay.IsTucked)'));
   assert.ok(cs.includes('| Fans: " + fansText + " | Sensors: " + sensorsText'));
   assert.ok(cs.includes('unchecked((uint)Convert.ToInt64(pd.Value))'));
-  assert.ok(cs.includes('public static bool SetGMode(bool enabled)'));
+  assert.ok(cs.includes('private static bool SetGMode(bool enabled, Func<bool> cancelled)'));
   assert.ok(cs.includes('public static int GetGMode()'));
   assert.ok(cs.includes('public static bool ApplyProfileVerified(string preset, uint appliedCode'));
   assert.ok(cs.includes('private void PostUiAsync(Action action)'));
@@ -503,7 +503,7 @@ test('C# app includes assembly metadata, cached G-Mode support probing, UTF-8 no
   assert.ok(cs.includes('if (_getGModeSupport == 0) return -1;'));
   assert.ok(cs.includes('if (IsMethodNotImplementedException(ex))'));
   assert.ok(cs.includes('private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);'));
-  assert.ok(cs.includes('File.ReadAllText(_appsJsonPath, Utf8NoBom)'));
+  assert.ok(cs.includes('new StreamReader(file, new UTF8Encoding(false, true), true)'));
   assert.ok(cs.includes('byte[] bytes = Utf8NoBom.GetBytes(serialized)'));
   assert.ok(cs.includes('File.WriteAllBytes(stage, entry.Value)'));
   assert.ok(cs.includes('private const long MaxDiagLogBytes = 65536;'));
@@ -959,6 +959,36 @@ class TestDriver {
         Require((string)addRule.Invoke(appStub, addition) == "", "H1: retry failed");
         reload.Invoke(appStub, null);
         Require(((IList)rulesField.GetValue(appStub)).Count == 2, "H1: retry did not persist");
+
+        // Phase 4: manual edits may change a local hash but never rewrite the user's JSON or the good backup.
+        var readSnapshot = trayCtxType.GetMethod("ReadConfigSnapshot", instBf);
+        var strictRead = trayCtxType.GetMethod("TryReadVerifiedConfigFile", bf);
+        string edited = ser.Serialize(new { apps = new[] { new { executable = "local-edit.exe", enabled = true } } });
+        string backupText = File.ReadAllText(bigJsonPath + ".bak");
+        string baselineHash = File.ReadAllText(bigJsonPath + ".sha256");
+        File.WriteAllText(bigJsonPath, edited, new System.Text.UTF8Encoding(true));
+        Require(strictRead.Invoke(null, new object[] { bigJsonPath, true, null }) == null, "Locked hash mismatch accepted");
+        reload.Invoke(appStub, null);
+        var localRows = (IList)rulesField.GetValue(appStub);
+        Require(localRows.Count == 1 && (string)ruleType.GetField("Executable").GetValue(localRows[0]) == "local-edit.exe",
+            "Valid local edit was rejected");
+        Require(File.ReadAllText(bigJsonPath) == edited && File.ReadAllText(bigJsonPath + ".bak") == backupText &&
+            File.ReadAllText(bigJsonPath + ".sha256") != baselineHash, "Edit or backup overwritten, or checksum stale");
+        Require(strictRead.Invoke(null, new object[] { bigJsonPath, true, null }) != null, "Refreshed hash invalid");
+        string editHash = File.ReadAllText(bigJsonPath + ".sha256");
+        foreach (string bad in new[] { "{", "{}", ser.Serialize(new { apps = "broken" }), ser.Serialize(new { apps = new[] { 2 } }), edited + new string(' ', 131072) }) {
+            File.WriteAllText(bigJsonPath, bad);
+            reload.Invoke(appStub, null);
+            Require(Object.ReferenceEquals(localRows, rulesField.GetValue(appStub)), "Partial save changed live rules");
+            Require(readSnapshot.Invoke(appStub, new object[] { true }) != null &&
+                (bool)trayCtxType.GetField("_configRecoveredFromBackup", instBf).GetValue(appStub), "Backup not used on startup");
+            Require(File.ReadAllText(bigJsonPath) == bad && File.ReadAllText(bigJsonPath + ".sha256") == editHash &&
+                File.ReadAllText(bigJsonPath + ".bak") == backupText, "Corruption was blessed or overwritten");
+        }
+        File.WriteAllText(bigJsonPath + ".bak.sha256", "bad");
+        Require(readSnapshot.Invoke(appStub, new object[] { true }) == null, "Invalid backup metadata accepted");
+        File.Delete(bigJsonPath + ".bak.sha256");
+        Require(readSnapshot.Invoke(appStub, new object[] { true }) == null, "Missing backup metadata accepted");
 
         // G4 end-to-end: Browser stored config -> loadStoredConfig -> generateAppsJsonConfig -> native C# ParseConfiguredRules
         if (args.Length > 2 && File.Exists(args[2])) {

@@ -29,22 +29,49 @@ using System.Diagnostics;
 using System.Threading;
 using Bios = DellBiosAcpi;
 ${part('struct SensorSample', 'static class WindowsPowerOverlay')}
-class ManagementObject {}
+// Substitute the provider only. Exercise the generated parameter setup, dispatch and disposal.
+class PropertyData {
+    public string Name;
+    public uint Value;
+}
+class Parameters : IDisposable {
+    public static int live;
+    public PropertyData[] Properties;
+    public Parameters(string name, uint value) {
+        Properties = new[] { new PropertyData { Name = name, Value = value } };
+        live++;
+    }
+    public uint this[string key] { set { Properties[0].Value = value; } }
+    public void Dispose() { live--; }
+}
+class ManagementObject {
+    public static Action<string> preparing = name => {};
+    public static Exception unexpected;
+    public Parameters GetMethodParameters(string method) {
+        var input = new Parameters("arg2", 0);
+        preparing(method);
+        return input;
+    }
+    public Parameters InvokeMethod(string method, Parameters input, object options) {
+        int value;
+        try { value = Bios.Invoke(method, input.Properties[0].Value); }
+        catch (Exception ex) { unexpected = ex; throw; }
+        if (value == -3) throw new NotImplementedException();
+        if (value == -2) throw new InvalidOperationException("transport");
+        return new Parameters("argr", unchecked((uint)value));
+    }
+}
 ${part('static class DellBiosAcpi', 'private static ManagementObject _cachedWmiObj')}
+    public static int resets, disposals;
+    public static void ResetWmiCache() { resets++; }
+    public static void DisposeCache() { disposals++; }
     private static bool _lastInvokeTransportFault;
     static ManagementObject GetOrOpenWmiObjectLocked(bool force) { return new ManagementObject(); }
     public static Func<string,uint,int> Invoke;
-    private static bool InvokeAllowlistedRaw(ManagementObject obj, string methodName, uint arg, out uint result)
-    {
-        int value = Invoke(methodName, arg);
-        if (value == -3 && methodName == "GetGMode") _getGModeSupport = 0;
-        if (value == -3 && methodName == "SetGMode") _setGModeSupport = 0;
-        _lastInvokeTransportFault = value == -2;
-        result = unchecked((uint)value);
-        return value >= 0;
-    }
+    static bool IsMethodNotImplementedException(Exception ex) { return ex is NotImplementedException; }
+    static void InvalidateWmiCacheLocked() { resets++; }
     public static Action<int> Delay = ms => {};
-${part('private static bool InvokeQueryUint', 'private static string FormatHexList').replaceAll('Thread.Sleep(', 'Delay(')}
+${part('private static bool InvokeAllowlistedRaw', 'private static string FormatHexList').replaceAll('Thread.Sleep(', 'Delay(')}
 ${part('private static SensorSample QueryThermalInfo', 'sealed class DarkGameOverlay')}
 enum PowerLineStatus { Online, Offline, Unknown }
 class FakeTimer {
@@ -69,7 +96,43 @@ class Driver {
     FakeTimer _launchGraceTimer = new FakeTimer(), _cooldownTimer = new FakeTimer();
     AppRuleConfig winner;
     AppRuleConfig FindWinningRule() { return winner; }
-    void RefreshSensors() {}
+    void RefreshSensors() {} // User actions in the non-lifecycle scenarios do not advance the clock.
+    FakeTimer _sensorTimer = new FakeTimer();
+    PowerLineStatus power = PowerLineStatus.Online;
+    int subscriptions;
+    long nowTicks;
+    void RefreshWakeSubscriptions() { subscriptions++; }
+    void UpdateTrayMenuChecks() {}
+    void UpdateTrayIconBadge() {}
+    void UpdateTrayTooltip() {}
+    void AppendDiagLog(string msg) {}
+    class Overlay { public bool Visible; public void UpdateView(string p, ThermalSensors t) {} }
+    Overlay _overlay = new Overlay();
+    ${part('private void CancelPendingWork()', 'private void RefreshWakeSubscriptions()')}
+    ${part('private bool FinishResume(', 'private void OnSessionSwitch(')}
+    ${part('private void RefreshSensors()', 'private void EvaluateTempAutoBoostOnSensors(')
+      .replace('RefreshSensors()', 'Poll()').replace('ThreadPool.QueueUserWorkItem', 'jobs.Enqueue')
+      .replace('long now = Stopwatch.GetTimestamp()', 'long now = nowTicks')
+      .replace('SystemInformation.PowerStatus.PowerLineStatus', 'power')}
+    // Exercise the actual shutdown decision, worker and bounded wait without any Windows objects.
+    class ManagementEventWatcher {
+        public static int disposed;
+        public void Stop() { throw new InvalidOperationException("disconnected"); }
+        public void Dispose() { disposed++; }
+    }
+    ManagementEventWatcher _startWatcher = new ManagementEventWatcher(), _stopWatcher = new ManagementEventWatcher(),
+        _dellGKeyWatcher = new ManagementEventWatcher();
+    ${part('private static void DisposeWatcher(', 'private void StartProcessDetection()')}
+    ${part('private void Shutdown(bool windowsEnding)', 'SystemEvents.PowerModeChanged -=')}
+    ${part('// WMI cancellation and even a read', '_pollTimer.Dispose();')}
+    ${part('try { cleanup.Wait(', 'ExitThread();')}
+    }
+    class Msg { public int MsgId = 0x16; public IntPtr WParam, Result; }
+    void SessionMessage(bool confirmed) {
+        Action SessionEnded = () => Shutdown(true);
+        var m = new Msg { WParam = new IntPtr(confirmed ? 1 : 0) };
+        ${part('if (m.Msg == 0x0016)', 'if (m.Msg == WM_HOTKEY').replace('m.Msg', 'm.MsgId')}
+    }
     long _lastGModeToggleTick;
     bool _showGModeOsdToast;
     class Toast { public void ShowToast(string title,string detail,bool g) {} }
@@ -183,6 +246,31 @@ class Driver {
         Bios.Invoke = (name,arg) => name == "GetGMode" || name == "SetGMode" ? 0 : Respond(name,arg);
         Check(!Bios.ApplyProfileVerified("g_mode",0xAB), "contradictory G state");
         Check(Bios.ReadObservedProfile() == -1 && writes == 3, "drift check accepted contradictory state");
+    }
+    void CancelDuringPreparation() {
+        bool cancelled = false;
+        var controls = new List<string>();
+        Bios.Invoke = (name,arg) => {
+            if (name == "Thermal_Information") return mode;
+            if (name == "GetGMode") return mode == 0xAB ? 1 : 0;
+            controls.Add(name);
+            return status;
+        };
+        ManagementObject.preparing = name => { if (name == "Thermal_Control") cancelled = true; };
+        bool ok = Bios.ApplyProfileVerified("g_mode",0xAB,() => cancelled);
+        Check(cancelled && !ok && controls.Count == 0, "thermal control issued after cancellation");
+        ManagementObject.preparing = name => { if (name == "SetGMode") cancelled = true; };
+        cancelled = false;
+        ok = Bios.ApplyProfileVerified("g_mode",0xAB,() => cancelled);
+        Check(cancelled && !ok && String.Join(",",controls) == "Thermal_Control", "G enable issued or thermal command replayed");
+        cancelled = false; mode = 0xAB; controls.Clear();
+        ok = Bios.ApplyProfileVerified("balanced",0xA0,() => cancelled);
+        Check(cancelled && !ok && controls.Count == 0, "G disable or following control issued");
+        Check(Parameters.live == 0 && Bios.resets == 0, "cancel leaked parameters or invalidated WMI");
+        ManagementObject.preparing = name => {};
+        status = -2; mode = 0xA0;
+        Check(!Bios.ApplyProfileVerified("quiet",0xA3) && controls.Count == 1 &&
+              Parameters.live == 0 && Bios.resets == 1, "failed dispatch leaked or replayed");
     }
     void Requests() {
         Bios.Invoke = Respond;
@@ -369,6 +457,83 @@ class Driver {
         winner = null; EvaluateProcesses(); Expect("quiet");
         Check(_lastMatchedRule == null, "disabled auto revert retained obsolete winner");
     }
+    void Resume() {
+        Setup();
+        Bios.Invoke = (name,arg) => name == "Thermal_Information" && arg != 11 ? 40 : Respond(name,arg);
+        _resyncOnWake = false;
+        _lastSensors.Cpu = new SensorSample(99,Stopwatch.GetTimestamp());
+        _tempCoolSince = _tempHotSince = 100;
+        int cancelled = 0;
+        ApplyPreset("performance",true,false,ok => { if (!ok) cancelled++; });
+        BeginPowerTransition(true);
+        Run();
+        Check(cancelled == 1 && writes == 0 && !_sensorTimer.Enabled && _lastSensors.CpuTempC < 0 &&
+            _activePreset == "unknown" && _tempCoolSince == 0 && _tempHotSince == 0, "suspend left stale state");
+        BeginPowerTransition(false);
+        nowTicks = _resumeAfter - 1;
+        winner = new AppRuleConfig();
+        EvaluateProcesses(); Poll();
+        Check(jobs.Count == 0 && AutomationBlocked, "early automation");
+        nowTicks++; mode = -1; Poll(); Run();
+        Check(AutomationBlocked && writes == 0 && jobs.Count == 0 && _sensorTimer.Interval == 5000, "failed readback");
+        nowTicks += 5 * Stopwatch.Frequency; mode = 0xA3; power = PowerLineStatus.Offline;
+        Poll(); Run();
+        Check(!AutomationBlocked && _activePreset == "quiet" && _pendingPreset == "balanced" &&
+            _lastSensors.CpuTempC == 40 && Bios.resets == 2 && subscriptions == 1, "resume ignored current power or app");
+        Expect("balanced");
+    }
+    void ResumeAgain() {
+        Setup();
+        SelectPresetFromUi("quiet",false); Expect("quiet");
+        BeginPowerTransition(false);
+        nowTicks = _resumeAfter; Poll();
+        BeginPowerTransition(true); BeginPowerTransition(false); Run();
+        Check(AutomationBlocked && subscriptions == 0 && _lastSensors.CpuTempC < 0, "old poll released new wake");
+        Bios.Invoke = (name,arg) => name == "Thermal_Information" && arg != 11 ? 40 : Respond(name,arg);
+        nowTicks = _resumeAfter; Poll(); Run();
+        Check(!AutomationBlocked && _manualPreset == "quiet" && writes == 1 && jobs.Count == 0, "repeated resume wrote again");
+    }
+    void EndSession() {
+        Setup();
+        SessionMessage(false);
+        Check(!_isShuttingDown, "cancelled logoff");
+        mode = 0xAB; _activePreset = "g_mode";
+        ApplyPreset("performance",true,false);
+        SessionMessage(true); Run(); SessionMessage(true);
+        Check(_isShuttingDown && writes == 1 && mode == 0xA0 && Bios.disposals == 1 &&
+            ManagementEventWatcher.disposed == 3 && _startWatcher == null && _stopWatcher == null && _dellGKeyWatcher == null, "session cleanup or pending work");
+        Check(!ApplyPreset("g_mode",true,false) && jobs.Count == 0, "post-shutdown request");
+    }
+    void Stall() {
+        Setup();
+        _activePreset = "g_mode";
+        var gate = new ManualResetEventSlim(false);
+        Bios.Invoke = (name,arg) => {
+            if (name == "Thermal_Control" || name == "SetGMode") writes++;
+            gate.Wait(4000); return 0xAB;
+        };
+        var sw = Stopwatch.StartNew();
+        Shutdown(true);
+        gate.Set();
+        Check(sw.ElapsedMilliseconds < 2500, "shutdown waited for stalled firmware");
+        Check(SpinWait.SpinUntil(() => Bios.disposals == 1, 1500) && writes == 0, "late cleanup");
+    }
+    class Handle {
+        public int disposals;
+        public void Dispose() { disposals++; }
+    }
+    string Lookup(Handle[] procs) {
+        ${part('var procs = Process.GetProcessesByName(procName);', '\n                }\n            }\n            catch')
+          .replace('var procs = Process.GetProcessesByName(procName);', '')
+          .replace('SecuritySelfCheck.TryGetProcessImagePath(process)', '"first"')
+          .replace('File.Exists(resolved)', 'true')}
+        return null;
+    }
+    void Handles() {
+        var procs = new [] {new Handle(), new Handle(), new Handle()};
+        Check(Lookup(procs) == "first", "lookup");
+        foreach (var p in procs) Check(p.disposals == 1, "early return leaked process");
+    }
     static void Main(string[] args) {
         var d = new Driver();
         switch (args[0]) {
@@ -377,6 +542,7 @@ class Driver {
             case "probe": d.Probe(); break;
             case "verification": d.Verify(); break;
             case "g-mode": d.GameMode(); break;
+            case "parameter cancellation": d.CancelDuringPreparation(); break;
             case "requests": d.Requests(); break;
             case "manual": d.Manual(); break;
             case "battery": d.Battery(); break;
@@ -386,8 +552,14 @@ class Driver {
             case "boost": d.Boost(); break;
             case "grace and G-key": d.GraceAndGKey(); break;
             case "exit choices": d.ExitChoices(); break;
+            case "handles": d.Handles(); break;
+            case "resume": d.Resume(); break;
+            case "repeated resume": d.ResumeAgain(); break;
+            case "session end": d.EndSession(); break;
+            case "stalled shutdown": d.Stall(); break;
             default: throw new Exception();
         }
+        if (ManagementObject.unexpected != null) throw ManagementObject.unexpected;
     }
 }`;
 }
@@ -403,8 +575,9 @@ before(() => {
 });
 after(() => { if (dir) fs.rmSync(dir, { recursive: true, force: true }); });
 
-for (const scenario of ['sensors', 'cooling', 'probe', 'verification', 'g-mode', 'requests',
-  'manual', 'battery', 'locks', 'timers', 'guards', 'boost', 'grace and G-key', 'exit choices']) {
+for (const scenario of ['sensors', 'cooling', 'probe', 'verification', 'g-mode', 'requests', 'parameter cancellation',
+  'manual', 'battery', 'locks', 'timers', 'guards', 'boost', 'grace and G-key', 'exit choices',
+  'handles', 'resume', 'repeated resume', 'session end', 'stalled shutdown']) {
   test('Generated C# with simulated WMI - ' + scenario, { skip: !windows }, () => {
     execFileSync(path.join(dir, 'driver.exe'), [scenario], { timeout: 10000 });
   });
