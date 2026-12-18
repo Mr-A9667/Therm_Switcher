@@ -16,12 +16,12 @@ function harness() {
     assert.ok(i >= 0 && j > i, start);
     return cs.slice(i, j);
   }
-  assert.match(cs, /LoadExternalConfig\(false\);[\s\S]*?RunStartupBiosSelfCheck\(\);[\s\S]*?EvaluateProcesses\(\);/);
+  assert.match(cs, /LoadExternalConfig\(false\);[\s\S]*?RunStartupBiosSelfCheck\(\);[\s\S]*?EvaluateProcesses\(true, reason: "startup"\);/);
   assert.ok(cs.includes('if (evaluateRules) RecheckSettings(previousIdle, previousGuard);'));
   const apply = part('private bool ApplyPreset(string preset, bool forceBiosWrite, bool showOsdIfHidden, Action', 'private void UpdateTrayMenuChecks')
     .replace('ThreadPool.QueueUserWorkItem', 'jobs.Enqueue')
-    .replace(/UpdateTrayMenuChecks\(\);[\s\S]*?return;\s*}/, 'return; }')
-    .replace(/AppendDiagLog\("BIOS switch ->[\s\S]*?UpdateTrayTooltip\(\);/, '');
+    .replace(/if \(_showGModeOsdToast\)[\s\S]*?PushLiveUiUpdate\(\);/, '')
+    .replace(/if \(_syncWindowsPowerMode\)[\s\S]*?UpdateTrayTooltip\(\);/, '');
   return `
 using System;
 using System.Collections.Generic;
@@ -71,7 +71,11 @@ ${part('static class DellBiosAcpi', 'private static ManagementObject _cachedWmiO
     static bool IsMethodNotImplementedException(Exception ex) { return ex is NotImplementedException; }
     static void InvalidateWmiCacheLocked() { resets++; }
     public static Action<int> Delay = ms => {};
-${part('private static bool InvokeAllowlistedRaw', 'private static string FormatHexList').replaceAll('Thread.Sleep(', 'Delay(')}
+    public static bool g15 = true;
+    static class SecuritySelfCheck { public static bool IsAdministrator() { return true; } }
+${part('private static bool InvokeAllowlistedRaw', 'private static SensorSample QueryThermalInfo')
+    .replaceAll('Thread.Sleep(', 'Delay(')
+    .replace(/Microsoft\.Win32\.Registry\.GetValue\([\s\S]*?\) as string/, '(g15 ? "Dell G15 5511" : "Other")')}
 ${part('private static SensorSample QueryThermalInfo', 'sealed class DarkGameOverlay')}
 enum PowerLineStatus { Online, Offline, Unknown }
 class FakeTimer {
@@ -105,7 +109,8 @@ class Driver {
     void UpdateTrayMenuChecks() {}
     void UpdateTrayIconBadge() {}
     void UpdateTrayTooltip() {}
-    void AppendDiagLog(string msg) {}
+    List<string> log = new List<string>();
+    void AppendDiagLog(string msg) { log.Add(msg); }
     class Overlay { public bool Visible; public void UpdateView(string p, ThermalSensors t) {} }
     Overlay _overlay = new Overlay();
     ${part('private void CancelPendingWork()', 'private void RefreshWakeSubscriptions()')}
@@ -197,6 +202,7 @@ class Driver {
         int[] table = { 0x33,0x32,0x106,0x101,0x1A4,0xA0,0xA1,0xA2,0xA3,0 };
         int count = 0;
         Bios.Invoke = (method,arg) => {
+            if (method == "Thermal_Information" && arg == 2) return -1;
             Check(method == "Thermal_Information" && (arg & 255) == 3, "unexpected probe");
             count++; return table[arg >> 8];
         };
@@ -205,6 +211,52 @@ class Driver {
         RunStartupBiosSelfCheck();
         Check(count == table.Length && _dellThermalCodes["performance"] == 0xA1 &&
               Bios.CpuFanId == 0x32 && Bios.CpuTempSensorId == 1 && Bios.DiscoveredSensorIds.Contains(6), "table");
+    }
+    void InterruptedProbe() {
+        int[] table = { 0x32,0x33,0x101,0x108,0xA0,0xA1,0xA2,0xA3,-2 };
+        Bios.Invoke = (method,arg) => {
+            Check(method == "Thermal_Information", "probe wrote firmware");
+            return arg == 2 ? 0x05000202 : table[arg >> 8];
+        };
+        RunStartupBiosSelfCheck();
+        Check(_dellThermalCodes["performance"] == 0xA1, "partial results lost, compiled A4 still active");
+        Bios.Invoke = (name,arg) => {
+            Check((arg & 255) != 3 && name != "Thermal_Control", "health re-probed or wrote");
+            return name == "GetGMode" ? -3 : arg == 11 ? 0xA0 : 40;
+        };
+        string health = Bios.RunHealthCheck(_dellThermalCodes,true,false);
+        Check(health.Contains("partial") && health.Contains("Performance: 0xA1"), "stale diagnostics");
+        Bios.Invoke = Respond;
+        Check(Bios.ApplyProfileVerified("performance",_dellThermalCodes["performance"]) &&
+              writes == 1 && mode == 0xA1, "expected one A101 command");
+    }
+    void Descriptor(bool g15) {
+        Bios.g15 = g15;
+        int calls = 0;
+        Bios.Invoke = (method,arg) => {
+            calls++;
+            Check(method == "Thermal_Information", "unexpected control");
+            if (arg == 2) return 0x02000000;
+            if (arg == 3) return 0xA1;
+            if (arg == 0x103) return g15 ? 0xA4 : 0xA0;
+            throw new Exception("read past descriptor");
+        };
+        RunStartupBiosSelfCheck();
+        Check(calls == 3 && Bios.DiscoveryStatus == "complete", "descriptor count");
+        Check(_dellThermalCodes["performance"] == (g15 ? 0xA4 : 0), "model fallback or priority");
+        if (!g15) Check(!Bios.ApplyProfileVerified("performance",_dellThermalCodes["performance"]) &&
+            calls == 3, "unsupported command");
+    }
+    void Diagnostics() {
+        Bios.Invoke = Respond;
+        status = -1; ignore = true;
+        Check(!Bios.ApplyProfileVerified("performance",0xA1) && writes == 1, "sentinel or replay");
+        foreach (string key in new[]{"target=0xA1","arg2=0xA101","Thermal_Control=0xFFFFFFFF","readback=0xA0"})
+            Check(Bios.LastWriteError.Contains(key), "missing " + key);
+        status = 0;
+        Check(!Bios.ApplyProfileVerified("performance",0xA1) && writes == 2 &&
+            Bios.LastWriteError.Contains("Thermal_Control=0x0 ") && Bios.LastWriteError.Contains("readback=0xA0") &&
+            !Bios.LastWriteError.Contains("FFFFFFFF"), "stale or mismatched readback");
     }
     int mode = 0xA0, writes, status;
     bool ignore;
@@ -319,6 +371,33 @@ class Driver {
         EvaluateTempAutoBoostOnSensors(_lastSensors);
         EvaluateLockScreenAutoQuiet(_lastSensors);
     }
+    void Reasons() {
+        Setup();
+        winner = new AppRuleConfig { Executable = "first.exe", MatchPath = "private" };
+        EvaluateProcesses();
+        SelectPresetFromUi("quiet",false);
+        Expect("quiet");
+        Check(log.Count == 1 && log[0].EndsWith("[manual]"), "superseded rule logged");
+        winner = new AppRuleConfig { Executable = "second.exe", MatchPath = "private" };
+        EvaluateProcesses();
+        winner.Executable = "later.exe";
+        Expect("performance");
+        Check(log[1].EndsWith("[app rule second.exe]"), "trigger read from later state");
+        _exitCooldownSeconds = 3;
+        winner = null;
+        EvaluateProcesses();
+        _cooldownTimer.Stop(); EvaluateProcesses(false,true); Expect("balanced");
+        Check(log[2].EndsWith("[app exit later.exe]"), "lost exit reason");
+        ToggleHardwareGModeKey(); Expect("g_mode");
+        ToggleHardwareGModeKey(); Expect("balanced");
+        Check(log[3].EndsWith("[G-Key on]") && log[4].EndsWith("[G-Key off]"), "G-Key reason");
+        UpdatePowerSource(PowerLineStatus.Offline,false); Expect("quiet");
+        UpdatePowerSource(PowerLineStatus.Online,false); Expect("balanced");
+        Check(log[5].EndsWith("[battery]") && log[6].EndsWith("[AC]"), "power reason");
+        ignore = true;
+        SelectPresetFromUi("performance",false); Expect("unknown");
+        Check(log[7].Contains("FAILED -> performance [manual]") && !String.Join("",log).Contains("private"), "failure or privacy");
+    }
     void Manual() {
         Setup();
         winner = new AppRuleConfig();
@@ -398,6 +477,8 @@ class Driver {
         _lastSensors.Cpu = new SensorSample(99,Stopwatch.GetTimestamp());
         SelectPresetFromUi("quiet",false); Expect("balanced");
         Check(writes == 4, "guard allowed unnecessary switch");
+        Check(log.Exists(s => s.Contains("battery guard")) &&
+              log[log.Count-1].EndsWith("[manual, thermal fail-safe]"), "missing guard trigger");
     }
     void Boost() {
         Setup();
@@ -411,6 +492,8 @@ class Driver {
         _tempCoolSince -= (TempBoostCooldownSeconds + 1) * Stopwatch.Frequency;
         Sample(40); Expect("quiet");
         Check(!_tempAutoBoostActive && _lockQuietActive, "cooldown ignored lock");
+        Check(log[0].EndsWith("[lock quiet]") && log.Exists(s => s.EndsWith("[Auto-Boost]")) &&
+              log[log.Count-1].EndsWith("[Auto-Boost ended]"), "lock and boost reasons");
         _isSessionLocked = false;
         EvaluateProcesses(true,true); Expect("balanced");
         Sample(92);
@@ -540,11 +623,16 @@ class Driver {
             case "sensors": d.Sensors(); break;
             case "cooling": d.Cooling(); break;
             case "probe": d.Probe(); break;
+            case "interrupted probe": d.InterruptedProbe(); break;
+            case "descriptor": d.Descriptor(true); break;
+            case "other model": d.Descriptor(false); break;
+            case "diagnostics": d.Diagnostics(); break;
             case "verification": d.Verify(); break;
             case "g-mode": d.GameMode(); break;
             case "parameter cancellation": d.CancelDuringPreparation(); break;
             case "requests": d.Requests(); break;
             case "manual": d.Manual(); break;
+            case "switch reasons": d.Reasons(); break;
             case "battery": d.Battery(); break;
             case "locks": d.Locks(); break;
             case "timers": d.Timers(); break;
@@ -575,8 +663,8 @@ before(() => {
 });
 after(() => { if (dir) fs.rmSync(dir, { recursive: true, force: true }); });
 
-for (const scenario of ['sensors', 'cooling', 'probe', 'verification', 'g-mode', 'requests', 'parameter cancellation',
-  'manual', 'battery', 'locks', 'timers', 'guards', 'boost', 'grace and G-key', 'exit choices',
+for (const scenario of ['sensors', 'cooling', 'probe', 'interrupted probe', 'verification', 'g-mode', 'requests', 'parameter cancellation',
+  'descriptor', 'other model', 'diagnostics', 'switch reasons', 'manual', 'battery', 'locks', 'timers', 'guards', 'boost', 'grace and G-key', 'exit choices',
   'handles', 'resume', 'repeated resume', 'session end', 'stalled shutdown']) {
   test('Generated C# with simulated WMI - ' + scenario, { skip: !windows }, () => {
     execFileSync(path.join(dir, 'driver.exe'), [scenario], { timeout: 10000 });

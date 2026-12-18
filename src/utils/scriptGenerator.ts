@@ -1477,7 +1477,8 @@ namespace ThermSwitchG15
                 _activePopup = null;
                 _activeList = null;
                 Invalidate();
-                dd.Dispose(); // Also owns the host and popup list.
+                // WinForms reparents the window after Closed returns and still needs its handle.
+                dd.BeginInvoke(new Action(dd.Dispose)); // Also disposes the host and popup list.
             };
 
             _activePopup = dd;
@@ -1488,15 +1489,7 @@ namespace ThermSwitchG15
 
         private void CloseDropDown()
         {
-            if (_activePopup != null)
-            {
-                var popup = _activePopup;
-                try { popup.Close(); } catch { }
-                if (!popup.IsDisposed) popup.Dispose();
-                _activePopup = null;
-            }
-            _activeList = null;
-            _droppedDown = false;
+            if (_activePopup != null && !_activePopup.IsDisposed) _activePopup.Close();
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -3149,6 +3142,7 @@ namespace ThermSwitchG15
         };
 
         public static string LastWriteError = "";
+        private static string _controlResults = "";
         public static readonly List<uint> SupportedModeCodes = new List<uint>();
         public static readonly List<uint> DiscoveredFanIds = new List<uint>();
         public static readonly List<uint> DiscoveredSensorIds = new List<uint>();
@@ -3158,6 +3152,7 @@ namespace ThermSwitchG15
         public static uint VideoFanId = 0x33u;
         private const uint ActiveModeQueryOp = 0x0Bu;
         private static bool _capabilitiesProbed = false;
+        public static string DiscoveryStatus = "manual";
         private static int _getGModeSupport = -1; // -1 = unknown, 0 = not implemented, 1 = supported
         private static int _setGModeSupport = -1; // -1 = unknown, 0 = not implemented, 1 = supported
         private static readonly object _wmiLock = new object();
@@ -3280,6 +3275,8 @@ namespace ThermSwitchG15
                                 if (string.Equals(pd.Name, "argr", StringComparison.OrdinalIgnoreCase) && pd.Value != null)
                                 {
                                     result = unchecked((uint)Convert.ToInt64(pd.Value));
+                                    if (methodName == "Thermal_Control" || methodName == "SetGMode")
+                                        _controlResults += methodName + "=0x" + result.ToString("X") + " ";
                                     return result != 0xFFFFFFFFu;
                                 }
                             }
@@ -3323,16 +3320,22 @@ namespace ThermSwitchG15
             return true;
         }
 
-        private static uint PickPreferredMode(uint[] candidates, uint fallback)
+        private static uint PickPreferredMode(params uint[] candidates)
         {
-            if (SupportedModeCodes.Count > 0)
+            foreach (uint id in candidates)
+                if (SupportedModeCodes.Contains(id)) return id;
+            return 0; // Unavailable, never a control argument.
+        }
+
+        private static bool IsG15_5511()
+        {
+            try
             {
-                for (int i = 0; i < candidates.Length; i++)
-                {
-                    if (SupportedModeCodes.Contains(candidates[i])) return candidates[i];
-                }
+                return string.Equals(Microsoft.Win32.Registry.GetValue(
+                    @"HKEY_LOCAL_MACHINE\\HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemProductName", null) as string,
+                    "Dell G15 5511", StringComparison.OrdinalIgnoreCase);
             }
-            return fallback;
+            catch { return false; }
         }
 
         // Protocol cross-check: T-Troll/alien-tools, AlienFan SDK v2 (alienfan-controls.h).
@@ -3343,20 +3346,25 @@ namespace ThermSwitchG15
             {
                 if (_capabilitiesProbed) return;
                 var obj = GetOrOpenWmiObjectLocked(false);
-                if (obj == null) return;
-
-                SupportedModeCodes.Clear();
-                DiscoveredFanIds.Clear();
-                DiscoveredSensorIds.Clear();
-                for (uint index = 0; index < 36; index++)
+                // Linux AWCC system descriptor: fans, temperatures, unknown entries, profiles.
+                // AlienFan SDK v2: indexed enumeration when no usable count is supplied.
+                uint descriptor, count = 0;
+                if (obj != null && InvokeQueryUint(obj, "Thermal_Information", 0x02u, out descriptor))
+                {
+                    if ((descriptor >> 24) != 0)
+                        count = (descriptor & 255) + ((descriptor >> 8) & 255) +
+                                ((descriptor >> 16) & 255) + (descriptor >> 24);
+                }
+                else if (_lastInvokeTransportFault) obj = GetOrOpenWmiObjectLocked(false);
+                bool bounded = count > 0 && count <= 36;
+                uint limit = bounded ? count : 36u;
+                bool complete = false;
+                for (uint index = 0; obj != null && index < limit; index++)
                 {
                     uint id;
-                    if (!InvokeQueryUint(obj, "Thermal_Information", (index << 8) | 0x03u, out id))
-                    {
-                        if (_lastInvokeTransportFault) return;
-                        break;
-                    }
-                    if (id == 0) break;
+                    if (!InvokeQueryUint(obj, "Thermal_Information", (index << 8) | 0x03u, out id)) break;
+                    if (id == 0) { complete = !bounded; break; }
+                    complete = bounded && index + 1 == limit;
                     // Classify the whole ID before extracting the sensor index.
                     if (id >= 0x90 && id <= 0xBF)
                     {
@@ -3371,13 +3379,13 @@ namespace ThermSwitchG15
                         if (!DiscoveredSensorIds.Contains(id & 255)) DiscoveredSensorIds.Add(id & 255);
                     }
                 }
-                _capabilitiesProbed = SupportedModeCodes.Count > 0;
-                if (_capabilitiesProbed && thermalMap != null)
-                {
-                    thermalMap["quiet"] = PickPreferredMode(new uint[] { 0xA3u, 0xA2u, 0xA5u, 0x96u }, thermalMap["quiet"]);
-                    thermalMap["balanced"] = PickPreferredMode(new uint[] { 0xA0u, 0xA1u, 0x97u }, thermalMap["balanced"]);
-                    thermalMap["performance"] = PickPreferredMode(new uint[] { 0xA4u, 0xA1u, 0x99u, 0x98u }, thermalMap["performance"]);
-                }
+                DiscoveryStatus = SupportedModeCodes.Count == 0 ? "unavailable" : complete ? "complete" : "partial";
+                thermalMap["quiet"] = PickPreferredMode(0xA3u, 0xA2u, 0xA5u, 0x96u);
+                thermalMap["balanced"] = PickPreferredMode(0xA0u, 0x97u);
+                // A1 is USTT Balanced Performance. Only this model historically used it for Performance.
+                thermalMap["performance"] = PickPreferredMode(0xA4u,
+                    SupportedModeCodes.Contains(0xA1u) && IsG15_5511() ? 0xA1u : 0u, 0x99u, 0x98u);
+                _capabilitiesProbed = true;
             }
         }
 
@@ -3444,6 +3452,26 @@ namespace ThermSwitchG15
         public static bool ApplyProfileVerified(string preset, uint appliedCode, Func<bool> cancelled = null)
         {
             LastWriteError = "";
+            _controlResults = "";
+            if (appliedCode == 0)
+            {
+                LastWriteError = "No supported profile ID discovered (no command sent)";
+                return false;
+            }
+            int observed;
+            if (TryApplyProfile(preset, appliedCode, cancelled, out observed)) return true;
+            if (cancelled == null || !cancelled())
+                LastWriteError = (LastWriteError.Length == 0 ? "Unconfirmed" : LastWriteError) +
+                    " | target=0x" + appliedCode.ToString("X2") +
+                    " arg2=0x" + ((appliedCode << 8) | 1u).ToString("X") +
+                    " argr: " + (_controlResults.Length == 0 ? "unavailable " : _controlResults) +
+                    "readback=" + (observed < 0 ? "unavailable" : "0x" + observed.ToString("X2"));
+            return false;
+        }
+
+        private static bool TryApplyProfile(string preset, uint appliedCode, Func<bool> cancelled, out int observed)
+        {
+            observed = -1;
             bool enableG = preset == "g_mode";
             int current = GetCurrentThermalProfile();
             if (cancelled != null && cancelled()) return false;
@@ -3469,7 +3497,13 @@ namespace ThermSwitchG15
                 Thread.Sleep(45);
             }
             if (cancelled != null && cancelled()) return false;
-            if (!SendThermalCommand(appliedCode, cancelled)) return false;
+            if (!SendThermalCommand(appliedCode, cancelled))
+            {
+                // One diagnostic read only. A rejected status still fails even on matching readback.
+                if (!_lastInvokeTransportFault && (cancelled == null || !cancelled()))
+                    observed = GetCurrentThermalProfile();
+                return false;
+            }
             if (enableG && _setGModeSupport != 0)
             {
                 Thread.Sleep(45);
@@ -3482,7 +3516,7 @@ namespace ThermSwitchG15
             {
                 Thread.Sleep(delay);
                 // Let an issued write settle before a newer request checks the hardware.
-                current = GetCurrentThermalProfile();
+                observed = current = GetCurrentThermalProfile();
                 if (current != appliedCode) continue;
                 if (_getGModeSupport != 1 || GetGMode() == (enableG ? 1 : 0)) return true;
             }
@@ -3511,16 +3545,19 @@ namespace ThermSwitchG15
             return string.Join(",", hexParts);
         }
 
-        public static string RunHealthCheck(uint balancedCode, bool installPathVerified, bool configRecovered)
+        public static string RunHealthCheck(Dictionary<string, uint> thermalMap, bool installPathVerified, bool configRecovered)
         {
-            DiscoverCapabilities(null);
+            // Report the same immutable startup selection used by the request worker.
+            uint balancedCode = thermalMap["balanced"], performanceCode = thermalMap["performance"];
             int currentMode = GetCurrentThermalProfile();
             uint activeQueryOp = ActiveModeQueryOp;
             int gModeState = GetGMode();
             var sensors = ReadSensors();
             bool wmiFound = currentMode >= 0 || gModeState >= 0 || sensors.CpuTempC >= 0 || sensors.GpuTempC >= 0;
 
-            string tableName = (balancedCode == 0xA0u) ? "USTT (0xA0-0xAB)" : "Legacy (0x96-0xAB)";
+            string tableName = balancedCode == 0 ? "Unknown" : (balancedCode == 0xA0u) ? "USTT (0xA0-0xAB)" : "Legacy (0x96-0xAB)";
+            tableName += " (" + DiscoveryStatus + ") | Performance: " +
+                (performanceCode == 0 ? "unavailable" : "0x" + performanceCode.ToString("X2"));
             string gText = gModeState == 1 ? "ON" : (gModeState == 0 ? "OFF" :
                 (_getGModeSupport == 0 ? "Thermal_Control only" : "unavailable"));
             bool inconsistent = gModeState >= 0 && currentMode >= 0 && (currentMode == 0xAB) != (gModeState == 1);
@@ -6174,10 +6211,16 @@ namespace ThermSwitchG15
 
             string securitySuffix = _app.GetSecurityStatusBadge();
             string biosErr = _app.GetLastBiosError();
+            string pending = _app.PendingProfileLabel;
             if (!SecuritySelfCheck.IsAdministrator())
             {
                 _statusLine.ForeColor = Win11Theme.AccentAmber;
                 _statusLine.Text = "Run ThermSwitch as Administrator to read Dell BIOS temperatures & switch profiles. " + securitySuffix;
+            }
+            else if (pending != null)
+            {
+                _statusLine.ForeColor = Win11Theme.TextSecondary;
+                _statusLine.Text = "Switching to " + pending + "\\u2026";
             }
             else if (!string.IsNullOrEmpty(biosErr))
             {
@@ -6738,6 +6781,7 @@ ${ruleEntries}
         private ManagementEventWatcher _dellGKeyWatcher;
         private string _activePreset = "unknown";
         private string _exitChoice;
+        private string _exitExecutable;
         private AppRuleConfig _graceRule;
         private AppRuleConfig _lastMatchedRule = null;
         private ThermalSensors _lastSensors;
@@ -6859,7 +6903,7 @@ ${ruleEntries}
             menu.Items.Add(_perfMenuItem);
 
             _gModeMenuItem = new ToolStripMenuItem("G-Mode (" + FormatGModeLabel() + ")") { Padding = itemPad };
-            _gModeMenuItem.Click += (s, e) => ToggleHardwareGModeKey();
+            _gModeMenuItem.Click += (s, e) => ToggleGMode("manual");
             menu.Items.Add(_gModeMenuItem);
             menu.Items.Add(new ToolStripSeparator());
 
@@ -6930,9 +6974,9 @@ ${ruleEntries}
 
             StartProcessDetection();
             _onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
-            EvaluateProcesses();
+            EvaluateProcesses(true, reason: "startup");
             if (_pendingPreset == null && SecuritySelfCheck.IsAdministrator())
-                ApplyPreset(IdlePreset, true, false);
+                ApplyPreset(IdlePreset, true, false, reason: "startup");
             RefreshSensors();
             if (!startInTray)
             {
@@ -6993,14 +7037,13 @@ ${ruleEntries}
             {
                 _installPathVerified = SecuritySelfCheck.VerifyInstallLocation(out _installPathDetail);
             }
-            return DellBiosAcpi.RunHealthCheck(_dellThermalCodes["balanced"], _installPathVerified, _configRecoveredFromBackup);
+            return DellBiosAcpi.RunHealthCheck(_dellThermalCodes, _installPathVerified, _configRecoveredFromBackup);
         }
 
         public void RunBiosHealthCheckAsync(Action<string> onComplete)
         {
             if (AutomationBlocked) { if (onComplete != null) onComplete("Waiting for firmware"); return; }
             int generation = _sensorGeneration;
-            uint balancedCode = _dellThermalCodes["balanced"];
             bool verifyInstall = _verifyInstallPathOnStartup;
             bool recovered = _configRecoveredFromBackup;
             bool cachedPathOk = _installPathVerified;
@@ -7015,7 +7058,7 @@ ${ruleEntries}
                 }
                 if (_isShuttingDown) return;
                 string summary;
-                try { summary = generation == _sensorGeneration ? DellBiosAcpi.RunHealthCheck(balancedCode, pathOk, recovered) : ""; }
+                try { summary = generation == _sensorGeneration ? DellBiosAcpi.RunHealthCheck(_dellThermalCodes, pathOk, recovered) : ""; }
                 catch (Exception ex) { summary = "Health check unavailable: " + ex.Message; }
                 BeginInvokeSafe(() =>
                 {
@@ -7041,9 +7084,13 @@ ${ruleEntries}
             return "[Admin OK | Path OK]";
         }
 
+        public string PendingProfileLabel
+        {
+            get { return _pendingPreset == null ? null : PresetLabels[_pendingPreset]; }
+        }
+
         public string GetLastBiosError()
         {
-            if (_pendingPreset != null) return "Pending confirmation: " + PresetLabels[_pendingPreset];
             return _lastBiosError;
         }
 
@@ -7108,7 +7155,7 @@ ${ruleEntries}
             SelectPresetFromUi(preset, false);
         }
 
-        public void SelectPresetFromUi(string preset, bool showOsdIfHidden)
+        public void SelectPresetFromUi(string preset, bool showOsdIfHidden, string reason = "manual")
         {
             if (AutomationBlocked) return;
             // A manual choice during launch grace belongs to that already visible rule.
@@ -7123,7 +7170,7 @@ ${ruleEntries}
             ApplyPreset(preset, true, showOsdIfHidden, ok =>
             {
                 if (!ok && _pendingPreset == null && _manualPreset == preset) _manualPreset = null;
-            });
+            }, reason);
             RefreshSensors();
         }
 
@@ -7141,7 +7188,7 @@ ${ruleEntries}
             }
             else
             {
-                EvaluateProcesses(true, true);
+                EvaluateProcesses(true, true, reason: "automation resumed");
             }
             PushLiveUiUpdate();
         }
@@ -8338,9 +8385,9 @@ ${watcherSetup}
                 ResetTempAutoBoostState();
             UpdateSensorPollingCadence();
             if (!_paused)
-                EvaluateProcesses(true, _resyncOnWake || changed || BatteryGuardActive || _manualPreset != null || _exitChoice != null);
+                EvaluateProcesses(true, _resyncOnWake || changed || BatteryGuardActive || _manualPreset != null || _exitChoice != null, reason: "resume");
             else if (BatteryGuardActive)
-                ApplyPreset(EffectivePreset, false, false);
+                ApplyPreset(EffectivePreset, false, false, reason: "resume");
             return true;
         }
 
@@ -8362,7 +8409,7 @@ ${watcherSetup}
                 {
                     if (_isShuttingDown) return;
                     _isSessionLocked = false;
-                    if (_lockQuietActive || _lockScreenAutoQuiet) EvaluateProcesses(true, true);
+                    if (_lockQuietActive || _lockScreenAutoQuiet) EvaluateProcesses(true, true, reason: "unlock");
                     RefreshSensors();
                 });
             }
@@ -8382,7 +8429,8 @@ ${watcherSetup}
 
         private void EvaluateLockScreenAutoQuiet(ThermalSensors reading)
         {
-            if (!AutomationBlocked && UpdateLockQuiet(reading)) ApplyCurrentProfile(false);
+            if (!AutomationBlocked && UpdateLockQuiet(reading))
+                ApplyCurrentProfile(false, reason: _lockQuietActive ? "lock quiet" : "lock quiet ended");
         }
 
         private void HandlePowerLineChange()
@@ -8398,12 +8446,13 @@ ${watcherSetup}
             if (!resync && (!changed || (!_instantAcPowerReaction && !_skipOnBattery))) return;
             if (changed && !_cooldownTimer.Enabled) _exitChoice = null;
             if (BatteryGuardActive) ResetTempAutoBoostState();
+            string reason = _onBattery ? "battery" : "AC";
             if (_paused)
             {
-                ApplyPreset(_manualPreset ?? EffectivePreset, resync, false);
+                ApplyPreset(_manualPreset ?? EffectivePreset, resync, false, reason: reason);
                 return;
             }
-            EvaluateProcesses(true, true, resync);
+            EvaluateProcesses(true, true, resync, reason);
         }
 
         private void RecheckSettings(string previousIdle, bool previousGuard)
@@ -8416,10 +8465,10 @@ ${watcherSetup}
             if (!_tempAutoBoostEnabled || BatteryGuardActive) ResetTempAutoBoostState();
             if (_paused)
             {
-                if (BatteryGuardActive) ApplyPreset(EffectivePreset, false, false);
+                if (BatteryGuardActive) ApplyPreset(EffectivePreset, false, false, reason: "settings");
                 return;
             }
-            EvaluateProcesses(true, refresh);
+            EvaluateProcesses(true, refresh, reason: refresh ? "settings" : null);
         }
 
         private void CancelLaunchGrace()
@@ -8459,6 +8508,11 @@ ${watcherSetup}
 
         private void ToggleHardwareGModeKey()
         {
+            ToggleGMode("G-Key");
+        }
+
+        private void ToggleGMode(string source)
+        {
             if (AutomationBlocked) return;
             long now = Environment.TickCount & Int32.MaxValue;
             if (Math.Abs(now - _lastGModeToggleTick) < 650) return;
@@ -8476,20 +8530,20 @@ ${watcherSetup}
                     if (target == null && (winner == null ? IdlePreset : winner.LaunchPreset) != "g_mode")
                     {
                         _manualPreset = _manualBeforeGMode = null;
-                        ApplyCurrentProfile(true, true);
+                        ApplyCurrentProfile(true, true, source + " off");
                         RefreshSensors();
                         return;
                     }
                 }
                 if (target == null) target = IdlePreset;
-                SelectPresetFromUi(target == "g_mode" ? "balanced" : target, true);
+                SelectPresetFromUi(target == "g_mode" ? "balanced" : target, true, source + " off");
             }
             else if (BatteryGuardActive)
             {
                 if (_showGModeOsdToast)
                     _osdToast.ShowToast("G-Mode Blocked (Battery)", "Plug in AC adapter to enable G-Mode", false);
             }
-            else SelectPresetFromUi("g_mode", true);
+            else SelectPresetFromUi("g_mode", true, source + " on");
         }
 
         private void ToggleOverlay()
@@ -8586,7 +8640,7 @@ ${watcherSetup}
                     EvaluateLockScreenAutoQuiet(reading);
                     if (_biosFailSafeGuard && EffectivePreset == "quiet" &&
                         (reading.CpuTempC >= CpuFailSafeC || reading.GpuTempC >= GpuFailSafeC))
-                        ApplyPreset("balanced", false, false);
+                        ApplyPreset("balanced", false, false, reason: "thermal fail-safe");
                     if (_overlay.Visible) _overlay.UpdateView(_activePreset, reading);
                     PushLiveUiUpdate();
                     UpdateTrayTooltip();
@@ -8654,7 +8708,7 @@ ${watcherSetup}
                         ApplyPreset(_tempAutoBoostPreset, false, true, ok =>
                         {
                             if (!ok) ResetTempAutoBoostState();
-                        });
+                        }, "Auto-Boost");
                     }
                 }
                 else
@@ -8673,7 +8727,7 @@ ${watcherSetup}
                     else if ((nowTicks - _tempCoolSince) >= (TempBoostCooldownSeconds * Stopwatch.Frequency))
                     {
                         ResetTempAutoBoostState();
-                        EvaluateProcesses(true, true);
+                        EvaluateProcesses(true, true, reason: "Auto-Boost ended");
                     }
                 }
                 else
@@ -8752,7 +8806,7 @@ ${watcherSetup}
                 a.LaunchPreset == b.LaunchPreset && a.ExitPreset == b.ExitPreset);
         }
 
-        private void EvaluateProcesses(bool allowLaunchGrace, bool refresh = false, bool resync = false)
+        private void EvaluateProcesses(bool allowLaunchGrace, bool refresh = false, bool resync = false, string reason = null)
         {
             if (AutomationBlocked || _paused) return;
             AppRuleConfig chosen = FindWinningRule();
@@ -8773,7 +8827,7 @@ ${watcherSetup}
                         _launchGraceTimer.Interval = _launchGraceDelaySeconds * 1000;
                         _launchGraceTimer.Start();
                     }
-                    if (refresh) ApplyCurrentProfile(resync);
+                    if (refresh) ApplyCurrentProfile(resync, reason: reason);
                     return;
                 }
                 CancelLaunchGrace();
@@ -8781,7 +8835,7 @@ ${watcherSetup}
                 _lastMatchedRule = chosen;
                 _lockQuietActive = false;
                 if (changed) ResetTempAutoBoostState();
-                if (_manualPreset == null || refresh) ApplyCurrentProfile(resync);
+                if (_manualPreset == null || refresh) ApplyCurrentProfile(resync, reason: reason);
                 return;
             }
 
@@ -8790,31 +8844,40 @@ ${watcherSetup}
             {
                 _manualPreset = _manualBeforeGMode = null;
                 _exitChoice = _autoRevertOnExit ? _lastMatchedRule.ExitPreset : "keep";
+                _exitExecutable = _lastMatchedRule.Executable;
                 _lastMatchedRule = null;
                 if (_exitChoice == "keep")
                 {
                     _exitChoice = null;
-                    if (BatteryGuardActive) ApplyPreset(EffectivePreset, false, false);
+                    if (BatteryGuardActive) ApplyPreset(EffectivePreset, false, false, reason: reason ?? "app exit " + _exitExecutable);
                     return;
                 }
                 if (_exitCooldownSeconds > 0) _cooldownTimer.Start();
                 refresh = true;
             }
-            if (refresh) ApplyCurrentProfile(resync);
+            if (refresh)
+            {
+                if (reason == null && _exitChoice != null) reason = "app exit " + _exitExecutable;
+                ApplyCurrentProfile(resync, reason: reason);
+            }
         }
 
-        private void ApplyCurrentProfile(bool resync, bool showOsd = false)
+        private void ApplyCurrentProfile(bool resync, bool showOsd = false, string reason = null)
         {
             // Delay the exit decision, not a snapshot of its eventual target.
             if (_cooldownTimer.Enabled)
             {
-                if (BatteryGuardActive || resync) ApplyPreset(EffectivePreset, resync, false);
+                if (BatteryGuardActive || resync) ApplyPreset(EffectivePreset, resync, false, reason: reason);
                 return;
             }
             UpdateLockQuiet(_lastSensors);
             string target = IdlePreset;
             if (_manualPreset != null) target = _manualPreset;
-            else if (_lastMatchedRule != null) target = _lastMatchedRule.LaunchPreset;
+            else if (_lastMatchedRule != null)
+            {
+                target = _lastMatchedRule.LaunchPreset;
+                reason = (reason ?? "app rule") + " " + _lastMatchedRule.Executable;
+            }
             else if (_tempAutoBoostActive) target = _tempAutoBoostPreset;
             else if (_lockQuietActive) target = "quiet";
             else if (_exitChoice == "quiet" || _exitChoice == "balanced") target = _exitChoice;
@@ -8822,12 +8885,7 @@ ${watcherSetup}
                 _manualPreset == null && _lastMatchedRule == null &&
                 (_lastSensors.CpuTempC >= LockQuietWakeCpuC || _lastSensors.GpuTempC >= LockQuietWakeGpuC))
                 target = "balanced";
-            ApplyPreset(target, resync, showOsd);
-        }
-
-        private bool ApplyPreset(string preset, bool forceBiosWrite, bool showOsdIfHidden)
-        {
-            return ApplyPreset(preset, forceBiosWrite, showOsdIfHidden, null);
+            ApplyPreset(target, resync, showOsd, reason: reason);
         }
 
         private void AppendDiagLog(string message)
@@ -8857,14 +8915,20 @@ ${watcherSetup}
             }
         }
 
-        private bool ApplyPreset(string preset, bool forceBiosWrite, bool showOsdIfHidden, Action<bool> onCompleted)
+        private bool ApplyPreset(string preset, bool forceBiosWrite, bool showOsdIfHidden, Action<bool> onCompleted = null, string reason = null)
         {
+            // Capture the trigger with this request; callbacks must not infer it from later UI state.
+            reason = reason ?? "automation";
             if (BatteryGuardActive && PresetRank[preset] >= 2)
+            {
                 preset = _batteryFallbackPreset == "quiet" ? "quiet" : "balanced";
+                reason += ", battery guard";
+            }
             if (_biosFailSafeGuard && preset == "quiet" &&
                 (_lastSensors.CpuTempC >= CpuFailSafeC || _lastSensors.GpuTempC >= GpuFailSafeC))
             {
                 preset = "balanced";
+                reason += ", thermal fail-safe";
             }
 
             if (AutomationBlocked)
@@ -8931,7 +8995,7 @@ ${watcherSetup}
                         UpdateTrayIconBadge();
                         UpdateTrayTooltip();
                         if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);
-                        AppendDiagLog("BIOS switch FAILED -> " + preset + ": " + _lastBiosError);
+                        AppendDiagLog("BIOS switch FAILED -> " + preset + " [" + reason + "]: " + _lastBiosError);
                         if (showOsdIfHidden && _showGModeOsdToast)
                         {
                             _osdToast.ShowToast(
@@ -8946,7 +9010,7 @@ ${watcherSetup}
                     _lastBiosError = "";
                     _activePreset = preset;
                     if (completed != null) completed(true);
-                    AppendDiagLog("BIOS switch -> " + preset + " (0x" + configuredCode.ToString("X2") + ")");
+                    AppendDiagLog("BIOS switch -> " + preset + " (0x" + configuredCode.ToString("X2") + ") [" + reason + "]");
                     UpdateTrayMenuChecks();
                     if (_syncWindowsPowerMode) WindowsPowerOverlay.Sync(preset);
                     if (_overlay.Visible) _overlay.UpdateView(_activePreset, _lastSensors);

@@ -1144,7 +1144,7 @@ export function SettingsView({
               <li>• Startup install-path &amp; binary self-check verifies launch from ACL-locked <span className="font-mono text-[#CBD5E1]">Program Files\ThermSwitch</span>.</li>
               <li>• Atomic <span className="font-mono text-[#CBD5E1]">apps.json</span> saves with SHA-256 integrity hash, <span className="font-mono text-[#CBD5E1]">apps.json.bak</span> recovery, and 128 KiB cap.</li>
               <li>• Optional exact folder &amp; Authenticode publisher lock prevents spoofed executables from triggering rules.</li>
-              <li>• Single-instance mutex, System32-only DLL loading, zero kernel drivers, and verified silent uninstall cleanup (removes the login task and requests Balanced).</li>
+              <li>• Before uninstalling, select Balanced, disable G-Mode and exit ThermSwitch. Uninstall removes the recognized login task and leaves firmware settings and configuration unchanged.</li>
             </ul>
           </div>
         </div>

@@ -1,4 +1,5 @@
 [Setup]
+SetupLogging=yes
 AppId=ThermSwitchG15
 AppName=ThermSwitch
 AppVersion=1.5.0
@@ -42,23 +43,113 @@ begin
     Result := 'Follow the one-time manual migration in the repository README before installing.';
 end;
 
+procedure CreateStartupTask(Xml: String);
+var
+  Path, Detail: String;
+  FileSystem, Stream: Variant;
+  Output: TExecOutput;
+  Code, I: Integer;
+begin
+  { Keep elevated input in the protected installation directory. No /F overwrite. }
+  Path := GenerateUniqueName(ExpandConstant('{app}'), '.xml');
+  { Preserve Task Scheduler's UTF-16 declaration and write UTF-16LE with a BOM. }
+  FileSystem := CreateOleObject('Scripting.FileSystemObject');
+  Stream := FileSystem.CreateTextFile(Path, False, True);
+  try
+    try
+      Stream.Write(Xml);
+    finally
+      Stream.Close();
+    end;
+    if not ExecAndCaptureOutput(ExpandConstant('{sys}\schtasks.exe'),
+      '/Create /TN "' + TaskName + '" /XML "' + Path + '"', ExpandConstant('{sys}'),
+      SW_HIDE, ewWaitUntilTerminated, Code, Output) then
+      RaiseException('Cannot start schtasks.exe: ' + SysErrorMessage(Code));
+    if Code <> 0 then begin
+      Detail := 'schtasks.exe exited with code ' + IntToStr(Code);
+      for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+        Detail := Detail + #13#10 + Output.StdErr[I];
+      for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+        Detail := Detail + #13#10 + Output.StdOut[I];
+      RaiseException(Detail);
+    end;
+  finally
+    if FileExists(Path) and not DeleteFile(Path) then Log('Could not remove ' + Path);
+  end;
+end;
+
+type
+  TAccountSid = record
+    Data: array[0..16] of Cardinal; { SECURITY_MAX_SID_SIZE = 68 bytes }
+  end;
+
+function LookupUser(System: NativeUInt; Name: String; var Sid: TAccountSid;
+  var SidBytes: Cardinal; Domain: String; var DomainChars, Kind: Cardinal): Boolean;
+  external 'LookupAccountNameW@advapi32.dll stdcall';
+function SameSid(var A, B: TAccountSid): Boolean;
+  external 'EqualSid@advapi32.dll stdcall';
+function ParseSid(Text: String; var Sid: NativeUInt): Boolean;
+  external 'ConvertStringSidToSidW@advapi32.dll stdcall';
+function SameParsedSid(var A: TAccountSid; B: NativeUInt): Boolean;
+  external 'EqualSid@advapi32.dll stdcall';
+function FreeSidBuffer(Buffer: NativeUInt): NativeUInt;
+  external 'LocalFree@kernel32.dll stdcall';
+
+function ResolveUser(Name: String; var Sid: TAccountSid): Boolean;
+var
+  Bytes, Chars, Kind: Cardinal;
+  Domain: String;
+begin
+  Bytes := 68;
+  Chars := 256;
+  Domain := StringOfChar(' ', Chars);
+  Result := (Name <> '') and LookupUser(0, Name, Sid, Bytes, Domain, Chars, Kind) and (Kind = 1);
+end;
+
+function MatchesAccount(UserId, Account: String): Boolean;
+var
+  Expected, Actual: TAccountSid;
+  Parsed: NativeUInt;
+begin
+  Result := False;
+  if not ResolveUser(Account, Expected) then Exit;
+  if Pos('S-1-', UserId) = 1 then begin
+    if not ParseSid(UserId, Parsed) then Exit;
+    try
+      Result := SameParsedSid(Expected, Parsed);
+    finally
+      FreeSidBuffer(Parsed);
+    end;
+  end else if ResolveUser(UserId, Actual) then
+    Result := SameSid(Expected, Actual);
+end;
+
 procedure ConfigureStartup(Wanted: Boolean);
 var
   Service, Folder, Jobs, Job, Def, Trigger, Action: Variant;
-  Account, Exe, Marker: String;
+  Info, Principal, Settings, Triggers, Actions: Variant;
+  Account, Exe, Marker, Step, Detail: String;
+  Found: Boolean;
   I: Integer;
 begin
   try
+    Step := 'connect to Task Scheduler';
+    Log('ThermSwitch startup requested: ' + IntToStr(Ord(Wanted)));
     Service := CreateOleObject('Schedule.Service');
     Service.Connect();
-    Account := Service.ConnectedDomain + '\' + Service.ConnectedUser;
+    Step := 'identify the connected account';
+    Account := String(Service.ConnectedDomain) + '\' + String(Service.ConnectedUser);
     Marker := 'ThermSwitchG15/Inno/' + Account;
     Exe := ExpandConstant('{app}\ThermSwitchG15.exe');
+    Step := 'enumerate root tasks';
     Folder := Service.GetFolder('\');
     Jobs := Folder.GetTasks(1);  { Include hidden tasks. }
+    Found := False;
     for I := 1 to Jobs.Count do begin
       Job := Jobs.Item(I);
       if CompareText(Job.Name, TaskName) = 0 then begin
+        Found := True;
+        Step := 'check existing task ownership';
         Def := Job.Definition;
         if (Def.RegistrationInfo.Source <> Marker) or (Def.Actions.Count <> 1) or
            (Def.Principal.LogonType <> 3) or (Def.Triggers.Count <> 1) then
@@ -66,32 +157,75 @@ begin
         Action := Def.Actions.Item(1);
         Trigger := Def.Triggers.Item(1);
         if (CompareText(Action.Path, Exe) <> 0) or (Action.Arguments <> '--tray') or
-           (CompareText(Trigger.UserId, Def.Principal.UserId) <> 0) then
+           not MatchesAccount(Def.Principal.UserId, Account) or
+           not MatchesAccount(Trigger.UserId, Account) then
           RaiseException('Changed startup task. Left unchanged.');
         { Preserve the enabled/disabled preference on upgrades. }
-        if not Wanted then Folder.DeleteTask(TaskName, 0);
-        Exit;
+        if not Wanted then begin
+          Step := 'remove verified startup task';
+          Folder.DeleteTask(TaskName, 0);
+          Exit;
+        end;
+        Break;
       end;
     end;
     if not Wanted then Exit;
-    Def := Service.NewTask(0);
-    Def.RegistrationInfo.Source := Marker;
-    Def.Principal.UserId := Account;
-    Def.Principal.LogonType := 3;  { Interactive token, no password. }
-    Def.Principal.RunLevel := 1;   { Highest available. }
-    Trigger := Def.Triggers.Create(9);
-    Trigger.UserId := Account;
-    Action := Def.Actions.Create(0);
-    Action.Path := Exe;
-    Action.Arguments := '--tray';
-    Action.WorkingDirectory := ExpandConstant('{app}');
-    Def.Settings.DisallowStartIfOnBatteries := False;
-    Def.Settings.StopIfGoingOnBatteries := False;
-    Def.Settings.ExecutionTimeLimit := 'PT0S';
-    Def.Settings.MultipleInstances := 2;
-    Folder.RegisterTaskDefinition(TaskName, Def, 2, Account, '', 3);  { Create only. }
+    if not Found then begin
+      Step := 'create task definition';
+      Def := Service.NewTask(0);
+      Info := Def.RegistrationInfo;
+      Info.Source := Marker;
+      Step := 'set interactive principal and highest privileges';
+      Principal := Def.Principal;
+      Principal.UserId := Account;
+      Principal.LogonType := 3;
+      Principal.RunLevel := 1;
+      Step := 'set user logon trigger';
+      Triggers := Def.Triggers;
+      Trigger := Triggers.Create(9);
+      Trigger.UserId := Account;
+      Step := 'set tray action';
+      Actions := Def.Actions;
+      Action := Actions.Create(0);
+      Action.Path := Exe;
+      Action.Arguments := '--tray';
+      Action.WorkingDirectory := ExpandConstant('{app}');
+      Step := 'set battery and execution settings';
+      Settings := Def.Settings;
+      Settings.DisallowStartIfOnBatteries := False;
+      Settings.StopIfGoingOnBatteries := False;
+      Settings.ExecutionTimeLimit := 'PT0S';
+      Settings.MultipleInstances := 2;
+      Step := 'register interactive task with schtasks.exe';
+      CreateStartupTask(Def.XmlText);
+    end;
+    Step := 'read back startup task';
+    Job := Folder.GetTask(TaskName);
+    Def := Job.Definition;
+    Principal := Def.Principal;
+    Settings := Def.Settings;
+    if (Def.RegistrationInfo.Source <> Marker) or (Def.Actions.Count <> 1) or
+       (Def.Triggers.Count <> 1) or ((not Found) and (not Job.Enabled)) then
+      RaiseException('Unexpected task structure or enabled state.');
+    Step := 'verify user and logon trigger';
+    Trigger := Def.Triggers.Item(1);
+    if (Principal.LogonType <> 3) or (Principal.RunLevel <> 1) or
+       not MatchesAccount(Principal.UserId, Account) or (Pos('<LogonTrigger', Def.XmlText) = 0) or
+       (not Trigger.Enabled) or not MatchesAccount(Trigger.UserId, Account) then
+      RaiseException('Principal or trigger mismatch.');
+    Step := 'verify tray action and power settings';
+    Action := Def.Actions.Item(1);
+    if (CompareText(Action.Path, Exe) <> 0) or
+       (Action.Arguments <> '--tray') or (CompareText(Action.WorkingDirectory, ExpandConstant('{app}')) <> 0) or
+       Settings.DisallowStartIfOnBatteries or Settings.StopIfGoingOnBatteries or
+       (Settings.ExecutionTimeLimit <> 'PT0S') or (Settings.MultipleInstances <> 2) then
+      RaiseException('Action or settings mismatch.');
+    Log('ThermSwitch startup task verified.');
   except
-    MsgBox('Check ThermSwitch startup in Task Scheduler. ' + GetExceptionMessage, mbError, MB_OK);
+    Detail := 'ThermSwitch startup failed at step "' + Step + '". ' + GetExceptionMessage;
+    Log(Detail);
+    if Wanted then Detail := Detail + #13#10 + 'You can still start ThermSwitch from the Start menu.';
+    MsgBox(Detail + #13#10 + 'Check ThermSwitchG15 in Task Scheduler.', mbError, MB_OK);
   end;
 end;
 

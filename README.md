@@ -139,7 +139,7 @@ ThermSwitch talks directly to Dell's motherboard BIOS ACPI/WMI bridge (`root\wmi
 ### Windows 11 Native Polish, Focus-Free Overlay & Anytime Hotkeys
 * **Native Windows 11 Dark UI:** DWM Mica backdrop, profile-tinted accent glow on the active card, live thermal meter strips, native app icons, and a compact sidebar status footer showing live power state, active BIOS hex, and Temp Auto-Boost / Fail-Safe status.
 * **Global Hotkeys Anywhere:** `Alt+G` toggles the overlay, `Alt+1..4` switch thermal presets anytime (even while the overlay is hidden or tucked), and `F9` / `Dell G-Key` (`VK_F17` + `AWCCWmiEvent`) toggles **G-Mode**.
-* **Focus-Free (`WS_EX_NOACTIVATE`):** Check temps/RPM or switch modes without minimizing or alt-tabbing fullscreen games.
+* **Focus-Free (`WS_EX_NOACTIVATE`):** Check temperatures and RPM or switch modes without taking focus. Exclusive fullscreen games such as Sekiro can block Alt+G or hide the overlay. Use Windowed mode in Sekiro.
 * **Slim Edge Handle Auto-Tuck:** Automatically collapses to a slim `9px` edge pill in your chosen screen corner after inactivity.
 * **Animated 1.5s Focus-Free OSD Capsule & Live Settings Preview:** Glassmorphic profile-colored toast with a draining progress bar whenever presets or G-Mode switch, plus **Preview OSD Toast** and **Toggle Overlay** buttons right inside Settings to test any screen corner live.
 * **Live Hotkey Picker & Hardware Key Detector:** Rebind overlay and G-Mode keys live and inspect raw `HOOK` / `ACPI` key events in real time.

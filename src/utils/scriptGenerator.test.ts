@@ -133,7 +133,7 @@ test('Windows 11 C# app fixes Alt+G & direct F9 hotkeys, adds Live Hotkey Picker
   assert.ok(!cs.includes('0x0Cu'));
   assert.ok(cs.includes('DiscoveredSensorIds'));
   assert.ok(cs.includes('PickPreferredMode'));
-  assert.ok(cs.includes('0xA4u, 0xA1u, 0x99u, 0x98u'));
+  assert.match(cs, /PickPreferredMode\(0xA4u,\s*SupportedModeCodes\.Contains\(0xA1u\) && IsG15_5511\(\) \? 0xA1u : 0u, 0x99u, 0x98u\)/);
   assert.ok(cs.includes('ApplyProfileVerified'));
   assert.equal(cs.includes('ReleaseManualFanOverride'), false);
   assert.ok(cs.includes('SelectPresetFromUi(QuickPresetOrder[index], true)'));
@@ -300,7 +300,7 @@ test('Phase 1B: precompiled unsigned package leaves certificates and firmware al
   assert.match(setup, /replacesameversion/);
   assert.match(setup, /#if Startup == "1"[\s\S]*#else[\s\S]*Flags: unchecked/);
   assert.match(setup, /Def\.RegistrationInfo\.Source <> Marker[\s\S]*Action\.Arguments <> '--tray'[\s\S]*DeleteTask/);
-  assert.match(setup, /Def\.Principal\.RunLevel := 1/);
+  assert.match(setup, /Principal := Def\.Principal;[\s\S]*Principal\.RunLevel := 1/);
   assert.match(build, /execFileSync\(csc,[\s\S]+execFileSync\(iscc,/);
   assert.match(read('ThermSwitchG15.manifest'), /requireAdministrator/);
   const app = generateCSharpTrayApp(baseConfig);
@@ -308,6 +308,26 @@ test('Phase 1B: precompiled unsigned package leaves certificates and firmware al
   assert.match(app, /WTHelperGetProvSignerFromChain/);
   assert.match(generatePowerShellScript(baseConfig), /Get-AuthenticodeSignature/);
   assert.doesNotMatch(generateAppsJsonConfig(baseConfig), /signInstalledBinary/);
+});
+
+test('Inno startup keeps create-only registration, checks the persisted definition and logs the failed step', () => {
+  const setup = fs.readFileSync(path.join('installer', 'ThermSwitch.iss'), 'utf8');
+  assert.match(setup, /^SetupLogging=yes$/m);
+  assert.match(setup, /Principal\.LogonType := 3;[\s\S]*Trigger\.UserId := Account;/);
+  assert.match(setup, /if not Found then begin[\s\S]*CreateStartupTask\(Def\.XmlText\)/);
+  assert.match(setup, /ExecAndCaptureOutput\(ExpandConstant\('\{sys\}\\schtasks\.exe'\)/);
+  assert.match(setup, /'\/Create \/TN "' \+ TaskName \+ '" \/XML "' \+ Path \+ '"'/);
+  assert.doesNotMatch(setup, /RegisterTaskDefinition|\/Create[^\n]*\/(?:F|RP)\b/i);
+  assert.match(setup, /if Code <> 0 then[\s\S]*Output\.StdErr[\s\S]*finally[\s\S]*DeleteFile\(Path\)/);
+  const ownership = setup.slice(setup.indexOf('check existing task ownership'), setup.indexOf('Folder.DeleteTask'));
+  assert.ok(ownership.includes('MatchesAccount(Def.Principal.UserId, Account)'));
+  assert.ok(ownership.includes('MatchesAccount(Trigger.UserId, Account)'));
+  assert.match(setup, /ResolveUser\(Account, Expected\)[\s\S]*SameParsedSid\(Expected, Parsed\)[\s\S]*SameSid\(Expected, Actual\)/);
+  const verify = setup.slice(setup.indexOf('Job := Folder.GetTask(TaskName)'));
+  for (const check of ['Principal.RunLevel <> 1', 'Principal.LogonType <> 3',
+    'MatchesAccount(Principal.UserId, Account)', 'MatchesAccount(Trigger.UserId, Account)',
+    'Action.Path, Exe', "Action.Arguments <> '--tray'", 'Settings.DisallowStartIfOnBatteries',
+    'Settings.StopIfGoingOnBatteries', 'Log(Detail)', '+ Step +']) assert.ok(verify.includes(check), check);
 });
 
 test('Phase 1B: a legacy signing request blocks preview, installer and ZIP until acknowledged', () => {
@@ -510,6 +530,48 @@ test('C# app includes assembly metadata, cached G-Mode support probing, UTF-8 no
   assert.ok(cs.includes('Path.Combine(configDir, "thermswitch.log")'));
   assert.ok(cs.includes('CultureInfo.InvariantCulture'));
   assert.ok(cs.includes('AppendDiagLog("BIOS switch -> "'));
+});
+
+test('Pending BIOS confirmation has neutral styling and failures retain the Health Check warning', () => {
+  const cs = generateCSharpTrayApp(baseConfig);
+  const status = cs.slice(cs.indexOf('string pending = _app.PendingProfileLabel;'), cs.indexOf('else if (paused)', cs.indexOf('string pending = _app.PendingProfileLabel;')));
+  assert.doesNotMatch(cs, /Pending confirmation:/);
+  assert.match(status, /else if \(pending != null\)\s*\{\s*_statusLine.ForeColor = Win11Theme.TextSecondary;\s*_statusLine.Text = "Switching to " \+ pending/);
+  assert.match(status, /else if \(!string.IsNullOrEmpty\(biosErr\)\)[\s\S]*AccentAmber[\s\S]*BIOS Switch Notice:[\s\S]*Run Health Check/);
+});
+
+test('Combo dismissal keeps the dropdown handle alive through Closed and disposes on the next UI turn', () => {
+  const cs = generateCSharpTrayApp(baseConfig);
+  const handler = cs.slice(cs.indexOf('dd.Closed +='), cs.indexOf('_activePopup = dd;'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-popup-'));
+  try {
+    // Invoke the generated handler on a real hidden dropdown, without showing UI or starting the app.
+    fs.writeFileSync(path.join(dir, 'Popup.cs'), `
+using System;
+using System.Windows.Forms;
+class Popup : ToolStripDropDown {
+    [STAThread] static void Main() {
+        var dd = new Popup();
+        var handle = dd.Handle;
+        var owner = new Control();
+        dd.Items.Add(new ToolStripControlHost(owner));
+        var _activePopup = dd;
+        var _activeList = owner;
+        bool _droppedDown = true;
+        long _lastClosedTick = 0;
+        Action Invalidate = () => {};
+        ${handler}
+        dd.OnClosed(new ToolStripDropDownClosedEventArgs(ToolStripDropDownCloseReason.AppClicked));
+        // SetVisibleCore still needs Handle to reparent the window after raising Closed.
+        if (dd.Handle != handle || _activePopup != null || _droppedDown) throw new Exception("premature disposal");
+        Application.DoEvents();
+        if (!dd.IsDisposed || !owner.IsDisposed) throw new Exception("popup leak");
+    }
+}`);
+    const csc = path.join(process.env.SystemRoot!, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+    execFileSync(csc, ['/nologo', '/langversion:5', 'Popup.cs'], { cwd: dir, stdio: 'inherit' });
+    execFileSync(path.join(dir, 'Popup.exe'), [], { timeout: 5000 });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('Findings 6.1 & 6.2: Generated C# compiles cleanly with csc.exe and passes native behavioural tests (WinVerifyTrust, QueryFullProcessImageName, path matching)', () => {
