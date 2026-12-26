@@ -440,7 +440,9 @@ test('Build ZIP contains customized inputs in one folder with valid CRC-32 and C
   assert.equal(resolveRule.expectedPublisher, 'Blackmagic Design Pty Ltd');
 
   const readme = files.get(`${PACKAGE_FOLDER_NAME}/README.txt`)!;
-  assert.ok(readme.includes('ThermSwitch v1.5.0'));
+  assert.ok(readme.includes('ThermSwitch v1.6.0'));
+  assert.match(readme, /F9 is the default keyboard binding/);
+  assert.match(readme, /Global shortcuts work even when the overlay is hidden/);
   assert.ok(readme.includes('Battery Idle:'));
   assert.ok(readme.includes('Temp Auto-Boost:'));
   assert.ok(readme.includes('Lock-Screen Quiet:'));
@@ -512,10 +514,10 @@ test('C# app includes assembly metadata, cached G-Mode support probing, UTF-8 no
   assert.ok(cs.includes('using System.Reflection;'));
   assert.ok(cs.includes('using System.Globalization;'));
   assert.ok(cs.includes('[assembly: AssemblyTitle("ThermSwitch")]'));
-  assert.ok(cs.includes('[assembly: AssemblyVersion("1.5.0.0")]'));
-  assert.ok(cs.includes('[assembly: AssemblyFileVersion("1.5.0.0")]'));
-  assert.ok(cs.includes('Dell G15 5511 \\u00B7 v1.5.0'));
-  assert.ok(cs.includes('"BIOS OK | v1.5.0 | "'));
+  assert.ok(cs.includes('[assembly: AssemblyVersion("1.6.0.0")]'));
+  assert.ok(cs.includes('[assembly: AssemblyFileVersion("1.6.0.0")]'));
+  assert.ok(cs.includes('Dell G15 5511 \\u00B7 v1.6.0'));
+  assert.ok(cs.includes('"BIOS OK | v1.6.0 | "'));
   assert.ok(cs.includes('IsMethodNotImplementedException'));
   assert.ok(cs.includes('private static int _getGModeSupport = -1;'));
   assert.ok(cs.includes('private static int _setGModeSupport = -1;'));

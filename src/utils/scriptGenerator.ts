@@ -154,7 +154,7 @@ export function generatePackageReadme(config: AppConfig): string {
     ? `Enabled (${config.settings.tempAutoBoostCpuC}C CPU / ${config.settings.tempAutoBoostGpuC}C GPU for ${config.settings.tempAutoBoostHoldSeconds}s -> ${PRESET_CATALOG[config.settings.tempAutoBoostPreset].label}, AC only)`
     : 'Disabled by default (enable anytime in Settings -> Optional Temperature-Triggered Preset Auto-Boost)';
 
-  return `ThermSwitch v1.5.0 for ${DELL_G15_5511_HARDWARE.model} (Windows 11)
+  return `ThermSwitch v1.6.0 for ${DELL_G15_5511_HARDWARE.model} (Windows 11)
 ============================================================
 Hardware: ${DELL_G15_5511_HARDWARE.cpu} | ${DELL_G15_5511_HARDWARE.ram} | ${DELL_G15_5511_HARDWARE.gpu}
 
@@ -170,10 +170,13 @@ The build is unsigned and does not create or trust certificates.
 Windows or your organization may block unsigned apps. Do not disable security protections.
 The installer and uninstaller leave existing certificates untouched.
 
-Default Hotkeys & Power Rules (live editable inside Settings):
+Hotkeys and power settings
 - Overlay Toggle:  ${overlayDisplay}
-- G-Mode Toggle:   ${gModeDisplay}
-- Quick Profiles:  Alt+1 Quiet, Alt+2 Balanced, Alt+3 Perf, Alt+4 G-Mode (while overlay expanded)
+- G-Mode toggle uses ${config.settings.enableGModeKey ? gModeDisplay : 'no binding (disabled)'}.
+  F9 is the default keyboard binding. In Settings, choose another shortcut
+  or select Dell G-Key for hardware events only (F17/ACPI).
+- Global shortcuts work even when the overlay is hidden or tucked away.
+  Alt+1 Quiet, Alt+2 Balanced, Alt+3 Performance, Alt+4 G-Mode.
 - AC Idle Profile: ${PRESET_CATALOG[config.settings.idlePreset].label}
 - Battery Idle:    ${PRESET_CATALOG[config.settings.batteryIdlePreset].label} (Unplug App Fallback: ${PRESET_CATALOG[config.settings.batteryFallbackPreset].label})
 - Temp Auto-Boost: ${tempBoostSummary}
@@ -287,8 +290,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("ThermSwitch")]
 [assembly: AssemblyDescription("Standalone Dell G15 5511 Thermal Switcher, Floating Overlay and Animated OSD")]
 [assembly: AssemblyProduct("ThermSwitch")]
-[assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyFileVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyFileVersion("1.6.0.0")]
 
 namespace ThermSwitchG15
 {
@@ -3573,7 +3576,7 @@ namespace ThermSwitchG15
             {
                 return "WMI Missing: Run as Administrator on Dell G15 5511 (" + adminText + " | " + pathText + " | " + cfgText + ")";
             }
-            return (inconsistent ? "G-Mode mismatch | v1.5.0 | " : (currentMode < 0 || (gModeState < 0 && _getGModeSupport == 1)) ? "BIOS readback unavailable | v1.5.0 | " : "BIOS OK | v1.5.0 | ") + tableName + " | Active: " + activeHexText + " | Modes: " + supportedText +
+            return (inconsistent ? "G-Mode mismatch | v1.6.0 | " : (currentMode < 0 || (gModeState < 0 && _getGModeSupport == 1)) ? "BIOS readback unavailable | v1.6.0 | " : "BIOS OK | v1.6.0 | ") + tableName + " | Active: " + activeHexText + " | Modes: " + supportedText +
                    " | Fans: " + fansText + " | Sensors: " + sensorsText + " | G-Mode: " + gText +
                    " | CPU " + sensors.Cpu.Display(false) + "/" + sensors.CpuFan.Display(true) +
                    " | GPU " + sensors.Gpu.Display(false) + "/" + sensors.VideoFan.Display(true) + " | " +
@@ -4429,7 +4432,7 @@ namespace ThermSwitchG15
             };
             var sideModelLabel = new Label
             {
-                Text = "Dell G15 5511 \\u00B7 v1.5.0",
+                Text = "Dell G15 5511 \\u00B7 v1.6.0",
                 Font = new Font("Segoe UI", 8.25f, FontStyle.Bold),
                 ForeColor = Win11Theme.TextPrimary,
                 Location = new Point(16, 10),
@@ -6812,7 +6815,7 @@ ${ruleEntries}
             _appsJsonPath = Path.Combine(configDir, "apps.json");
             SeedInitialConfig(_appsJsonPath);
             _diagLogPath = Path.Combine(configDir, "thermswitch.log");
-            AppendDiagLog("Startup v1.5.0 (tray=" + startInTray + ", admin=" + SecuritySelfCheck.IsAdministrator() + ", pathOk=" + _installPathVerified + ")");
+            AppendDiagLog("Startup v1.6.0 (tray=" + startInTray + ", admin=" + SecuritySelfCheck.IsAdministrator() + ", pathOk=" + _installPathVerified + ")");
 
             _overlay = new DarkGameOverlay(preset =>
             {
