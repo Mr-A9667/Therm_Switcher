@@ -318,7 +318,9 @@ Sensor indicators:
 
 Profile shortcuts work globally without requiring the overlay to be expanded.
 
-The G-Mode binding can be changed in Settings. Selecting the Dell hardware G-Key replaces the default F9 binding.
+By default, both F9 and the Dell hardware G-Key can toggle G-Mode.
+The keyboard shortcut can be changed in Settings. Selecting the
+Dell G-Key-only binding disables the additional keyboard shortcut.
 
 ---
 
